@@ -1,0 +1,27 @@
+#!/bin/sh
+# RigDeck live startup. Fully OFFLINE: all packages were installed by the
+# initramfs from the boot stick's local apk repositories (apks/ +
+# apks-rigdeck/, listed in /etc/apk/world). No network, no apk here.
+exec >>/var/log/rigdeck.log 2>&1
+echo "RigDeck start $(date)"
+# Radio (QMX+ USB CDC-ACM), USB audio, Surface Wi-Fi/GPU: load explicitly in
+# case coldplug missed them. Failures are non-fatal (demo mode still works).
+for m in cdc_acm snd-usb-audio mwifiex_pcie i915; do
+  modprobe "$m" 2>/dev/null || true
+done
+# libinput (touch) needs udev; mdev is the diskless default. Switch over.
+rc-service mdev stop 2>/dev/null || true
+rc-service udev start 2>/dev/null || /sbin/udevd --daemon 2>/dev/null || true
+udevadm trigger --action=add 2>/dev/null || true
+udevadm settle --timeout=10 2>/dev/null || true
+rc-service dbus start 2>/dev/null || true
+mkdir -p /root
+cat > /root/.xinitrc << 'EOX'
+#!/bin/sh
+xset s off -dpms 2>/dev/null
+exec python3 /opt/rigdeck/rigdeck_surface.py --fullscreen --log /root/rigdeck-log.db
+EOX
+chmod +x /root/.xinitrc
+if ! pgrep Xorg >/dev/null; then
+  setsid sh -c 'exec startx -- vt1' </dev/null >/var/log/startx.log 2>&1 &
+fi

@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+"""RigDeck Surface - touchscreen FT8 station / logger / control head for Linux.
+Stdlib-only (tkinter, sqlite3, termios serial). Demo mode works with no radio.
+Real FT8 decoding: if `jt9`/`wsjtx` decoder binary is present it can be wired via
+--decoder-cmd; otherwise decodes are clearly labelled DEMO. Audio input plumbing
+uses arecord (ALSA) when available for waterfall; else synthetic demo waterfall.
+CAT: Kenwood-style (QMX/QMX+ compatible subset): FA, MD, TX/RX, IF polling.
+"""
+import argparse, datetime, glob, math, os, random, sqlite3, subprocess, sys, threading, time
+
+BANDS = [("160m",1840000),("80m",3573000),("60m",5357000),("40m",7074000),
+         ("30m",10136000),("20m",14074000),("17m",18100000),("15m",21074000),
+         ("12m",24915000),("10m",28074000),("6m",50313000)]
+MODES = ["FT8","FT4","CW","SSB","PSK31"]
+DEMO_CALLS = ["W1AW","K3LR","N8IE","KB9BVN","W0EB","KG5ZID","DL7ABC","JA1XYZ","G4XYZ","PY2ABC"]
+
+def utcnow(): return datetime.datetime.now(datetime.timezone.utc)
+
+class Log:
+    def __init__(self, path):
+        self.db = sqlite3.connect(path, check_same_thread=False)
+        self.db.execute("""CREATE TABLE IF NOT EXISTS qso(
+          id INTEGER PRIMARY KEY, call TEXT, band TEXT, mode TEXT, freq_hz INTEGER,
+          rst_sent TEXT, rst_rcvd TEXT, grid TEXT, qso_date TEXT, time_on TEXT, comment TEXT)""")
+        self.db.commit()
+    def add(self, call, band, mode, freq, rst_s="-10", rst_r="-12", grid="", comment=""):
+        n = utcnow()
+        self.db.execute("INSERT INTO qso(call,band,mode,freq_hz,rst_sent,rst_rcvd,grid,qso_date,time_on,comment) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (call.upper(), band, mode, int(freq), rst_s, rst_r, grid, n.strftime("%Y%m%d"), n.strftime("%H%M%S"), comment))
+        self.db.commit()
+    def count(self): return self.db.execute("SELECT COUNT(*) FROM qso").fetchone()[0]
+    def rows(self): return self.db.execute("SELECT call,band,mode,freq_hz,rst_sent,rst_rcvd,grid,qso_date,time_on FROM qso ORDER BY id").fetchall()
+    def adif(self):
+        out = ["RigDeck Surface ADIF export", "<ADIF_VER:5>3.1.0", "<PROGRAMID:15>RigDeck-Surface", "<EOH>"]
+        for call,band,mode,freq,rs,rr,grid,date,ton in self.rows():
+            def f(n,v): return f"<{n}:{len(str(v))}>{v}" if v not in ("",None) else ""
+            out.append(" ".join(x for x in [f("CALL",call),f("BAND",band),f("MODE",mode),
+                f("FREQ",f"{freq/1e6:.6f}"),f("RST_SENT",rs),f("RST_RCVD",rr),f("GRIDSQUARE",grid),
+                f("QSO_DATE",date),f("TIME_ON",ton),"<EOR>"] if x))
+        return "\n".join(out)+"\n"
+
+class CAT:
+    """Kenwood-style CAT over USB serial using termios (no pyserial needed)."""
+    def __init__(self, port=None, baud=38400):
+        self.port, self.baud, self.fd, self.demo = port, baud, None, port is None
+        self.freq, self.mode = 14074000, "FT8"
+        if port: self.open()
+    @staticmethod
+    def find_ports(): return sorted(glob.glob("/dev/ttyACM*")+glob.glob("/dev/ttyUSB*"))
+    def open(self):
+        import termios
+        self.fd = os.open(self.port, os.O_RDWR|os.O_NOCTTY|os.O_NONBLOCK)
+        a = termios.tcgetattr(self.fd)
+        speed = getattr(termios, f"B{self.baud}", termios.B38400)
+        a[4]=a[5]=speed; a[2] |= termios.CLOCAL|termios.CREAD; a[2] &= ~termios.PARENB
+        a[3]=0; a[0]=0; a[1]=0; termios.tcsetattr(self.fd, termios.TCSANOW, a)
+        self.demo=False
+    def cmd(self, c):
+        if self.demo: return ""
+        os.write(self.fd, (c+";").encode()); time.sleep(0.05)
+        try: return os.read(self.fd, 256).decode(errors="ignore")
+        except BlockingIOError: return ""
+    def set_freq(self, hz):
+        self.freq=int(hz); self.cmd(f"FA{self.freq:011d}")
+    def set_mode(self, m):
+        self.mode=m; self.cmd("MD"+{"SSB":"2","CW":"3","FT8":"6","FT4":"6","PSK31":"6"}.get(m,"6"))
+    def ptt(self, on): self.cmd("TX" if on else "RX")
+    def poll(self):
+        if self.demo: return self.freq
+        r=self.cmd("FA")
+        try:
+            if r.startswith("FA"): self.freq=int(r[2:13])
+        except ValueError: pass
+        return self.freq
+
+class Decoder:
+    """Demo decode generator + hook for real decoder command producing lines."""
+    def __init__(self, demo=True, decoder_cmd=None):
+        self.demo, self.decoder_cmd, self.rng = demo, decoder_cmd, random.Random()
+    def cycle(self, band="20m"):
+        if self.decoder_cmd:
+            try:
+                out=subprocess.run(self.decoder_cmd, shell=True, capture_output=True, text=True, timeout=20).stdout
+                return [l for l in out.splitlines() if l.strip()]
+            except Exception as e: return [f"decoder error: {e}"]
+        lines=[]
+        for _ in range(self.rng.randint(3,7)):
+            call=self.rng.choice(DEMO_CALLS); df=self.rng.randrange(300,2600,10)
+            snr=self.rng.randint(-22,5)
+            msg=f"CQ {call} {self.rng.choice(['EM78','EN61','FN42','IO91','PM95'])}" if self.rng.random()<.6 else f"AC9HP {call} {snr:+03d}"
+            lines.append(f"{utcnow():%H%M%S} {snr:+3d}  0.1 {df:4d} ~  {msg}   [DEMO]")
+        return lines
+
+def waterfall_row(width=96, t=None, tx_df=1200):
+    """Synthetic spectrum row (demo) - values 0..1. Real audio: see audio_row()."""
+    t = time.time() if t is None else t; rng=random.Random(int(t*2))
+    row=[rng.uniform(0.05,0.25) for _ in range(width)]
+    for c in (700,1200,1750,2200):
+        i=int(c/3000*width)
+        for d in range(-2,3):
+            if 0<=i+d<width: row[i+d]=min(1,row[i+d]+0.65*math.exp(-d*d/2)*(0.7+0.3*math.sin(t+c)))
+    return row
+
+def audio_row(width=96, seconds=0.25):
+    """Real audio plumbing via arecord; returns None if unavailable."""
+    try:
+        p=subprocess.run(["arecord","-q","-f","S16_LE","-r","12000","-c","1","-d","1","-t","raw"],
+                         capture_output=True, timeout=3)
+        import struct
+        s=struct.unpack("<%dh"%(len(p.stdout)//2), p.stdout[:len(p.stdout)//2*2])
+        if len(s)<1024: return None
+        # crude Goertzel-ish bins
+        row=[]
+        for b in range(width):
+            f=200+b*(2800/width); w=2*math.pi*f/12000; re=sum(x*math.cos(w*i) for i,x in enumerate(s[:2048]))
+            im=sum(x*math.sin(w*i) for i,x in enumerate(s[:2048])); row.append(min(1,math.hypot(re,im)/2e6))
+        return row
+    except Exception: return None
+
+def selftest():
+    import tempfile
+    log=Log(os.path.join(tempfile.mkdtemp(),"t.db")); log.add("w8pig","20m","FT8",14074000,grid="EM78")
+    assert log.count()==1 and "W8PIG" in log.adif() and "<EOR>" in log.adif()
+    cat=CAT(); cat.set_freq(7074000); assert cat.poll()==7074000
+    d=Decoder(); assert d.cycle() and "DEMO" in d.cycle()[0]
+    assert len(waterfall_row())==96
+    print("SELFTEST OK: log+ADIF, demo CAT, demo decoder, waterfall")
+    return 0
+
+def gui(args):
+    import tkinter as tk
+    from tkinter import ttk, messagebox, filedialog
+    root=tk.Tk(); root.title("RigDeck Surface"); root.configure(bg="#101820")
+    if args.fullscreen: root.attributes("-fullscreen", True)
+    else: root.geometry("1280x800")
+    log=Log(args.log)
+    ports=CAT.find_ports()
+    cat=CAT(args.port or (ports[0] if ports and not args.demo else None))
+    dec=Decoder(demo=cat.demo, decoder_cmd=args.decoder_cmd)
+    state={"band":"20m","tx":False,"auto":False,"df":1200}
+    hdr=tk.Label(root,bg="#101820",fg="#ffd75e",font=("DejaVu Sans",19,"bold")); hdr.pack(fill="x",pady=6)
+    wf=tk.Canvas(root,height=180,bg="#081018",highlightthickness=0); wf.pack(fill="x",padx=8)
+    activity=tk.Listbox(root,bg="#0c141c",fg="#cfe8ff",font=("DejaVu Sans Mono",13),height=9)
+    activity.pack(fill="both",expand=True,padx=8,pady=6)
+    def refresh_hdr():
+        hdr.config(text=f"{cat.freq/1e6:.6f} MHz  {state['band']}  {cat.mode}   "
+                        f"{utcnow():%H:%M:%S} UTC   {'DEMO (no radio)' if cat.demo else cat.port}   Log: {log.count()}")
+        root.after(500,refresh_hdr)
+    def draw_wf():
+        wf.delete("all"); w=max(wf.winfo_width(),400); row=audio_row() or waterfall_row()
+        for i,v in enumerate(row):
+            x=i*w/len(row); c=int(40+v*215); wf.create_rectangle(x,180-v*170,x+w/len(row),180,fill=f"#00{c:02x}ff",outline="")
+        x=state["df"]/3000*w; wf.create_line(x,0,x,180,fill="red",width=2)
+        root.after(500,draw_wf)
+    def decode_cycle():
+        for l in dec.cycle(state["band"]): activity.insert("end",l)
+        activity.see("end")
+        while activity.size()>200: activity.delete(0)
+        root.after(15000 if not cat.demo else 6000, decode_cycle)
+    def on_wf(e): state["df"]=int(e.x/max(wf.winfo_width(),1)*3000)
+    wf.bind("<Button-1>",on_wf)
+    def work_selected():
+        sel=activity.curselection()
+        if not sel: return
+        parts=activity.get(sel[0]).split()
+        call=next((p for p in parts if any(ch.isdigit() for ch in p) and len(p)>=4 and p.isalnum()),"W8PIG")
+        log.add(call,state["band"],cat.mode,cat.freq,comment="RigDeck Surface")
+        activity.insert("end",f"LOGGED {call} {state['band']} {cat.mode}")
+    bar=tk.Frame(root,bg="#101820"); bar.pack(fill="x",padx=8,pady=4)
+    def btn(text,cmd,color="#1d3a52"):
+        b=tk.Button(bar,text=text,command=cmd,bg=color,fg="white",font=("DejaVu Sans",14,"bold"),height=2,padx=10)
+        b.pack(side="left",padx=3); return b
+    def toggle_tx():
+        state["tx"]=not state["tx"]; cat.ptt(state["tx"]); txb.config(text="HALT TX" if state["tx"] else "Enable TX",
+            bg="#a02020" if state["tx"] else "#1d3a52")
+    txb=btn("Enable TX",toggle_tx)
+    btn("CQ",lambda: activity.insert("end",f"CQ AC9HP EM78  [TX df {state['df']} Hz{' DEMO' if cat.demo else ''}]"))
+    btn("Work selected / Log",work_selected)
+    btn("Clear",lambda: activity.delete(0,"end"))
+    def export():
+        p=filedialog.asksaveasfilename(defaultextension=".adi",initialfile="rigdeck.adi")
+        if p: open(p,"w").write(log.adif()); messagebox.showinfo("ADIF",f"Wrote {log.count()} QSOs to {p}")
+    btn("Export ADIF",export)
+    btn("Quit",root.destroy,"#444444")
+    bands=tk.Frame(root,bg="#101820"); bands.pack(fill="x",padx=8,pady=4)
+    for name,hz in BANDS:
+        tk.Button(bands,text=name,bg="#24384a",fg="white",font=("DejaVu Sans",13,"bold"),height=2,
+            command=lambda n=name,h=hz:(state.update(band=n),cat.set_freq(h))).pack(side="left",expand=True,fill="x",padx=2)
+    modes=tk.Frame(root,bg="#101820"); modes.pack(fill="x",padx=8,pady=4)
+    for m in MODES:
+        tk.Button(modes,text=m,bg="#24384a",fg="white",font=("DejaVu Sans",13,"bold"),height=2,
+            command=lambda m=m:cat.set_mode(m)).pack(side="left",expand=True,fill="x",padx=2)
+    if args.screenshot:
+        root.after(2500,lambda:(subprocess.run(["import","-window","root",args.screenshot]),root.destroy()))
+    refresh_hdr(); draw_wf(); decode_cycle()
+    activity.insert("end","RigDeck Surface ready — DEMO mode" if cat.demo else f"Radio CAT on {cat.port}")
+    root.mainloop()
+
+if __name__=="__main__":
+    ap=argparse.ArgumentParser(); ap.add_argument("--demo",action="store_true")
+    ap.add_argument("--port"); ap.add_argument("--log",default=os.path.expanduser("~/rigdeck-log.db"))
+    ap.add_argument("--fullscreen",action="store_true"); ap.add_argument("--decoder-cmd")
+    ap.add_argument("--screenshot"); ap.add_argument("--selftest",action="store_true")
+    a=ap.parse_args()
+    sys.exit(selftest() if a.selftest else gui(a))

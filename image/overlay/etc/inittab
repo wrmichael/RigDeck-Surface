@@ -1,0 +1,12 @@
+# RigDeck live: X owns tty1 (started by /etc/local.d/rigdeck.start).
+# Login shells on tty2-tty6 (Alt+F2 etc), root, no password (live system).
+::sysinit:/sbin/openrc sysinit
+::sysinit:/sbin/openrc boot
+::wait:/sbin/openrc default
+tty2::respawn:/sbin/getty 38400 tty2
+tty3::respawn:/sbin/getty 38400 tty3
+tty4::respawn:/sbin/getty 38400 tty4
+tty5::respawn:/sbin/getty 38400 tty5
+tty6::respawn:/sbin/getty 38400 tty6
+::ctrlaltdel:/sbin/reboot
+::shutdown:/sbin/openrc shutdown

@@ -1,0 +1,17 @@
+alpine-base
+alsa-utils
+dbus
+dhcpcd
+eudev
+font-dejavu
+iw
+linux-firmware-mrvl
+mesa-dri-gallium
+python3
+python3-tkinter
+tk
+wpa_supplicant
+xf86-input-libinput
+xinit
+xorg-server
+xset
