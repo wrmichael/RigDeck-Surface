@@ -29,6 +29,7 @@ apt-get update
 apt-get install -y --no-install-recommends python3-tk alsa-utils xserver-xorg-core \
   xserver-xorg-input-libinput xinit x11-xserver-utils
 usermod -aG dialout,audio,video pi || true
+chsh -s /bin/bash pi || true
 cat > /home/pi/.bash_profile <<'EOC'
 if [ -z "$DISPLAY" ] && [ "$(tty)" = "/dev/tty1" ]; then exec startx -- -nocursor; fi
 EOC
@@ -39,6 +40,7 @@ exec python3 /opt/rigdeck/rigdeck_surface.py --fullscreen --log /home/pi/rigdeck
 EOC
 chmod +x /home/pi/.xinitrc; chown -R pi:pi /home/pi
 systemctl disable rigdeck-firstboot.service || true
+systemctl restart getty@tty1.service || true
 EOF
 chmod +x mnt/opt/rigdeck/firstboot.sh
 cat > mnt/etc/systemd/system/rigdeck-firstboot.service <<'EOF'
@@ -55,7 +57,11 @@ EOF
 mkdir -p mnt/etc/systemd/system/multi-user.target.wants
 ln -sf /etc/systemd/system/rigdeck-firstboot.service \
   mnt/etc/systemd/system/multi-user.target.wants/rigdeck-firstboot.service
-# Autologin pi on tty1
+# Autologin pi on tty1. Stock Pi OS Lite ships pi with a nologin shell and
+# userconfig.service enabled; autologin would fail and the user wizard would
+# rename pi, so give pi a real shell and disable the wizard.
+sed -i 's|^pi:\([^:]*\):1000:1000::/home/pi:/usr/sbin/nologin$|pi:\1:1000:1000::/home/pi:/bin/bash|' mnt/etc/passwd
+rm -f mnt/etc/systemd/system/multi-user.target.wants/userconfig.service
 mkdir -p mnt/etc/systemd/system/getty@tty1.service.d
 cat > mnt/etc/systemd/system/getty@tty1.service.d/autologin.conf <<'EOF'
 [Service]

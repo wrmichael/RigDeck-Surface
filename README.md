@@ -142,9 +142,16 @@ TX/PTT only operates when a real radio is connected and you press Enable TX/CQ.
   import OK in chroot); not yet boot-tested on Surface Pro 2 hardware.
   SHA256: a414cf45ab1f25547d7bc01bf46869d01f75d198d8f7b49fba2475e7a3894a0b
 - `rigdeck-pi.img` (3.0 GB) / `rigdeck-pi.img.xz` (597 MB): Raspberry Pi OS Lite
-  ARM64 with RigDeck + first-boot service injected. First boot needs network
-  once, then autostarts. img SHA256:
-  b64f56d805ec0b9bd51839d9f95507b62c0d15e713291b34577cb1d3cdfbb716
-  xz SHA256: 957c40ede4b1ec7c6523f2aae1ef88481964d0e5a026457908d334904a99a7f8
+  ARM64 with RigDeck + first-boot service injected. **First boot needs
+  Ethernet once** (no Wi-Fi is baked in) to install the GUI packages, then
+  RigDeck autostarts; later boots need no network. Autologin fix
+  (2026-12-19): stock Pi OS Lite ships `pi` with a nologin shell and
+  `userconfig.service` enabled, which would have broken autologin/autostart —
+  the image now gives `pi` a bash shell, disables userconfig, and restarts
+  getty after the first-boot install. Verified in the image (passwd,
+  service links, e2fsck clean, xz test OK); not yet boot-tested on Pi
+  hardware. img SHA256:
+  22615150e031b8dc744d5617bff200e5b136cd7e0b71bce09dcf413ac4be60cc
+  xz SHA256: 499b2d660a910294a9f58150d9cc5ba09196702b7011eab6be681ebf1d0ec773
 - Images are too large for GitHub repo; they live in the workspace, repo has
   app + build scripts to reproduce them.
