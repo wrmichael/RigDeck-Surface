@@ -90,6 +90,11 @@ mkdir -p "$WORK/overlay/etc/apk/keys"
 cp "$WORK/rigdeck-surface.rsa.pub" "$WORK/overlay/etc/apk/keys/"
 # keep the repo copy of the pubkey in sync with the ISO just built
 cp "$WORK/rigdeck-surface.rsa.pub" "$HERE/overlay/etc/apk/keys/"
+# OpenRC runlevel links (symlinks can't be stored via the GitHub push, so
+# recreate them here; local.d/rigdeck.start also starts dbus as a backstop)
+mkdir -p "$WORK/overlay/etc/runlevels/default"
+ln -sf /etc/init.d/dbus  "$WORK/overlay/etc/runlevels/default/dbus"
+ln -sf /etc/init.d/local "$WORK/overlay/etc/runlevels/default/local"
 tar --owner=0 --group=0 --numeric-owner -czf "$WORK/iso/rigdeck.apkovl.tar.gz" \
   -C "$WORK/overlay" .
 
