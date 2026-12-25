@@ -98,6 +98,7 @@ git clone https://github.com/wrmichael/RigDeck-Surface.git
 cd RigDeck-Surface
 python3 app/rigdeck_surface.py --fullscreen
 ```
+Your call and grid for the CQ text: `--call AC9HP --grid EM78` (those are the defaults).
 Autostart on boot (desktop): add to `~/.config/autostart/rigdeck.desktop`:
 ```
 [Desktop Entry]
