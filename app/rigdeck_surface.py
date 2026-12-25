@@ -56,10 +56,17 @@ class CAT:
         a[3]=0; a[0]=0; a[1]=0; termios.tcsetattr(self.fd, termios.TCSANOW, a)
         self.demo=False
     def cmd(self, c):
+        """Send one command; read its answer up to ';' (it can arrive in pieces), at most 0.3 s."""
         if self.demo: return ""
-        os.write(self.fd, (c+";").encode()); time.sleep(0.05)
-        try: return os.read(self.fd, 256).decode(errors="ignore")
-        except BlockingIOError: return ""
+        import threading
+        if not hasattr(self, "_lk"): self._lk = threading.Lock()
+        with self._lk:
+            os.write(self.fd, (c+";").encode())
+            out, t_end = "", time.time()+0.3
+            while time.time() < t_end and not out.endswith(";"):
+                try: out += os.read(self.fd, 256).decode(errors="ignore")
+                except BlockingIOError: time.sleep(0.02)
+            return out
     def set_freq(self, hz):
         self.freq=int(hz); self.cmd(f"FA{self.freq:011d}")
     def set_mode(self, m):
@@ -142,12 +149,25 @@ def gui(args):
     wf=tk.Canvas(root,height=180,bg="#081018",highlightthickness=0); wf.pack(fill="x",padx=8)
     activity=tk.Listbox(root,bg="#0c141c",fg="#cfe8ff",font=("DejaVu Sans Mono",13),height=9)
     activity.pack(fill="both",expand=True,padx=8,pady=6)
+    import threading
+    shared={"row":None}
+    def worker():
+        # Audio capture, the spectrum and the radio's frequency off the screen's thread: done on it they froze the
+        # touch screen for over a second at a time (the same lesson as RigDeck's own screen stalls).
+        while True:
+            try:
+                r=audio_row()
+                shared["row"]=r
+                if not cat.demo: cat.poll()
+            except Exception: pass
+            if shared["row"] is None: time.sleep(0.5)
+    threading.Thread(target=worker,daemon=True).start()
     def refresh_hdr():
         hdr.config(text=f"{cat.freq/1e6:.6f} MHz  {state['band']}  {cat.mode}   "
                         f"{utcnow():%H:%M:%S} UTC   {'DEMO (no radio)' if cat.demo else cat.port}   Log: {log.count()}")
         root.after(500,refresh_hdr)
     def draw_wf():
-        wf.delete("all"); w=max(wf.winfo_width(),400); row=audio_row() or waterfall_row()
+        wf.delete("all"); w=max(wf.winfo_width(),400); row=shared["row"] or waterfall_row()
         for i,v in enumerate(row):
             x=i*w/len(row); c=int(40+v*215); wf.create_rectangle(x,180-v*170,x+w/len(row),180,fill=f"#00{c:02x}ff",outline="")
         x=state["df"]/3000*w; wf.create_line(x,0,x,180,fill="red",width=2)
@@ -174,7 +194,7 @@ def gui(args):
         state["tx"]=not state["tx"]; cat.ptt(state["tx"]); txb.config(text="HALT TX" if state["tx"] else "Enable TX",
             bg="#a02020" if state["tx"] else "#1d3a52")
     txb=btn("Enable TX",toggle_tx)
-    btn("CQ",lambda: activity.insert("end",f"CQ AC9HP EM78  [TX df {state['df']} Hz{' DEMO' if cat.demo else ''}]"))
+    btn("CQ",lambda: activity.insert("end",f"CQ {args.call} {args.grid}  [TX df {state['df']} Hz{' DEMO' if cat.demo else ''}]"))
     btn("Work selected / Log",work_selected)
     btn("Clear",lambda: activity.delete(0,"end"))
     def export():
@@ -198,7 +218,7 @@ def gui(args):
 
 if __name__=="__main__":
     ap=argparse.ArgumentParser(); ap.add_argument("--demo",action="store_true")
-    ap.add_argument("--port"); ap.add_argument("--log",default=os.path.expanduser("~/rigdeck-log.db"))
+    ap.add_argument("--port"); ap.add_argument("--call",default="AC9HP"); ap.add_argument("--grid",default="EM78"); ap.add_argument("--log",default=os.path.expanduser("~/rigdeck-log.db"))
     ap.add_argument("--fullscreen",action="store_true"); ap.add_argument("--decoder-cmd")
     ap.add_argument("--screenshot"); ap.add_argument("--selftest",action="store_true")
     a=ap.parse_args()
