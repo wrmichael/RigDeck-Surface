@@ -1012,7 +1012,12 @@ def make_handler(engine):
         def do_GET(self):
             u=urlparse(self.path); q=parse_qs(u.query)
             if u.path=="/login": return self._send(200, LOGIN_HTML, "text/html; charset=utf-8")
-            if not self._authed(): return self._send(401,{"error":"login required"})
+            if not self._authed():
+                # Browser page loads get the login form, not JSON; API stays 401.
+                if u.path=="/" or (not u.path.startswith(("/api/","/logs/"))
+                                   and "text/html" in (self.headers.get("Accept") or "")):
+                    return self._send(200, LOGIN_HTML, "text/html; charset=utf-8")
+                return self._send(401,{"error":"login required"})
             if u.path=="/": return self._send(200, HTML, "text/html; charset=utf-8")
             if u.path=="/api/logs":
                 return self._send(200,{"logs":[{"name":n,"view":f"/logs/{n}.txt","download":f"/logs/{n}.txt?download=1"} for n in LOG_NAMES],
@@ -1528,6 +1533,8 @@ def selftest():
     threading.Thread(target=srv.serve_forever,daemon=True).start()
     base=f"http://127.0.0.1:{srv.server_address[1]}"
     # web login: default password rigdeck, unauthenticated blocked
+    login_page=ur.urlopen(base+"/").read().decode()
+    assert "RigDeck Login" in login_page and "password" in login_page.lower(), login_page[:200]
     try:
         ur.urlopen(base+"/api/state"); raise AssertionError("auth not enforced")
     except Exception as ex:
