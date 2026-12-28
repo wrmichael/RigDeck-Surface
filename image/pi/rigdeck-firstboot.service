@@ -1,0 +1,14 @@
+[Unit]
+Description=RigDeck first-boot setup (install GUI/VNC packages)
+After=network-online.target rigdeck-wifi-setup.service
+Wants=network-online.target
+ConditionPathExists=!/etc/rigdeck/firstboot-done
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=infinity
+ExecStart=/opt/rigdeck/firstboot.sh
+
+[Install]
+WantedBy=multi-user.target

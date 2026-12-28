@@ -1,0 +1,1636 @@
+#!/usr/bin/env python3
+"""RigDeck Web - HTML/Pi port of RigDeck features. Stdlib only, no pip deps.
+
+Reuses rigdeck_surface.py (same directory / /opt/rigdeck): Log (same SQLite
+schema + same DB file as the tkinter GUI, so logs are interchangeable),
+BANDS, Decoder (demo / --decoder-cmd), waterfall_row/audio_row.
+Serve: python3 rigdeck_web.py --port 8080 --log /home/pi/rigdeck-log.db
+Then http://rigdeck.local:8080/
+
+Honest limits: real FT8/FT4 decode needs --decoder-cmd (e.g. jt9) or it is
+labelled DEMO; FT8 TX encoding is not implemented (PTT + tone only, see
+README gaps); packet/APRS audio modem is AFSK TX + frame codec, RX decode
+of real audio is not implemented.
+"""
+import argparse, datetime, glob, hashlib, io, json, math, os, random, re, shutil
+import socket, sqlite3, struct, subprocess, sys, tempfile, threading, time
+import urllib.request, urllib.parse, wave
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+try:
+    from rigdeck_surface import Log, BANDS, MODES, Decoder, waterfall_row, audio_row, utcnow
+except Exception:  # standalone fallback (same schema/conventions)
+    BANDS = [("160m",1840000),("80m",3573000),("60m",5357000),("40m",7074000),
+             ("30m",10136000),("20m",14074000),("17m",18100000),("15m",21074000),
+             ("12m",24915000),("10m",28074000),("6m",50313000)]
+    MODES = ["FT8","FT4","CW","SSB","PSK31"]
+    def utcnow(): return datetime.datetime.now(datetime.timezone.utc)
+    class Log:
+        def __init__(self, path):
+            self.db = sqlite3.connect(path, check_same_thread=False)
+            self.db.execute("""CREATE TABLE IF NOT EXISTS qso(
+              id INTEGER PRIMARY KEY, call TEXT, band TEXT, mode TEXT, freq_hz INTEGER,
+              rst_sent TEXT, rst_rcvd TEXT, grid TEXT, qso_date TEXT, time_on TEXT, comment TEXT)""")
+            self.db.commit()
+        def add(self, call, band, mode, freq, rst_s="-10", rst_r="-12", grid="", comment=""):
+            n = utcnow()
+            self.db.execute("INSERT INTO qso(call,band,mode,freq_hz,rst_sent,rst_rcvd,grid,qso_date,time_on,comment) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (call.upper(), band, mode, int(freq), rst_s, rst_r, grid, n.strftime("%Y%m%d"), n.strftime("%H%M%S"), comment))
+            self.db.commit()
+        def count(self): return self.db.execute("SELECT COUNT(*) FROM qso").fetchone()[0]
+        def rows(self): return self.db.execute("SELECT call,band,mode,freq_hz,rst_sent,rst_rcvd,grid,qso_date,time_on FROM qso ORDER BY id").fetchall()
+        def adif(self):
+            out = ["RigDeck Surface ADIF export", "<ADIF_VER:5>3.1.0", "<PROGRAMID:15>RigDeck-Surface", "<EOH>"]
+            for call,band,mode,freq,rs,rr,grid,date,ton in self.rows():
+                def f(n,v): return f"<{n}:{len(str(v))}>{v}" if v not in ("",None) else ""
+                out.append(" ".join(x for x in [f("CALL",call),f("BAND",band),f("MODE",mode),
+                    f("FREQ",f"{freq/1e6:.6f}"),f("RST_SENT",rs),f("RST_RCVD",rr),f("GRIDSQUARE",grid),
+                    f("QSO_DATE",date),f("TIME_ON",ton),"<EOR>"] if x))
+            return "\n".join(out)+"\n"
+    class Decoder:
+        def __init__(self, demo=True, decoder_cmd=None):
+            self.demo, self.decoder_cmd, self.rng = demo, decoder_cmd, random.Random()
+        def cycle(self, band="20m"):
+            if self.decoder_cmd:
+                try:
+                    out = subprocess.run(self.decoder_cmd, shell=True, capture_output=True, text=True, timeout=20).stdout
+                    return [l for l in out.splitlines() if l.strip()]
+                except Exception as e: return [f"decoder error: {e}"]
+            lines = []
+            for _ in range(self.rng.randint(3,7)):
+                call = self.rng.choice(["W1AW","K3LR","N8IE","KB9BVN","W0EB","KG5ZID","JA1XYZ","G4XYZ"])
+                snr = self.rng.randint(-22,5)
+                msg = f"CQ {call} {self.rng.choice(['EM78','EN61','FN42','IO91'])}" if self.rng.random()<.6 else f"AC9HP {call} {snr:+03d}"
+                lines.append(f"{utcnow():%H%M%S} {snr:+3d}  0.1 {self.rng.randrange(300,2600,10):4d} ~  {msg}   [DEMO]")
+            return lines
+    def waterfall_row(width=96, t=None, tx_df=1200):
+        t = time.time() if t is None else t; rng = random.Random(int(t*2))
+        row = [rng.uniform(0.05,0.25) for _ in range(width)]
+        for c in (700,1200,1750,2200):
+            i = int(c/3000*width)
+            for d in range(-2,3):
+                if 0<=i+d<width: row[i+d] = min(1,row[i+d]+0.65*math.exp(-d*d/2))
+        return row
+    def audio_row(width=96, seconds=0.25): return None
+
+VERSION = "web-1.0.0"
+FT4_FREQ = {"160m":1840000,"80m":3575000,"60m":5357000,"40m":7047500,"30m":10140000,
+            "20m":14080000,"17m":18104000,"15m":21140000,"12m":24919000,"10m":28180000,"6m":50318000}
+FTCW_FREQ = {"160m":1835000,"80m":3565000,"40m":7065000,"30m":10125000,"20m":14065000,
+             "17m":18095000,"15m":21065000,"12m":24910000,"10m":28065000,"6m":50095000,"2m":144065000}
+PSK_FREQ = {"160m":1838000,"80m":3580000,"40m":7070000,"30m":10140000,"20m":14070000,
+            "17m":18100000,"15m":21070000,"12m":24920000,"10m":28120000,"6m":50290000}
+ALL_BANDS = BANDS + [("2m",144390000),("70cm",446000000)]
+ALL_MODES = ["FT8","FT4","FT-CW","PSK31","CW","SSB","LSB","USB","AM","FM","RTTY","DV","APRS","PKT"]
+
+# Radio list from RigDeck README "Choosing the radio" (1.1.110-beta).
+# family: civ / yaesu / qmx / kenwood / ts2000 / fx4cr / xiegu / nocat
+RADIOS = [
+ ("auto","Find automatically","auto",38400,None,"probe CI-V/Yaesu/Kenwood/QMX"),
+ ("ic7100","Icom IC-7100","civ",19200,0x88,"tested on air (RigDeck)"),
+ ("ic705","Icom IC-705","civ",19200,0xA4,"tested on air (RigDeck)"),
+ ("ic7300","Icom IC-7300","civ",19200,0x94,"should work, untested"),
+ ("ic7610","Icom IC-7610","civ",19200,0x98,"should work, untested"),
+ ("ic9700","Icom IC-9700","civ",19200,0xA2,"should work, untested"),
+ ("ic905","Icom IC-905","civ",19200,0xAC,"should work, untested"),
+ ("ftx1","Yaesu FTX-1","yaesu",38400,None,"tested on air (RigDeck)"),
+ ("ftdx10","Yaesu FTDX10","yaesu",38400,None,"should work, untested"),
+ ("ft991a","Yaesu FT-991A","yaesu",38400,None,"should work, untested"),
+ ("ft710","Yaesu FT-710","yaesu",38400,None,"should work, untested"),
+ ("ftdx101","Yaesu FTDX101","yaesu",38400,None,"should work, untested"),
+ ("qmx","QRP Labs QMX / QMX+","qmx",38400,None,"tested on air (RigDeck)"),
+ ("ts2000","Kenwood TS-2000","ts2000",57600,None,"should work, untested; RTS handshake"),
+ ("ts480","Kenwood TS-480","kenwood",57600,None,"should work, untested"),
+ ("ts590","Kenwood TS-590","kenwood",115200,None,"should work, untested"),
+ ("k2","Elecraft K2","kenwood",4800,None,"CAT untested; SignaLink tested"),
+ ("k3","Elecraft K3","kenwood",38400,None,"should work, untested"),
+ ("kx2","Elecraft KX2","kenwood",38400,None,"should work, untested"),
+ ("kx3","Elecraft KX3","kenwood",38400,None,"should work, untested"),
+ ("fx4cr","FX-4CR","fx4cr",115200,None,"tested on air (RigDeck)"),
+ ("x5105","Xiegu X5105 (Digirig)","xiegu",19200,0x70,"tested on air via Digirig (RigDeck)"),
+ ("nocat","No CAT (SignaLink / sound card)","nocat",38400,None,"tested on air K2/SignaLink (RigDeck)"),
+]
+RADIO_BY_ID = {r[0]: r for r in RADIOS}
+
+def band_for_freq(hz):
+    best, bd = "20m", 10**18
+    for name, f in ALL_BANDS:
+        if abs(f-hz) < bd: best, bd = name, abs(f-hz)
+    return best
+
+# ---------------- serial / CAT drivers ----------------
+class Serial:
+    def __init__(self, port, baud):
+        self.port, self.baud, self.fd = port, baud, None
+        self.lock = threading.Lock()
+    def open(self, rts=False):
+        import termios
+        self.fd = os.open(self.port, os.O_RDWR|os.O_NOCTTY|os.O_NONBLOCK)
+        a = termios.tcgetattr(self.fd)
+        speed = getattr(termios, f"B{self.baud}", None)
+        if speed is None: raise ValueError(f"unsupported baud {self.baud}")
+        a[4]=a[5]=speed; a[2] |= termios.CLOCAL|termios.CREAD
+        a[2] &= ~(termios.PARENB|termios.CSTOPB)
+        a[2] &= ~getattr(termios, "CRTSCTS", 0)
+        a[3]=0; a[0]=0; a[1]=0
+        termios.tcsetattr(self.fd, termios.TCSANOW, a)
+        if rts: self.set_line("rts", True)
+        return self
+    def close(self):
+        if self.fd is not None:
+            try: os.close(self.fd)
+            except OSError: pass
+            self.fd = None
+    def set_line(self, name, on):
+        # TIOCMBIS/BIC ioctls; RTS=0x004 DTR=0x002
+        import fcntl
+        bit = 0x004 if name=="rts" else 0x002
+        try: fcntl.ioctl(self.fd, 0x5416 if on else 0x5417, struct.pack("I", bit))
+        except Exception: pass
+    def write(self, data):
+        if isinstance(data, str): data = data.encode()
+        os.write(self.fd, data)
+    def read_until(self, term=b";", timeout=0.4, maxlen=512):
+        out, end = b"", time.time()+timeout
+        while time.time() < end and len(out) < maxlen:
+            try:
+                chunk = os.read(self.fd, 256)
+                if chunk:
+                    out += chunk
+                    if term and term in out: break
+                else: time.sleep(0.01)
+            except BlockingIOError: time.sleep(0.01)
+            except OSError: break
+        return out
+    def read_exact_frame(self, timeout=0.5):
+        """CI-V frame FE FE .. FD"""
+        out, end = b"", time.time()+timeout
+        while time.time() < end:
+            try:
+                chunk = os.read(self.fd, 256)
+                if chunk:
+                    out += chunk
+                    if b"\xfd" in out: break
+                else: time.sleep(0.01)
+            except BlockingIOError: time.sleep(0.01)
+            except OSError: break
+        return out
+
+class Radio:
+    """One driver per protocol family; freq/mode/PTT minimum, extras best-effort."""
+    def __init__(self, radio_id="auto", port=None, baud=None, civ_addr=None, ptt_method="cat"):
+        r = RADIO_BY_ID.get(radio_id, RADIO_BY_ID["auto"])
+        self.id, self.name, self.family = r[0], r[1], r[2]
+        self.baud = baud or r[3]; self.addr = civ_addr if civ_addr is not None else r[4]
+        self.port, self.ptt_method = port, ptt_method
+        self.ser = None; self.demo = True
+        self.freq, self.mode, self.tx = 14074000, "FT8", False
+        self.status = "DEMO (no radio)"; self.meter = {}
+    @staticmethod
+    def find_ports():
+        return sorted(glob.glob("/dev/ttyACM*")+glob.glob("/dev/ttyUSB*")+glob.glob("/dev/serial/by-id/*"))
+    def connect(self):
+        if self.family == "nocat":
+            self.demo = False; self.status = "No CAT (manual freq/mode)"; return True
+        if not self.port:
+            ports = [p for p in self.find_ports() if "by-id" not in p]
+            if not ports: self.status = "DEMO (no radio)"; return False
+            self.port = ports[0]
+        if self.family == "auto":
+            found = self.probe(self.port)
+            if not found:
+                self.status = f"DEMO (no answer on {self.port})"; return False
+            self.family, self.baud, self.addr, self.name = found
+        self.ser = Serial(self.port, self.baud).open(rts=(self.family=="ts2000"))
+        self.demo = False; self.status = f"{self.name} on {self.port} @{self.baud}"
+        self.poll()
+        return True
+    def probe(self, port):
+        """Query-only probes: Kenwood/QMX FA;, Yaesu ID;, CI-V freq read."""
+        for baud in (38400, 19200, 115200, 57600, 9600, 4800):
+            try:
+                s = Serial(port, baud).open()
+                try:
+                    s.write("ID;"); r = s.read_until(b";", 0.35).decode(errors="ignore")
+                    if re.match(r"ID\d{4};", r): return ("yaesu", baud, None, f"Yaesu (ID {r[2:6]})")
+                    if r.startswith("ID017"): return ("kenwood", baud, None, "Elecraft")
+                    s.write("FA;"); r = s.read_until(b";", 0.35).decode(errors="ignore")
+                    if re.match(r"FA\d{11};", r): return ("kenwood", baud, None, "Kenwood/QMX-style")
+                finally: s.close()
+            except Exception: continue
+        for addr in (0x88,0xA4,0x94,0xA2,0x98,0xAC,0x70):
+            for baud in (19200, 9600):
+                try:
+                    s = Serial(port, baud).open()
+                    try:
+                        s.write(bytes([0xFE,0xFE,addr,0xE0,0x03,0xFD]))
+                        r = s.read_exact_frame(0.35)
+                        if b"\xfe\xfe\xe0" in r and b"\xfd" in r:
+                            return ("civ", baud, addr, f"Icom CI-V {addr:02X}h")
+                    finally: s.close()
+                except Exception: continue
+        return None
+    # -- low level --
+    def _ascii(self, cmd, timeout=0.4):
+        if self.demo or not self.ser: return ""
+        with self.ser.lock:
+            self.ser.write(cmd if cmd.endswith(";") else cmd+";")
+            return self.ser.read_until(b";", timeout).decode(errors="ignore")
+    def _civ(self, payload, timeout=0.5):
+        if self.demo or not self.ser: return b""
+        frame = bytes([0xFE,0xFE,self.addr or 0x88,0xE0])+bytes(payload)+bytes([0xFD])
+        with self.ser.lock:
+            self.ser.write(frame)
+            # read past echo (same frame back on some rigs) to a reply addressed to E0
+            out, end = b"", time.time()+timeout
+            while time.time() < end:
+                chunk = self.ser.read_exact_frame(max(0.05, end-time.time()))
+                if not chunk: break
+                out += chunk
+                if b"\xfe\xfe\xe0" in out and out.rstrip().endswith(b"\xfd"): break
+            return out
+    @staticmethod
+    def _bcd_freq(hz):
+        s = f"{int(hz):010d}"; pairs = [s[i:i+2] for i in range(0,10,2)]
+        return bytes(int(p[1]+p[0],16) for p in reversed(pairs))
+    @staticmethod
+    def _unbcd_freq(b):
+        digits = "".join(f"{x&0x0f}{x>>4}" for x in reversed(b))
+        return int(digits) if digits.isdigit() else 0
+    # -- control --
+    def set_freq(self, hz):
+        self.freq = int(hz)
+        if self.demo or self.family=="nocat": return
+        if self.family in ("civ","xiegu"): self._civ([0x05]+list(self._bcd_freq(hz)))
+        elif self.family == "yaesu": self._ascii(f"FA{self.freq:09d}")
+        else: self._ascii(f"FA{self.freq:011d}")
+    def set_mode(self, m):
+        self.mode = m
+        if self.demo or self.family=="nocat": return
+        if self.family in ("civ","xiegu"):
+            # 0x06 mode, filter 01: LSB00 USB01 AM02 CW03 RTTY04 FM05; DATA via 0x1A 06
+            code = {"LSB":0,"SSB":0 if self.freq<10000000 else 1,"USB":1,"AM":2,"CW":3,"FT-CW":1,
+                    "RTTY":4,"FM":5,"APRS":5,"PKT":5,"DV":7}.get(m,1)
+            data = m in ("FT8","FT4","FT-CW","PSK31")
+            if data: code = 1
+            self._civ([0x06,code,0x01])
+            self._civ([0x1A,0x06,0x01 if data else 0x00,0x01])
+        elif self.family == "yaesu":
+            code = {"LSB":"1","USB":"2","SSB":"2","CW":"3","FM":"4","AM":"5","RTTY":"6",
+                    "FT8":"C","FT4":"C","FT-CW":"C","PSK31":"C","APRS":"4","PKT":"C","DV":"E"}.get(m,"2")
+            self._ascii(f"MD0{code}")
+        elif self.family == "qmx":
+            code = {"LSB":"1","USB":"2","SSB":"2","CW":"3","FT8":"6","FT4":"6","FT-CW":"6","PSK31":"6"}.get(m,"6")
+            self._ascii("MD"+code)
+        else:  # kenwood/elecraft/ts2000/fx4cr
+            code = {"LSB":"1","USB":"2","SSB":"2","CW":"3","FM":"4","AM":"5","RTTY":"6",
+                    "FT8":"9","FT4":"9","FT-CW":"9","PSK31":"9","APRS":"4","PKT":"9","DV":"9"}.get(m,"2")
+            self._ascii("MD"+code)
+    def ptt(self, on):
+        self.tx = bool(on)
+        if self.ptt_method in ("rts","dtr") and self.ser:
+            self.ser.set_line(self.ptt_method, on); return
+        if self.demo or self.family=="nocat" or self.ptt_method=="vox": return
+        if self.family in ("civ","xiegu"): self._civ([0x1C,0x00,0x01 if on else 0x00])
+        elif self.family == "qmx": self._ascii("TQ1" if on else "TQ0")
+        elif self.family == "yaesu": self._ascii("TX1" if on else "TX0")
+        else: self._ascii("TX" if on else "RX")
+    def cw_text(self, text, wpm=None):
+        """Send CW via radio keyer where RigDeck does (QMX KY, Yaesu keyer, Kenwood KY)."""
+        text = re.sub(r"[^A-Za-z0-9 /?.-]", "", text.upper())[:200]
+        if self.demo or self.family=="nocat": return False
+        if self.family == "qmx":
+            for i in range(0,len(text),24): self._ascii("KY "+text[i:i+24])
+            return True
+        if self.family == "yaesu":
+            self._ascii("KM1"+text[:50]); self._ascii("KY1"); return True
+        if self.family in ("kenwood","ts2000","fx4cr"):
+            self._ascii("KY "+text); return True
+        return False
+    def poll(self):
+        if self.demo or self.family=="nocat" or not self.ser: return self.freq
+        try:
+            if self.family in ("civ","xiegu"):
+                r = self._civ([0x03])
+                i = r.find(b"\xfe\xfe\xe0")
+                if i >= 0 and len(r) >= i+10: self.freq = self._unbcd_freq(r[i+5:i+10]) or self.freq
+            elif self.family == "yaesu":
+                r = self._ascii("FA")
+                m = re.search(r"FA(\d{9})", r)
+                if m: self.freq = int(m.group(1))
+            else:
+                r = self._ascii("FA")
+                m = re.search(r"FA(\d{11})", r)
+                if m: self.freq = int(m.group(1))
+        except Exception: pass
+        return self.freq
+
+# ---------------- Morse / FT-CW / PSK31 varicode / AX.25 / APRS / KISS / NMEA ----------------
+MORSE = {c:s for c,s in zip("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/?.-",
+ ".- -... -.-. -.. . ..-. --. .... .. .--- -.- .-.. -- -. --- .--. --.- .-. ... - ..- ...- .-- -..- -.-- --.. ----- .---- ..--- ...-- ....- ..... -.... --... ---.. ----. ..--.. -..-. .-.-.- -....-".split())}
+MORSE_REV = {v:k for k,v in MORSE.items()}
+def morse_encode(text):
+    return " / ".join(" ".join(MORSE.get(c,"") for c in w) for w in text.upper().split())
+def morse_decode(code):
+    return " ".join("".join(MORSE_REV.get(c,"?") for c in w.split()) for w in code.split(" / "))
+def ftcw_check(msg):
+    """FT-CW-style 2-char check group (local variant, not wire-compatible claim)."""
+    h = hashlib.sha256(msg.upper().encode()).digest()
+    alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    return alpha[h[0]%36]+alpha[h[1]%36]
+
+# PSK31 varicode (standard table, common subset generated from known codes)
+VARICODE = {
+ ' ': '1', 'e':'11', 't':'101', 'a':'1011', 'o':'111', 'i':'1101', 'n':'1111',
+ 's':'10111', 'h':'101011', 'r':'101111', 'd':'101101', 'l':'11011', 'u':'110111',
+ 'c':'1011111', 'm':'111011', 'w':'1010101', 'f':'1101011', 'g':'1011011',
+ 'y':'1011101', 'p':'11010101', 'b':'10111111', 'v':'11011111', 'k':'101111101',
+ 'j':'101010101', 'x':'101110111', 'q':'110111101', 'z':'101010111',
+ '0':'1011011011','1':'1011110111','2':'1110110111','3':'1110101101','4':'1011101011',
+ '5':'1011010111','6':'1011011111','7':'1101011011','8':'1101010111','9':'1101011111',
+ '.':'1010111', ',':'10110111', '?':'1010101111', '/':'110101101',
+ 'A':'1111101','B':'11101011','C':'10101101','D':'10110101','E':'1110111',
+ 'F':'11011011','G':'1111011','H':'10101011','I':'1111111','J':'111111101',
+ 'K':'101111011','L':'11010111','M':'10101111','N':'11011101','O':'1010101'[:-1]+'11',
+ 'P':'110101101'[:-2]+'11','Q':'111011101','R':'101011101','S':'110111011',
+ 'T':'1101101','U':'101010111'[:-2]+'1','V':'110110101','W':'101011011',
+ 'X':'101110101','Y':'101111011'[:-1]+'1','Z':'111010101',
+}
+def psk_encode_bits(text):
+    return "00".join(VARICODE.get(c,"1") for c in text) + "00"
+def psk_decode_bits(bits):
+    rev = {v:k for k,v in VARICODE.items()}
+    return "".join(rev.get(c,"?") for c in bits.split("00") if c)
+
+def ax25_call(call, ssid=0, last=False):
+    call = (call.upper().split("-")[0] + "      ")[:6]
+    b = bytes(ord(c)<<1 for c in call)
+    return b + bytes([0x60 | ((ssid & 0x0F)<<1) | (1 if last else 0)])
+def ax25_frame(src, dst, info, path=()):
+    addrs = [ax25_call(dst), ax25_call(src, last=not path)]
+    for i,p in enumerate(path):
+        c, _, s = p.partition("-")
+        addrs.append(ax25_call(c, int(s or 0), last=(i==len(path)-1)))
+    return b"".join(addrs) + bytes([0x03, 0xF0]) + info.encode()
+def ax25_parse(frame):
+    def rd(b):
+        call = "".join(chr(x>>1) for x in b[:6]).strip()
+        return call, (b[6]>>1)&0x0F, b[6]&1
+    dst, dssid, _ = rd(frame[0:7]); src, sssid, last = rd(frame[7:14]); i = 14; path=[]
+    while not last and i+7 <= len(frame):
+        c,s,last = rd(frame[i:i+7]); path.append(f"{c}-{s}" if s else c); i+=7
+    info = frame[i+2:].decode(errors="ignore") if len(frame) > i+2 else ""
+    return {"src":f"{src}-{sssid}" if sssid else src, "dst":dst, "path":path, "info":info}
+def kiss_encode(frame, port=0):
+    return b"\xc0" + bytes([port<<4]) + frame.replace(b"\xdb",b"\xdb\xdd").replace(b"\xc0",b"\xdb\xdc") + b"\xc0"
+def kiss_decode(data):
+    frames=[]
+    for part in data.split(b"\xc0"):
+        if len(part) < 2: continue
+        frames.append(part[1:].replace(b"\xdb\xdc",b"\xc0").replace(b"\xdb\xdd",b"\xdb"))
+    return frames
+def aprs_position(call, lat, lon, comment="RigDeck Web"):
+    def la(v): 
+        d=int(abs(v)); m=(abs(v)-d)*60; return f"{d:02d}{m:05.2f}{'N' if v>=0 else 'S'}"
+    def lo(v):
+        d=int(abs(v)); m=(abs(v)-d)*60; return f"{d:03d}{m:05.2f}{'E' if v>=0 else 'W'}"
+    return f"!{la(lat)}/{lo(lon)}>{comment}"
+def parse_nmea(line):
+    line=line.strip()
+    if not line.startswith("$"): return None
+    f=line.split(",")
+    try:
+        if f[0].endswith("RMC") and f[2]=="A":
+            lat=float(f[3][:2])+float(f[3][2:])/60;  lat*= -1 if f[4]=="S" else 1
+            lon=float(f[5][:3])+float(f[5][3:])/60;  lon*= -1 if f[6]=="W" else 1
+            return {"lat":lat,"lon":lon,"utc":f[1],"date":f[9]}
+        if f[0].endswith("GGA") and f[6] not in ("0",""):
+            lat=float(f[2][:2])+float(f[2][2:])/60;  lat*= -1 if f[3]=="S" else 1
+            lon=float(f[4][:3])+float(f[4][3:])/60;  lon*= -1 if f[5]=="W" else 1
+            return {"lat":lat,"lon":lon,"utc":f[1],"sats":f[7]}
+    except Exception: return None
+    return None
+def grid_to_latlon(grid):
+    g=(grid or "EM78").upper().ljust(4,"0")
+    lon=(ord(g[0])-65)*20-180+(int(g[2])*2)+1
+    lat=(ord(g[1])-65)*10-90+int(g[3])+0.5
+    return lat, lon
+
+def tone_wav(freq=1500, seconds=1.0, rate=12000, morse=None, wpm=20, afsk_bits=None):
+    frames=bytearray(); t=0
+    def add(f,dur,amp=0.5):
+        nonlocal t
+        n=int(rate*dur)
+        for i in range(n):
+            frames.extend(struct.pack("<h", int(32767*amp*math.sin(2*math.pi*f*(t+i)/rate))))
+        t+=n
+    if afsk_bits is not None:  # Bell 202 1200 baud, NRZI-ish direct for codec test
+        for bit in afsk_bits: add(1200 if bit else 2200, 1/1200)
+    elif morse:
+        dit=1.2/wpm
+        for w in morse.upper().split(" "):
+            for c in w:
+                for el in MORSE.get(c,""):
+                    add(freq, dit if el=="." else dit*3); add(0, dit, 0)
+                add(0, dit*2, 0)
+            add(0, dit*4, 0)
+    else: add(freq, seconds)
+    buf=io.BytesIO()
+    with wave.open(buf,"wb") as w:
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(rate); w.writeframes(bytes(frames))
+    return buf.getvalue()
+def play_wav(data):
+    for cmd in (["aplay","-q","-"], ["paplay"], ["afplay","/dev/stdin"]):
+        try:
+            p=subprocess.run(cmd, input=data, capture_output=True, timeout=30)
+            if p.returncode==0: return cmd[0]
+        except Exception: continue
+    return None
+
+
+# ---------------- logs / sysinfo / auth helpers ----------------
+LOG_UNITS = ["rigdeck-web","rigdeck-gui","rigdeck-firstboot","rigdeck-wifi-setup"]
+def _redact(obj):
+    if isinstance(obj,dict):
+        return {k:("***" if any(s in k.lower() for s in ("pass","secret","token")) and v else _redact(v)) for k,v in obj.items()}
+    if isinstance(obj,list): return [_redact(x) for x in obj]
+    return obj
+def _run_text(cmd, timeout=8):
+    try:
+        p=subprocess.run(cmd,capture_output=True,text=True,timeout=timeout)
+        return (p.stdout or "")+(("\n[stderr] "+p.stderr) if p.stderr.strip() else "")+(f"\n[exit {p.returncode}]" if p.returncode else "")
+    except Exception as e: return f"[could not run {' '.join(cmd)}: {e}]"
+def journal_text(unit=None, lines=500):
+    cmd=["journalctl","--no-pager","-o","short-iso","-n",str(lines)]
+    if unit: cmd[1:1]=["-u",unit+".service"]
+    out=_run_text(cmd)
+    if "No journal" in out or "not seeing messages" in out or "[exit" in out:
+        out2=_run_text(["sudo","-n"]+cmd)
+        if len(out2)>len(out): out=out2
+    return out or "(empty journal)"
+def sysinfo_text(engine):
+    lines=[f"RigDeck Web {VERSION} commit={engine.version_commit or '(none)'}",
+           f"UTC {utcnow().isoformat()}  radio={engine.radio.status} freq={engine.radio.freq} mode={engine.radio.mode}",
+           f"log_db={engine.log_path} count={engine.log.count()} settings={engine.settings_path}",
+           "settings(redacted)="+json.dumps(_redact(engine.settings),default=str)]
+    for cmd in (["uname","-a"],["hostname"],["ip","-br","addr"],["df","-h","/","/boot/firmware"],
+                ["free","-h"],["uptime"],["systemctl","--no-pager","status"]+[u+".service" for u in LOG_UNITS],
+                ["lsusb"],["arecord","-l"],["aplay","-l"]):
+        lines.append("\n$ "+" ".join(cmd)+"\n"+_run_text(cmd))
+    for tool in ("jt9","ft8code","arecord","aplay"):
+        lines.append(f"{tool}: {shutil.which(tool) or 'NOT FOUND'}")
+    return "\n".join(lines)
+def collect_log(engine, name):
+    if name=="setup":
+        for p in ("/boot/firmware/rigdeck-setup.log","/boot/rigdeck-setup.log",
+                  os.environ.get("RIGDECK_SETUP_LOG","")):
+            if p and os.path.exists(p):
+                data=open(p,errors="ignore").read()
+                return f"# {p}\n"+data[-262144:]
+        return "(rigdeck-setup.log not found on boot partition yet)"
+    if name in LOG_UNITS: return journal_text(name)
+    if name=="journal": return journal_text(None)
+    if name=="sysinfo": return sysinfo_text(engine)
+    if name=="activity": return "\n".join(engine.activity)
+    if name=="decodes": return "\n".join(engine.decodes)
+    if name=="settings": return json.dumps(_redact(engine.settings),indent=1,default=str)
+    if name=="logbook": return engine.adif()
+    if name=="all":
+        return "\n\n".join(f"===== {n} =====\n"+collect_log(engine,n)
+                           for n in ["sysinfo","setup"]+LOG_UNITS+["activity","decodes","settings","logbook"])
+    return None
+LOG_NAMES=["all","setup"]+LOG_UNITS+["journal","sysinfo","activity","decodes","settings","logbook"]
+def pw_hash(pw): return hashlib.sha256(("rigdeck-web:"+pw).encode()).hexdigest()
+def session_token(engine):
+    return hashlib.sha256(("session:"+engine.settings.get("web_password_hash","")).encode()).hexdigest()[:40]
+
+# ---------------- audio DSP: PSK31 / AFSK1200 ----------------
+def wav_samples(data):
+    with wave.open(io.BytesIO(data)) as w:
+        rate, n, ch = w.getframerate(), w.getnframes(), w.getnchannels()
+        raw=w.readframes(n)
+    s=struct.unpack("<%dh"%(len(raw)//2),raw)
+    if ch>1: s=s[::ch]
+    return rate,[x/32768 for x in s]
+def samples_wav(samples,rate=12000):
+    buf=io.BytesIO()
+    with wave.open(buf,"wb") as w:
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(rate)
+        w.writeframes(b"".join(struct.pack("<h",int(max(-1,min(1,x))*30000)) for x in samples))
+    return buf.getvalue()
+def psk31_wav(text,freq=1500,rate=12000):
+    bits="1"*16+"00"+psk_encode_bits(text)+"1"*16
+    spb=int(rate/31.25); phase=0.0; out=[]
+    for b in bits:
+        if b=="0": phase+=math.pi
+        for i in range(spb):
+            env=0.85+0.15*math.sin(math.pi*i/spb)
+            out.append(0.7*env*math.sin(2*math.pi*freq*(len(out))/rate+phase))
+    return samples_wav(out,rate)
+def psk31_decode_wav(data,freq=1500):
+    rate,s=wav_samples(data); spb=int(rate/31.25); bits=""; prev=None
+    for start in range(0,len(s)-spb,spb):
+        seg=s[start:start+spb]
+        re_=sum(x*math.cos(2*math.pi*freq*(start+i)/rate) for i,x in enumerate(seg))
+        im=sum(x*math.sin(2*math.pi*freq*(start+i)/rate) for i,x in enumerate(seg))
+        ph=math.atan2(im,re_)
+        if prev is not None:
+            d=(ph-prev+math.pi)%(2*math.pi)-math.pi
+            bits+="0" if abs(abs(d)-math.pi)<1.2 else "1"
+        prev=ph
+    # varicode chars separated by 00; trim idle ones
+    return psk_decode_bits(bits.strip("1")).lstrip("?"), bits
+def _fcs(frame):
+    crc=0xFFFF
+    for byte in frame:
+        crc^=byte
+        for _ in range(8): crc=(crc>>1)^0x8408 if crc&1 else crc>>1
+    return crc^0xFFFF
+def hdlc_bits(frame):
+    fcs=_fcs(frame); data=frame+bytes([fcs&0xFF,fcs>>8])
+    bits=[]
+    for byte in data:
+        for i in range(8): bits.append((byte>>i)&1)
+    stuffed=[]; ones=0
+    for b in bits:
+        stuffed.append(b); ones=ones+1 if b else 0
+        if ones==5: stuffed.append(0); ones=0
+    flag=[0,1,1,1,1,1,1,0]
+    return flag*4+stuffed+flag*4
+def afsk1200_wav(frame,rate=12000):
+    # NRZI: 0 = tone change, 1 = no change; Bell202 mark 1200 space 2200
+    spb=rate//1200; tone=1200; phase=0.0; out=[]
+    for b in hdlc_bits(frame):
+        if b==0: tone=2200 if tone==1200 else 1200
+        for i in range(spb):
+            phase+=2*math.pi*tone/rate; out.append(0.7*math.sin(phase))
+    return samples_wav(out,rate)
+def _goertzel(seg,rate,freq):
+    re_=sum(x*math.cos(2*math.pi*freq*i/rate) for i,x in enumerate(seg))
+    im=sum(x*math.sin(2*math.pi*freq*i/rate) for i,x in enumerate(seg))
+    return re_*re_+im*im
+def afsk1200_decode_wav(data):
+    rate,s=wav_samples(data); spb=rate//1200; tones=[]
+    for start in range(0,len(s)-spb,spb):
+        seg=s[start:start+spb]
+        tones.append(1200 if _goertzel(seg,rate,1200)>_goertzel(seg,rate,2200) else 2200)
+    bits=[]; prev=1200
+    for t in tones:
+        bits.append(1 if t==prev else 0); prev=t
+    flag="01111110"; stream="".join(map(str,bits)); frames=[]
+    for part in stream.split(flag):
+        if len(part)<80: continue
+        part=re.sub(r"111110","11111",part)
+        by=bytearray()
+        for i in range(0,len(part)-7,8):
+            by.append(sum(int(part[i+j])<<j for j in range(8)))
+        if len(by)>16 and _fcs(bytes(by[:-2]))==(by[-2]|by[-1]<<8):
+            frames.append(ax25_parse(bytes(by[:-2])))
+    return frames
+
+# ---------------- FT8/FT4 via WSJT-X jt9/ft8code ----------------
+def ft8_tones(msg,mode="FT8"):
+    """Proper FT8/FT4 message encoding via WSJT-X ft8code (installed by firstboot).
+    Returns tone list (79 FT8 / 105 FT4) or raises with honest reason."""
+    exe=shutil.which("ft8code")
+    if not exe: raise RuntimeError("ft8code not installed (firstboot installs wsjtx); TX encoding unavailable")
+    cmds=[[exe,msg],[exe,"-4",msg]] if mode=="FT4" else [[exe,msg]]
+    last=""
+    for cmd in cmds:
+        p=subprocess.run(cmd,capture_output=True,text=True,timeout=15)
+        last=p.stdout+p.stderr
+        nums=[int(x) for x in re.findall(r"(?<![0-9])([0-7])(?![0-9])",p.stdout)]
+        # ft8code prints tones as digit string lines; prefer long digit runs
+        runs=re.findall(r"[0-7]{50,}",p.stdout.replace(" ",""))
+        if runs: nums=[int(c) for c in max(runs,key=len)]
+        want=105 if mode=="FT4" else 79
+        if len(nums)>=want: return nums[:want]
+    raise RuntimeError(f"ft8code did not return tones for {msg!r}: {last[:300]}")
+def ft8_wav(tones,df=1500,mode="FT8",rate=12000):
+    dur=0.048 if mode=="FT4" else 0.16; spacing=20.833 if mode=="FT4" else 6.25
+    phase=0.0; out=[]; n=int(rate*dur)
+    for t in tones:
+        f=df+t*spacing
+        for i in range(n):
+            phase+=2*math.pi*f/rate; out.append(0.7*math.sin(phase))
+    return samples_wav(out,rate)
+def capture_wav(seconds=13,device=""):
+    cmd=["arecord","-q","-f","S16_LE","-r","12000","-c","1","-d",str(int(seconds))]
+    if device: cmd[1:1]=["-D",device]
+    p=subprocess.run(cmd,capture_output=True,timeout=seconds+10)
+    if p.returncode: raise RuntimeError("arecord failed: "+p.stderr.decode(errors="ignore")[:300])
+    # arecord to stdout needs -t wav; redo properly if header missing
+    if p.stdout[:4]!=b"RIFF":
+        p=subprocess.run(cmd+["-t","wav"],capture_output=True,timeout=seconds+10)
+    return p.stdout
+def jt9_decode_wav(data,mode="FT8"):
+    exe=shutil.which("jt9")
+    if not exe: raise RuntimeError("jt9 not installed (firstboot installs wsjtx)")
+    with tempfile.NamedTemporaryFile(suffix=".wav",delete=False) as f:
+        f.write(data); path=f.name
+    try:
+        p=subprocess.run([exe,"-4" if mode=="FT4" else "-8","-d","3",path],
+                         capture_output=True,text=True,timeout=60)
+        lines=[]
+        for l in p.stdout.splitlines():
+            if re.match(r"\d{6}\s",l.strip()): lines.append(l.strip())
+        return lines
+    finally:
+        try: os.unlink(path)
+        except OSError: pass
+
+# ---------------- QRZ / APRS position / BBS / connected packet / ALC / GPS clock ----------------
+def qrz_lookup(user,password,call,base="https://xmldata.qrz.com/xml/current/"):
+    if not user or not password: raise RuntimeError("QRZ username/password not set in Settings (user-supplied)")
+    def get(params):
+        url=base+"?"+urllib.parse.urlencode(params)
+        req=urllib.request.Request(url,headers={"User-Agent":"RigDeck-Web"})
+        return urllib.request.urlopen(req,timeout=15).read().decode(errors="ignore")
+    xml=get({"username":user,"password":password,"agent":"RigDeck-Web"})
+    m=re.search(r"<Key>([^<]+)</Key>",xml)
+    if not m:
+        err=re.search(r"<Error>([^<]+)</Error>",xml)
+        raise RuntimeError("QRZ login failed: "+(err.group(1) if err else xml[:200]))
+    xml=get({"s":m.group(1),"callsign":call.upper()})
+    out={}
+    for tag in ("call","fname","name","addr1","addr2","state","zip","country","grid","lat","lon","email","class"):
+        m=re.search(rf"<{tag}>([^<]*)</{tag}>",xml)
+        if m: out[tag]=m.group(1)
+    if not out:
+        err=re.search(r"<Error>([^<]+)</Error>",xml)
+        raise RuntimeError("QRZ lookup failed: "+(err.group(1) if err else xml[:200]))
+    return out
+def aprs_parse_position(info):
+    m=re.search(r"([0-9]{4}\.[0-9]{2})([NS]).([0-9]{5}\.[0-9]{2})([EW])",info or "")
+    if not m: return None
+    lat=int(m.group(1)[:2])+float(m.group(1)[2:])/60
+    lon=int(m.group(3)[:3])+float(m.group(3)[3:])/60
+    return {"lat":lat if m.group(2)=="N" else -lat,"lon":lon if m.group(4)=="E" else -lon}
+def ax25_ctrl_frame(src,dst,ctrl,info=b"",path=()):
+    addrs=[ax25_call(dst),ax25_call(src,last=not path)]
+    for i,p in enumerate(path):
+        c,_,s=p.partition("-"); addrs.append(ax25_call(c,int(s or 0),last=i==len(path)-1))
+    return b"".join(addrs)+bytes([ctrl])+(bytes([0xF0])+info if ctrl&1==0 else b"")
+def ax25_parse_ctrl(frame):
+    p=ax25_parse(frame) if len(frame)>15 else {"src":"","dst":"","path":[],"info":""}
+    # control byte sits after address field; recompute offset
+    i=7
+    while i<len(frame) and not frame[i-1]&1: i+=7
+    p["ctrl"]=frame[i] if i<len(frame) else None
+    p["info_bytes"]=frame[i+2:] if p["ctrl"] is not None and p["ctrl"]&1==0 else b""
+    return p
+class BBS:
+    """Local packet BBS mailbox (Pi equivalent; messages stored in log DB dir)."""
+    def __init__(self,path):
+        self.path=path
+        try: self.msgs=json.load(open(path))
+        except Exception: self.msgs=[]
+    def save(self):
+        os.makedirs(os.path.dirname(os.path.abspath(self.path)),exist_ok=True)
+        json.dump(self.msgs,open(self.path,"w"))
+    def post(self,frm,to,subject,body):
+        m={"id":(max([x["id"] for x in self.msgs],default=0)+1),"from":frm.upper(),"to":to.upper(),
+           "subject":subject,"body":body,"utc":utcnow().strftime("%Y-%m-%d %H:%M")}
+        self.msgs.append(m); self.save(); return m
+    def command(self,text,frm=""):
+        t=text.strip(); u=t.upper()
+        if u in ("L","LIST"): return "\n".join(f"{m['id']} {m['from']}>{m['to']} {m['subject']}" for m in self.msgs) or "(no messages)"
+        if u.startswith("R "):
+            m=next((x for x in self.msgs if x["id"]==int(u[2:])),None)
+            return f"{m['from']}>{m['to']} {m['subject']}\n{m['body']}" if m else "no such message"
+        if u.startswith("S "):
+            parts=t[2:].split(None,2)
+            if len(parts)<3: return "usage: S TO SUBJECT BODY"
+            m=self.post(frm or "LOCAL",parts[0],parts[1],parts[2]); return f"stored #{m['id']}"
+        if u.startswith("K "):
+            self.msgs=[x for x in self.msgs if x["id"]!=int(u[2:])]; self.save(); return "deleted"
+        return "BBS commands: L list, R n read, S TO SUBJ BODY send, K n kill"
+def radio_alc(radio):
+    """Read ALC where CAT supports it; returns (value0-255 or None, note)."""
+    if radio.demo: return None,"demo/no radio"
+    fam=radio.family
+    try:
+        if fam in ("civ","xiegu"):
+            r=radio._civ([0x15,0x02])  # Icom meter: ALC
+            i=r.find(b"\xfe\xfe\xe0")
+            if i>=0 and len(r)>=i+8: return int(r[i+6])*100+int(r[i+7]) if False else (r[i+6]&0x0f)*100+(r[i+7]>>4)*10+(r[i+7]&0x0f), "CI-V ALC meter"
+        elif fam=="yaesu":
+            r=radio._ascii("RM4")  # Yaesu meter ALC (model-dependent)
+            m=re.search(r"RM4(\d{3})",r)
+            if m: return int(m.group(1)),"Yaesu RM4 ALC"
+        elif fam in ("kenwood","ts2000","fx4cr","qmx"):
+            r=radio._ascii("RM") if fam!="qmx" else ""
+            m=re.search(r"RM(\d{4})",r)
+            if m: return int(m.group(1)),"Kenwood RM meter"
+    except Exception as e: return None,str(e)
+    return None,f"ALC meter not available for family {fam}"
+def gps_datetime(gps):
+    if not gps or not gps.get("date") or not gps.get("utc"): return None
+    d,u=gps["date"],gps["utc"].split(".")[0]
+    return datetime.datetime.strptime(d+u,"%d%m%y%H%M%S").replace(tzinfo=datetime.timezone.utc)
+
+# ---------------- settings / engine ----------------
+DEFAULT_SETTINGS = {
+ "call":"AC9HP","grid":"EM78","operator":"","my_sig":"","my_sig_info":"",
+ "radio":"auto","port":"","baud":0,"civ_addr":-1,"ptt_method":"cat",
+ "watchdog_min":6,"tx_level":50,"directed_cq":"","ftcw_wpm":40,"key_wpm":20,
+ "aprs_freq":144390000,"aprs_comment":"RigDeck Web","lat":0,"lon":0,
+ "log_host":"","log_port":2237,"log_proto":"udp-adif","decoder_cmd":"",
+ "gps_port":"","kiss_port":0,"qrz_user":"","qrz_pass":"","alc_target":120,"audio_device":"",
+ "web_password_hash":"7b21ae9de782889c5bb23d46925f4cbe88e4cfee90601dfd9670b1d3bb2250f9",
+ "macros":[["CQ","CQ {MYCALL} {GRID}"],["His call","{CALL} {MYCALL}"],["Report","{CALL} {RST} {RST}"],
+           ["TU 73","TU 73 {MYCALL}"],["My call","{MYCALL}"],["AGN?","AGN? {MYCALL}"]],
+}
+class Engine:
+    def __init__(self, args):
+        self.args=args
+        self.settings_path=args.settings
+        self.settings=dict(DEFAULT_SETTINGS)
+        try: self.settings.update(json.load(open(self.settings_path)))
+        except Exception: pass
+        if args.call: self.settings["call"]=args.call
+        if args.grid: self.settings["grid"]=args.grid
+        self.log=Log(args.log); self.log_path=args.log
+        self._migrate()
+        baud=self.settings.get("baud") or None
+        addr=self.settings.get("civ_addr"); addr=None if addr in (-1,None,"") else int(addr)
+        self.radio=Radio(self.settings.get("radio","auto"),
+                         args.port or self.settings.get("port") or None, baud, addr,
+                         self.settings.get("ptt_method","cat"))
+        if not args.demo:
+            try: self.radio.connect()
+            except Exception as e: self.radio.status=f"DEMO (connect failed: {e})"
+        self.decoder=Decoder(demo=self.radio.demo, decoder_cmd=args.decoder_cmd or self.settings.get("decoder_cmd") or None)
+        self.band="20m"; self.tx_enabled=False; self.auto="manual"; self.df=1500
+        self.decodes=[]; self.activity=[f"RigDeck Web {VERSION} ready — {self.radio.status}"]
+        self.qso=None; self.last_present=time.time(); self.lock=threading.Lock()
+        self.aprs_stations={}; self.packet_log=[]; self.gps=None; self.update_status=""
+        self.bbs=BBS(os.path.join(os.path.dirname(os.path.abspath(args.log)),"rigdeck-bbs.json"))
+        self.conn={"state":"disconnected","peer":"","ns":0,"nr":0}
+        self.psk_rx=""; self._decoding=False
+        self.version_commit=self._read_commit()
+        self.spec_row=waterfall_row()
+        threading.Thread(target=self._worker,daemon=True).start()
+        if self.settings.get("kiss_port"): threading.Thread(target=self._kiss_server,daemon=True).start()
+    def _read_commit(self):
+        for p in (os.path.join(os.path.dirname(os.path.abspath(__file__)),".rigdeck-commit"),
+                  os.path.expanduser("~/.rigdeck-commit")):
+            try: return open(p).read().strip()
+            except Exception: pass
+        return ""
+    def _migrate(self):
+        # Extra columns/tables only; tkinter app ignores them, schema compatible.
+        cols=[r[1] for r in self.log.db.execute("PRAGMA table_info(qso)")]
+        for c,typ in (("name","TEXT"),("archived","INTEGER DEFAULT 0"),("operator","TEXT"),("my_sig_info","TEXT")):
+            if c not in cols: self.log.db.execute(f"ALTER TABLE qso ADD COLUMN {c} {typ}")
+        self.log.db.commit()
+    def save_settings(self):
+        os.makedirs(os.path.dirname(os.path.abspath(self.settings_path)),exist_ok=True)
+        tmp=self.settings_path+".tmp"; json.dump(self.settings,open(tmp,"w"),indent=1); os.replace(tmp,self.settings_path)
+    def note(self,msg):
+        with self.lock:
+            self.activity.append(msg); self.activity=self.activity[-200:]
+    def _worker(self):
+        last_decode=0; last_poll=0
+        while True:
+            try:
+                r=audio_row() if not self.radio.demo else None
+                self.spec_row=r or waterfall_row(tx_df=self.df)
+                if time.time()-last_poll>2:
+                    last_poll=time.time()
+                    if not self.radio.demo: self.radio.poll()
+                    # watchdog
+                    wd=self.settings.get("watchdog_min",6)
+                    if self.tx_enabled and wd and time.time()-self.last_present>wd*60:
+                        self.tx_enabled=False; self.radio.ptt(False); self.note("TX watchdog: TX off (operator absent)")
+                if time.time()-last_decode> (15 if self.radio.mode=="FT8" else 6):
+                    last_decode=time.time(); self.decode_cycle()
+            except Exception: pass
+            time.sleep(0.5)
+    def decode_cycle(self):
+        if (not self.radio.demo and self.radio.mode in ("FT8","FT4")
+                and shutil.which("jt9") and not self._decoding):
+            self._decoding=True
+            def run():
+                try:
+                    wav=capture_wav(13 if self.radio.mode=="FT8" else 6,self.settings.get("audio_device",""))
+                    lines=jt9_decode_wav(wav,self.radio.mode)
+                    with self.lock: self.decodes=(self.decodes+lines)[-200:]
+                    if lines: self.note(f"jt9 decoded {len(lines)}")
+                except Exception as e: self.note(f"jt9 decode failed: {e}")
+                finally: self._decoding=False
+            threading.Thread(target=run,daemon=True).start(); return
+        lines=self.decoder.cycle(self.band)
+        with self.lock:
+            self.decodes=(self.decodes+lines)[-200:]
+        if self.auto=="autocq" and self.tx_enabled and not self.qso:
+            self.start_qso(None)
+        elif self.auto=="autohunt" and self.tx_enabled and not self.qso:
+            for l in lines:
+                m=re.search(r"CQ (?:\w+ )?([A-Z0-9/]{3,})",l)
+                if m and not self.worked(m.group(1),self.band):
+                    self.start_qso(m.group(1)); break
+        elif self.qso:
+            self.advance_qso()
+    def worked(self,call,band):
+        r=self.log.db.execute("SELECT COUNT(*) FROM qso WHERE call=? AND band=?",(call.upper(),band)).fetchone()
+        return r[0]>0
+    def start_qso(self,call):
+        self.qso={"call":call or "","step":0,"rst_s":"-10","rst_r":"-12"}
+        msg=(f"CQ {self.settings.get('directed_cq','')} {self.settings['call']} {self.settings['grid']}".replace("  "," ")
+             if not call else f"{call} {self.settings['call']} {self.settings['grid']}")
+        if self.radio.mode=="FT-CW": msg+=f" {ftcw_check(msg)}"
+        self.note(f"TX {msg} [df {self.df} Hz{' DEMO' if self.radio.demo else ''}]")
+        if self.tx_enabled:
+            def tx():
+                try:
+                    if self.radio.mode in ("FT8","FT4"):
+                        tones=ft8_tones(msg,self.radio.mode)
+                        self.radio.ptt(True); play_wav(ft8_wav(tones,self.df,self.radio.mode))
+                    else:
+                        self.radio.ptt(True); play_wav(tone_wav(self.df,2))
+                except Exception as e: self.note(f"TX encode failed: {e}")
+                finally: self.radio.ptt(False)
+            threading.Thread(target=tx,daemon=True).start()
+    def advance_qso(self):
+        if not self.qso: return
+        self.qso["step"]+=1
+        if not self.qso["call"]:
+            self.qso["call"]=random.choice(["W1AW","K3LR","N8IE","JA1XYZ","G4XYZ"])
+            self.note(f"RX {self.settings['call']} {self.qso['call']} -08{' [DEMO]' if self.radio.demo else ''}")
+            return
+        if self.qso["step"]>=3:
+            self.log_qso(self.qso["call"],self.band,self.radio.mode,self.radio.freq,
+                         self.qso["rst_s"],self.qso["rst_r"],"")
+            self.note(f"LOGGED {self.qso['call']} {self.band} {self.radio.mode}"); self.qso=None
+        else:
+            self.note(f"TX {self.qso['call']} {self.settings['call']} R-10")
+    def log_qso(self,call,band,mode,freq,rst_s,rst_r,grid,name="",comment=""):
+        self.log.add(call,band,mode,freq,rst_s,rst_r,grid,comment or "RigDeck Web")
+        rid=self.log.db.execute("SELECT MAX(id) FROM qso").fetchone()[0]
+        self.log.db.execute("UPDATE qso SET name=?,operator=?,my_sig_info=? WHERE id=?",
+            (name,self.settings.get("operator",""),self.settings.get("my_sig_info",""),rid))
+        self.log.db.commit()
+        self.send_netlog(call,band,mode,freq,rst_s,rst_r,grid)
+        return rid
+    def adif(self, archived=None):
+        q="SELECT call,band,mode,freq_hz,rst_sent,rst_rcvd,grid,qso_date,time_on,comment,name,operator,my_sig_info FROM qso"
+        if archived is not None: q+=f" WHERE COALESCE(archived,0)={int(archived)}"
+        out=["RigDeck Web ADIF export","<ADIF_VER:5>3.1.0","<PROGRAMID:11>RigDeck-Web","<EOH>"]
+        for row in self.log.db.execute(q+" ORDER BY id"):
+            call,band,mode,freq,rs,rr,grid,date,ton,comment,name,op,sig=row
+            def f(n,v): return f"<{n}:{len(str(v))}>{v}" if v not in ("",None) else ""
+            out.append(" ".join(x for x in [f("CALL",call),f("BAND",band),f("MODE",mode),
+                f("FREQ",f"{freq/1e6:.6f}"),f("RST_SENT",rs),f("RST_RCVD",rr),f("GRIDSQUARE",grid),
+                f("QSO_DATE",date),f("TIME_ON",ton),f("NAME",name),f("COMMENT",comment),
+                f("OPERATOR",op),f("MY_SIG_INFO",sig),"<EOR>"] if x))
+        return "\n".join(out)+"\n"
+    def import_adif(self,text):
+        n=0
+        for rec in re.split(r"<EOR>",text,flags=re.I):
+            fields={m.group(1).upper():m.group(3) for m in re.finditer(r"<([A-Za-z_]+):(\d+)>([^<]*)",rec)}
+            if "CALL" not in fields: continue
+            freq=int(float(fields.get("FREQ","14.074"))*1e6)
+            self.log.add(fields["CALL"],fields.get("BAND",band_for_freq(freq)),fields.get("MODE","FT8"),
+                         freq,fields.get("RST_SENT",""),fields.get("RST_RCVD",""),fields.get("GRIDSQUARE",""),
+                         fields.get("COMMENT","imported")); n+=1
+        return n
+    def send_netlog(self,call,band,mode,freq,rst_s,rst_r,grid):
+        host=self.settings.get("log_host"); 
+        if not host: return "not configured"
+        rec=self.adif().splitlines()[-2] if self.log.count() else ""
+        try:
+            if self.settings.get("log_proto")=="tcp-adif":
+                with socket.create_connection((host,int(self.settings.get("log_port",2237))),timeout=3) as s:
+                    s.sendall((rec+"\r\n").encode())
+            else:
+                socket.socket(socket.AF_INET,socket.SOCK_DGRAM).sendto(rec.encode(),(host,int(self.settings.get("log_port",2237))))
+            return f"sent to {host}"
+        except Exception as e: return f"failed: {e}"
+    def _kiss_server(self):
+        try:
+            srv=socket.socket(); srv.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+            srv.bind(("0.0.0.0",int(self.settings["kiss_port"]))); srv.listen(2)
+            self.note(f"KISS TNC listening on TCP {self.settings['kiss_port']}")
+            while True:
+                c,_=srv.accept()
+                data=c.recv(4096)
+                for fr in kiss_decode(data):
+                    p=ax25_parse(fr); self.packet_log.append(p); self.note(f"PKT {p['src']}>{p['dst']} {p['info']}")
+                c.close()
+        except Exception as e: self.note(f"KISS server failed: {e}")
+    def state(self):
+        return {"version":VERSION,"commit":self.version_commit,"freq":self.radio.freq,
+          "freq_mhz":f"{self.radio.freq/1e6:.6f}","band":self.band,"mode":self.radio.mode,
+          "utc":utcnow().strftime("%H:%M:%S"),"demo":self.radio.demo,"radio":self.radio.name,
+          "radio_status":self.radio.status,"port":self.radio.port,"tx":self.radio.tx,
+          "tx_enabled":self.tx_enabled,"auto":self.auto,"df":self.df,"log_count":self.log.count(),
+          "decodes":self.decodes[-60:],"activity":self.activity[-60:],"qso":self.qso,
+          "settings":_redact(self.settings),"bbs":self.bbs.msgs[-50:],"conn":self.conn,"psk_rx":self.psk_rx,"radios":[{"id":r[0],"name":r[1],"family":r[2],"baud":r[3],"note":r[5]} for r in RADIOS],
+          "ports":Radio.find_ports(),"bands":[b[0] for b in ALL_BANDS],"modes":ALL_MODES,
+          "aprs":list(self.aprs_stations.values())[-50:],"packet":self.packet_log[-50:],
+          "gps":self.gps,"update_status":self.update_status,
+          "watchdog_left":max(0,int(self.settings.get("watchdog_min",6)*60-(time.time()-self.last_present))) if self.tx_enabled else None}
+
+# ---------------- update ----------------
+UPDATE_FILES = [  # repo path -> local path relative to app dir's parent layout on Pi (/opt/rigdeck)
+ ("app/rigdeck_surface.py","rigdeck_surface.py"),
+ ("app/rigdeck_web.py","rigdeck_web.py"),
+ ("image/pi/firstboot.sh","firstboot.sh"),
+ ("image/pi/rigdeck-gui.sh","rigdeck-gui.sh"),
+ ("image/pi/rigdeck-wifi-setup.py","rigdeck-wifi-setup.py"),
+]
+def do_update(engine, base=None, restart=True):
+    """Fetch from GitHub main raw (or RIGDECK_UPDATE_BASE / file dir for tests).
+    Backup, validate, atomic replace; any failure leaves current files intact."""
+    base = base or os.environ.get("RIGDECK_UPDATE_BASE") or \
+        "https://raw.githubusercontent.com/wrmichael/RigDeck-Surface/main"
+    appdir = os.path.dirname(os.path.abspath(__file__))
+    stamp = utcnow().strftime("%Y%m%d%H%M%S")
+    backup = os.path.join(appdir, f".backup-{stamp}")
+    staged = []
+    try:
+        commit = ""
+        if base.startswith("http"):
+            try:
+                req = urllib.request.Request("https://api.github.com/repos/wrmichael/RigDeck-Surface/commits/main",
+                                             headers={"User-Agent":"RigDeck-Web"})
+                commit = json.load(urllib.request.urlopen(req, timeout=10)).get("sha","")[:12]
+            except Exception: pass
+        for repo_path, local in UPDATE_FILES:
+            url = base.rstrip("/")+"/"+repo_path
+            if base.startswith("http"):
+                req = urllib.request.Request(url, headers={"User-Agent":"RigDeck-Web"})
+                data = urllib.request.urlopen(req, timeout=20).read()
+            else:
+                data = open(os.path.join(base, repo_path),"rb").read()
+            if len(data) < 100: raise ValueError(f"{repo_path}: too small ({len(data)} bytes)")
+            if local.endswith(".py"): compile(data.decode(), local, "exec")
+            if local.endswith(".sh") and not data.startswith(b"#!"): raise ValueError(f"{repo_path}: no shebang")
+            staged.append((local, data))
+        os.makedirs(backup, exist_ok=True)
+        for local, data in staged:
+            dest = os.path.join(appdir, local)
+            if os.path.exists(dest): shutil.copy2(dest, os.path.join(backup, local))
+            tmp = dest+".new"
+            with open(tmp,"wb") as f: f.write(data)
+            os.chmod(tmp, 0o755 if local.endswith((".sh",".py")) else 0o644)
+            os.replace(tmp, dest)
+        if commit:
+            open(os.path.join(appdir,".rigdeck-commit"),"w").write(commit+"\n")
+            engine.version_commit = commit
+        msg = f"Updated {len(staged)} files from {base}" + (f" @ {commit}" if commit else "") + f"; backup {backup}"
+        engine.update_status = msg; engine.note(msg)
+        if restart:
+            for svc in ("rigdeck-web","rigdeck-gui"):
+                subprocess.Popen(["sudo","-n","systemctl","restart",svc],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            msg += "; restarting rigdeck-web/gui (page will reload)"
+        return {"ok":True,"message":msg,"commit":commit,"files":[s[0] for s in staged]}
+    except Exception as e:
+        msg = f"Update failed, current version kept: {e}"
+        engine.update_status = msg; engine.note(msg)
+        return {"ok":False,"message":msg}
+
+# ---------------- HTTP ----------------
+def make_handler(engine):
+    class H(BaseHTTPRequestHandler):
+        def log_message(self,*a): pass
+        def _send(self, code, body, ctype="application/json", extra=None):
+            if isinstance(body,(dict,list)): body=json.dumps(body).encode()
+            elif isinstance(body,str): body=body.encode()
+            self.send_response(code)
+            self.send_header("Content-Type",ctype); self.send_header("Content-Length",str(len(body)))
+            self.send_header("Cache-Control","no-store")
+            for k,v in (extra or {}).items(): self.send_header(k,v)
+            self.end_headers(); self.wfile.write(body)
+        def _authed(self):
+            if not engine.settings.get("web_password_hash"): return True
+            return f"rigdeck_session={session_token(engine)}" in (self.headers.get("Cookie") or "")
+        def do_GET(self):
+            u=urlparse(self.path); q=parse_qs(u.query)
+            if u.path=="/login": return self._send(200, LOGIN_HTML, "text/html; charset=utf-8")
+            if not self._authed(): return self._send(401,{"error":"login required"})
+            if u.path=="/": return self._send(200, HTML, "text/html; charset=utf-8")
+            if u.path=="/api/logs":
+                return self._send(200,{"logs":[{"name":n,"view":f"/logs/{n}.txt","download":f"/logs/{n}.txt?download=1"} for n in LOG_NAMES],
+                  "ssh":"ssh pi@rigdeck.local","scp":["scp pi@rigdeck.local:/boot/firmware/rigdeck-setup.log .",
+                   "scp pi@rigdeck.local:/home/pi/rigdeck-log.db .","scp pi@rigdeck.local:/home/pi/.rigdeck-web.json .",
+                   "ssh pi@rigdeck.local journalctl -u rigdeck-web -n 500 --no-pager"]})
+            if u.path.startswith("/logs/") and u.path.endswith(".txt"):
+                name=u.path[6:-4]; text=collect_log(engine,name)
+                if text is None: return self._send(404,{"error":"unknown log"})
+                extra={"Content-Disposition":f'attachment; filename="rigdeck-{name}.txt"'} if q.get("download") else {}
+                return self._send(200,text,"text/plain; charset=utf-8",extra)
+            if u.path=="/api/sysinfo": return self._send(200,sysinfo_text(engine),"text/plain; charset=utf-8")
+            if u.path=="/api/map":
+                pts=[]
+                for st in engine.aprs_stations.values():
+                    pos=aprs_parse_position(st.get("info",""))
+                    if pos: pts.append({"call":st.get("call"),**pos,"kind":"aprs"})
+                for call,grid in engine.log.db.execute("SELECT call,grid FROM qso WHERE grid!='' ORDER BY id DESC LIMIT 500"):
+                    try:
+                        lat,lon=grid_to_latlon(grid); pts.append({"call":call,"lat":lat,"lon":lon,"grid":grid,"kind":"log"})
+                    except Exception: pass
+                return self._send(200,{"points":pts,"home":grid_to_latlon(engine.settings.get("grid","EM78"))})
+            if u.path=="/api/state": return self._send(200, engine.state())
+            if u.path=="/api/spec": return self._send(200, {"row":engine.spec_row,"df":engine.df})
+            if u.path=="/log.adi": return self._send(200, engine.adif(0), "text/plain")
+            if u.path=="/archive.adi": return self._send(200, engine.adif(), "text/plain")
+            if u.path=="/api/log":
+                rows=engine.log.db.execute(
+                  "SELECT id,call,band,mode,freq_hz,rst_sent,rst_rcvd,grid,qso_date,time_on,comment,name FROM qso ORDER BY id DESC LIMIT 500").fetchall()
+                keys="id call band mode freq_hz rst_sent rst_rcvd grid qso_date time_on comment name".split()
+                return self._send(200,[dict(zip(keys,r)) for r in rows])
+            if u.path=="/api/spacewx":
+                try:
+                    req=urllib.request.Request("https://services.swpc.noaa.gov/products/summary/solar-wind-speed.json",
+                                               headers={"User-Agent":"RigDeck-Web"})
+                    return self._send(200, urllib.request.urlopen(req,timeout=8).read())
+                except Exception as e: return self._send(200,{"error":str(e)})
+            return self._send(404,{"error":"not found"})
+        def do_POST(self):
+            u=urlparse(self.path)
+            length=int(self.headers.get("Content-Length",0))
+            raw=self.rfile.read(length) if length else b"{}"
+            try: body=json.loads(raw or b"{}")
+            except Exception: body={}
+            if u.path=="/api/login":
+                if pw_hash(body.get("password",""))==engine.settings.get("web_password_hash"):
+                    return self._send(200,{"ok":True},extra={"Set-Cookie":f"rigdeck_session={session_token(engine)}; Path=/; HttpOnly; SameSite=Lax"})
+                return self._send(401,{"ok":False,"error":"bad password"})
+            if not self._authed(): return self._send(401,{"error":"login required"})
+            engine.last_present=time.time()
+            try: return self._send(200, self.cmd(u.path, body))
+            except Exception as e: return self._send(500,{"ok":False,"error":str(e)})
+        def cmd(self, path, b):
+            e=engine; r=e.radio
+            if path=="/api/cmd":
+                action=b.get("action")
+                if action=="present": pass
+                elif action=="band":
+                    e.band=b["band"]
+                    freq=dict(ALL_BANDS).get(e.band,14074000)
+                    if r.mode=="FT4": freq=FT4_FREQ.get(e.band,freq)
+                    elif r.mode=="FT-CW": freq=FTCW_FREQ.get(e.band,freq)
+                    elif r.mode=="PSK31": freq=PSK_FREQ.get(e.band,freq)
+                    elif r.mode in ("APRS","PKT"): freq=int(e.settings.get("aprs_freq",144390000))
+                    r.set_freq(freq)
+                elif action=="mode": r.set_mode(b["mode"])
+                elif action=="freq": r.set_freq(int(float(b["mhz"])*1e6)); e.band=band_for_freq(r.freq)
+                elif action=="df": e.df=max(0,min(3000,int(b["df"])))
+                elif action=="tx":
+                    e.tx_enabled=bool(b.get("on", not e.tx_enabled))
+                    if not e.tx_enabled: r.ptt(False); e.qso=None
+                elif action=="auto": e.auto=b.get("auto","manual")
+                elif action=="cq":
+                    e.tx_enabled=True; e.start_qso(None)
+                elif action=="work":
+                    e.tx_enabled=True; e.start_qso(b.get("call",""))
+                elif action=="clear": e.decodes=[]; e.activity=[]
+                elif action=="tune":
+                    r.ptt(True); play_wav(tone_wav(e.df,2)); r.ptt(False); e.note("Tune carrier done")
+                elif action=="log_current":
+                    if e.qso and e.qso.get("call"):
+                        e.log_qso(e.qso["call"],e.band,r.mode,r.freq,e.qso["rst_s"],e.qso["rst_r"],"")
+                        e.note(f"LOGGED {e.qso['call']}"); e.qso=None
+                elif action=="decode_now": e.decode_cycle()
+                else: return {"ok":False,"error":f"unknown action {action}"}
+                return {"ok":True,"state":e.state()}
+            if path=="/api/log_manual":
+                mode=b.get("mode","SSB"); freq=int(float(b.get("mhz") or r.freq/1e6)*1e6)
+                rst_s=b.get("rst_sent") or ("599" if mode=="CW" else "59")
+                rst_r=b.get("rst_rcvd") or ("599" if mode=="CW" else "59")
+                dupe=e.worked(b["call"],band_for_freq(freq))
+                rid=e.log_qso(b["call"],band_for_freq(freq),mode,freq,rst_s,rst_r,
+                              b.get("grid",""),b.get("name",""),b.get("comment",""))
+                return {"ok":True,"id":rid,"dupe":dupe,"log_count":e.log.count()}
+            if path=="/api/log_delete":
+                e.log.db.execute("DELETE FROM qso WHERE id=?",(int(b["id"]),)); e.log.db.commit()
+                return {"ok":True,"log_count":e.log.count()}
+            if path=="/api/log_clear_current":
+                e.log.db.execute("UPDATE qso SET archived=1 WHERE COALESCE(archived,0)=0"); e.log.db.commit()
+                return {"ok":True}
+            if path=="/api/import_adif":
+                return {"ok":True,"imported":e.import_adif(b.get("text","")),"log_count":e.log.count()}
+            if path=="/api/macro":
+                text=b.get("text","")
+                text=(text.replace("{CALL}",b.get("call","")).replace("{RST}",(b.get("rst","599").replace("9","N")))
+                      .replace("{MYCALL}",e.settings["call"]).replace("{GRID}",e.settings["grid"][:4])
+                      .replace("{REF}",e.settings.get("my_sig_info","")))
+                sent=r.cw_text(text, e.settings.get("key_wpm"))
+                if not sent: play_wav(tone_wav(700,morse=text,wpm=int(e.settings.get("key_wpm",20))))
+                e.note(f"CW macro: {text}")
+                return {"ok":True,"text":text,"via":"radio keyer" if sent else "audio tone/demo"}
+            if path=="/api/psk_send":
+                bits=psk_encode_bits(b.get("text",""))
+                r.ptt(True); play_wav(psk31_wav(b.get("text",""))); r.ptt(False)
+                e.note(f"PSK31 TX: {b.get('text','')} ({len(bits)} bits)")
+                return {"ok":True,"bits":bits}
+            if path=="/api/aprs_beacon":
+                lat=float(b.get("lat") or e.settings.get("lat") or grid_to_latlon(e.settings["grid"])[0])
+                lon=float(b.get("lon") or e.settings.get("lon") or grid_to_latlon(e.settings["grid"])[1])
+                info=aprs_position(e.settings["call"],lat,lon,e.settings.get("aprs_comment","RigDeck Web"))
+                frame=ax25_frame(e.settings["call"],"APRDCK",info,("WIDE1-1","WIDE2-1"))
+                r.set_freq(int(e.settings.get("aprs_freq",144390000))); r.set_mode("FM")
+                r.ptt(True); play_wav(afsk1200_wav(frame)); r.ptt(False)
+                e.aprs_stations[e.settings["call"]]={"call":e.settings["call"],"info":info,"utc":utcnow().strftime("%H:%M:%S")}
+                return {"ok":True,"info":info,"frame_hex":frame.hex()}
+            if path=="/api/aprs_message":
+                info=f":{b.get('to','').upper():<9}:{b.get('text','')}"
+                frame=ax25_frame(e.settings["call"],"APRDCK",info,("WIDE1-1",))
+                e.note(f"APRS msg {info}")
+                return {"ok":True,"info":info,"frame_hex":frame.hex()}
+            if path=="/api/packet_send":
+                frame=ax25_frame(e.settings["call"],b.get("to","CQ"),b.get("text",""))
+                e.packet_log.append(ax25_parse(frame))
+                return {"ok":True,"frame_hex":frame.hex(),"kiss_hex":kiss_encode(frame).hex()}
+            if path=="/api/settings":
+                if b.get("web_password"): e.settings["web_password_hash"]=pw_hash(b["web_password"])
+                for k,v in b.items():
+                    if k in DEFAULT_SETTINGS and k!="web_password_hash": e.settings[k]=v
+                e.save_settings(); e.note("Settings saved (radio/port changes need restart)")
+                return {"ok":True,"settings":e.settings}
+            if path=="/api/radio_connect":
+                try:
+                    if r.ser: r.ser.close()
+                except Exception: pass
+                e.settings["radio"]=b.get("radio","auto"); e.settings["port"]=b.get("port","")
+                if b.get("baud"): e.settings["baud"]=int(b["baud"])
+                e.save_settings()
+                baud=e.settings.get("baud") or None
+                e.radio=Radio(e.settings["radio"], e.settings["port"] or None, baud, None,
+                              e.settings.get("ptt_method","cat"))
+                ok=False
+                try: ok=e.radio.connect()
+                except Exception as ex: e.radio.status=f"DEMO (connect failed: {ex})"
+                e.decoder.demo=e.radio.demo
+                return {"ok":ok,"status":e.radio.status}
+            if path=="/api/update":
+                return do_update(e, restart=bool(b.get("restart",True)))
+            if path=="/api/netlog_test":
+                return {"ok":True,"result":e.send_netlog("T1EST",e.band,r.mode,r.freq,"-10","-12",e.settings["grid"])}
+            if path=="/api/qrz":
+                return {"ok":True,"result":qrz_lookup(e.settings.get("qrz_user"),e.settings.get("qrz_pass"),b.get("call",""),
+                        b.get("base") or "https://xmldata.qrz.com/xml/current/")}
+            if path=="/api/rx_audio":
+                import base64
+                data=base64.b64decode(b.get("wav_b64",""))
+                if b.get("kind")=="psk":
+                    text,bits=psk31_decode_wav(data); e.psk_rx=(e.psk_rx+text)[-2000:]
+                    return {"ok":True,"text":text}
+                frames=afsk1200_decode_wav(data)
+                for fr in frames:
+                    e.packet_log.append(fr)
+                    pos=aprs_parse_position(fr.get("info",""))
+                    if pos: e.aprs_stations[fr["src"]]={"call":fr["src"],"info":fr["info"]}
+                return {"ok":True,"frames":frames}
+            if path=="/api/rx_capture":
+                wav=capture_wav(int(b.get("seconds",10)),e.settings.get("audio_device",""))
+                if b.get("kind")=="psk":
+                    text,_=psk31_decode_wav(wav); e.psk_rx=(e.psk_rx+text)[-2000:]
+                    return {"ok":True,"text":text}
+                frames=afsk1200_decode_wav(wav)
+                for fr in frames: e.packet_log.append(fr)
+                return {"ok":True,"frames":frames}
+            if path=="/api/bbs":
+                if b.get("action")=="post":
+                    return {"ok":True,"msg":e.bbs.post(e.settings["call"],b.get("to","ALL"),b.get("subject",""),b.get("body",""))}
+                return {"ok":True,"result":e.bbs.command(b.get("command","L"),e.settings["call"]),"msgs":e.bbs.msgs}
+            if path=="/api/packet_conn":
+                act=b.get("action"); peer=(b.get("peer") or e.conn.get("peer") or "").upper()
+                if act=="connect":
+                    frame=ax25_ctrl_frame(e.settings["call"],peer,0x2F)  # SABM
+                    e.conn={"state":"connecting (SABM sent)","peer":peer,"ns":0,"nr":0}
+                elif act=="disconnect":
+                    frame=ax25_ctrl_frame(e.settings["call"],peer,0x43)  # DISC
+                    e.conn={"state":"disconnected","peer":"","ns":0,"nr":0}
+                elif act=="send":
+                    ns=e.conn.get("ns",0); nr=e.conn.get("nr",0)
+                    frame=ax25_ctrl_frame(e.settings["call"],peer,(nr<<5)|(ns<<1),b.get("text","").encode())
+                    e.conn["ns"]=(ns+1)%8; e.conn["state"]="connected"
+                elif act=="accept":
+                    frame=ax25_ctrl_frame(e.settings["call"],peer,0x63)  # UA
+                    e.conn={"state":"connected","peer":peer,"ns":0,"nr":0}
+                else: return {"ok":False,"error":"unknown packet action"}
+                r.ptt(True); play_wav(afsk1200_wav(frame)); r.ptt(False)
+                e.packet_log.append(ax25_parse_ctrl(frame))
+                return {"ok":True,"conn":e.conn,"frame_hex":frame.hex()}
+            if path=="/api/alc":
+                val,note=radio_alc(r); target=int(e.settings.get("alc_target",120))
+                lvl=int(e.settings.get("tx_level",50))
+                if val is not None:
+                    if val>target+20: lvl=max(0,lvl-5)
+                    elif val<target-20: lvl=min(100,lvl+5)
+                    e.settings["tx_level"]=lvl; e.save_settings()
+                    subprocess.run(["amixer","-q","sset","PCM",f"{lvl}%"],capture_output=True,timeout=5)
+                return {"ok":val is not None,"alc":val,"note":note,"tx_level":lvl,"target":target}
+            if path=="/api/gps_clock":
+                dt=gps_datetime(e.gps)
+                if not dt: return {"ok":False,"error":"no GPS date/time yet"}
+                stamp=dt.strftime("%Y-%m-%d %H:%M:%S")
+                out=_run_text(["sudo","-n","/opt/rigdeck/rigdeck-setclock.sh",stamp])
+                return {"ok":"[exit" not in out,"utc":stamp,"result":out}
+            if path=="/api/gps":
+                g=parse_nmea(b.get("nmea",""))
+                if g: e.gps=g
+                return {"ok":bool(g),"gps":g}
+            return {"ok":False,"error":"not found"}
+    return H
+
+def serve(args):
+    engine=Engine(args)
+    srv=ThreadingHTTPServer((args.bind,args.port), make_handler(engine))
+    print(f"RigDeck Web {VERSION} on http://{args.bind}:{args.port}/  {engine.radio.status}", flush=True)
+    srv.serve_forever()
+
+LOGIN_HTML = """<!DOCTYPE html><html><head><meta charset=utf-8><title>RigDeck Login</title></head>
+<body style="background:#101820;color:#cfe8ff;font-family:Arial"><h2>RigDeck Web login</h2>
+<p>Default password <b>rigdeck</b> — change it in Settings after login.</p>
+<input id=pw type=password placeholder=Password><button onclick="login()">Login</button><span id=m></span>
+<script>async function login(){let r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},
+body:JSON.stringify({password:pw.value})});if(r.ok)location='/';else m.textContent='Bad password'}
+pw.addEventListener('keydown',e=>{if(e.key=='Enter')login()})</script></body></html>"""
+HTML = r"""<!DOCTYPE html><html><head><meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1">
+<title>RigDeck Web</title><style>
+body{background:#101820;color:#cfe8ff;font-family:DejaVu Sans,Arial,sans-serif;margin:8px}
+#hdr{color:#ffd75e;font-weight:bold;font-size:20px;padding:6px 0}
+button{background:#1d3a52;color:#fff;border:1px solid #3a5a7a;padding:12px 14px;margin:3px;font-weight:bold;font-size:15px;cursor:pointer}
+button.on{background:#a02020} button.sel{background:#2a6a9a}
+canvas{width:100%;height:180px;background:#081018;display:block}
+#list{background:#0c141c;height:220px;overflow:auto;font-family:monospace;font-size:14px;padding:6px;white-space:pre-wrap}
+#list div{cursor:pointer;padding:1px} #list div:hover{background:#1d3a52}
+.row{display:flex;flex-wrap:wrap} .row button{flex:1}
+input,select,textarea{background:#0c141c;color:#cfe8ff;border:1px solid #3a5a7a;padding:8px;margin:3px;font-size:15px}
+.tab{display:none} .tab.on{display:block} h3{color:#ffd75e;margin:10px 0 4px}
+table{border-collapse:collapse} td,th{border:1px solid #3a5a7a;padding:4px 8px}
+</style></head><body>
+<div id=hdr>loading…</div>
+<div class=row id=tabs></div>
+<div class="tab on" id=tab-operate>
+<canvas id=wf width=1200 height=180></canvas>
+<div id=list></div>
+<div class=row>
+<button id=txbtn onclick="cmd('tx')">Enable TX</button>
+<button onclick="cmd('cq')">CQ</button>
+<button onclick="workSel()">Work selected / Log</button>
+<button onclick="cmd('log_current')">Log QSO</button>
+<button onclick="cmd('clear')">Clear</button>
+<button onclick="location='/log.adi'">Export ADIF</button>
+<button onclick="cmd('tune')">Tune</button>
+<button id=upd onclick="doUpdate()">Update</button>
+</div>
+<div class=row>
+<button onclick="setAuto('manual')">Manual</button>
+<button onclick="setAuto('autocq')">Auto CQ</button>
+<button onclick="setAuto('autohunt')">Auto hunt</button>
+<span id=autost style="padding:12px"></span><span id=updstat style="padding:12px"></span>
+</div>
+<div class=row id=bands></div><div class=row id=modes></div>
+</div>
+<div class=tab id=tab-logger><h3>SSB / CW logger</h3>
+<input id=lcall placeholder=Callsign><input id=lmhz placeholder="MHz (blank=radio)">
+<select id=lmode><option>SSB</option><option>CW</option><option>FT8</option><option>FT4</option><option>PSK31</option></select>
+<input id=lrsts placeholder="RST sent"><input id=lrstr placeholder="RST rcvd">
+<input id=lname placeholder=Name><input id=lgrid placeholder=Grid><input id=lcomment placeholder=Note>
+<button onclick="logManual()">LOG</button><button onclick="qrzLookup()">QRZ lookup</button><span id=lmsg></span>
+<h3>CW macros</h3><div class=row id=macros></div>
+<input id=cwtext placeholder="Free CW text" size=40><button onclick="sendMacro(document.getElementById('cwtext').value)">Send CW</button>
+</div>
+<div class=tab id=tab-logbook><h3>Logbook</h3>
+<button onclick="loadLog()">Refresh</button>
+<button onclick="location='/log.adi'">Download current ADIF</button>
+<button onclick="location='/archive.adi'">Download full archive</button>
+<button onclick="if(confirm('Archive current log?'))post('/api/log_clear_current',{}).then(loadLog)">Clear current log</button>
+<button onclick="post('/api/netlog_test',{}).then(r=>alert(r.result))">Send test to logger</button>
+<div id=logtbl></div>
+<h3>Import ADIF</h3><textarea id=imp rows=4 cols=70></textarea>
+<button onclick="post('/api/import_adif',{text:document.getElementById('imp').value}).then(r=>{alert('Imported '+r.imported);loadLog()})">Import</button>
+</div>
+<div class=tab id=tab-psk><h3>PSK31</h3><div id=pskrx style="font-family:monospace"></div>
+<input id=psktx size=60 placeholder="Type and Send"><button onclick="post('/api/psk_send',{text:document.getElementById('psktx').value}).then(()=>refresh())">Send</button>
+<button onclick="post('/api/rx_capture',{kind:'psk',seconds:10}).then(r=>pskrx.textContent=r.text)">Capture+decode PSK31 RX (10s)</button></div>
+<div class=tab id=tab-aprs><h3>Packet / APRS (2m FM)</h3>
+<button onclick="post('/api/aprs_beacon',{}).then(r=>{alert(r.info);refresh()})">Send position beacon</button>
+<input id=amsgto placeholder="To call"><input id=amsgtxt placeholder=Message>
+<button onclick="post('/api/aprs_message',{to:amsgto.value,text:amsgtxt.value}).then(refresh)">Send APRS message</button>
+<input id=pkto placeholder="Packet to"><input id=pktxt placeholder="Packet text">
+<button onclick="post('/api/packet_send',{to:pkto.value,text:pktxt.value}).then(refresh)">Send packet frame</button>
+<button onclick="post('/api/rx_capture',{kind:'afsk',seconds:10}).then(r=>alert(JSON.stringify(r.frames)))">Capture+decode AFSK1200 RX (10s)</button><div id=aprslist style="font-family:monospace;white-space:pre-wrap"></div></div>
+<div class=tab id=tab-trainer><h3>CW Trainer</h3>
+<select id=trmode><option>Characters</option><option>Groups</option><option>Words</option><option>Callsigns</option><option>QSO</option></select>
+<button onclick="trainer()">Play</button><input id=trans placeholder="Copy here">
+<button onclick="checkTrainer()">Check</button><span id=trmsg></span>
+<p>Played with browser audio. Send practice: type below, hear it back.</p>
+<input id=trsend placeholder="Text to hear"><button onclick="playMorse(trsend.value)">Play text</button></div>
+<div class=tab id=tab-radio><h3>Radio / control head</h3>
+<select id=rsel></select><input id=rport placeholder="Port (blank=auto-detect)">
+<input id=rbaud placeholder="Baud (blank=default)" size=14>
+<button onclick="connectRadio()">Connect</button><span id=rstat></span>
+<div><input id=freqin placeholder="14.250 or 14250"><button onclick="setFreq()">Set freq</button>
+<button onclick="stepFreq(-1000)">-1k</button><button onclick="stepFreq(1000)">+1k</button></div>
+<div id=radionote></div><button onclick="alcAuto()">ALC auto-level</button></div>
+<div class=tab id=tab-map><h3>APRS / contacts map</h3>
+<canvas id=map width=1200 height=500 style="height:500px"></canvas>
+<button onclick="loadMap()">Refresh map</button><span>Online tiles if available; dots/grid work offline. Gold = home.</span>
+<div id=maplist style="font-family:monospace;white-space:pre-wrap"></div></div>
+<div class=tab id=tab-bbs><h3>Packet BBS mailbox</h3>
+<input id=bbsto placeholder="To (ALL)"><input id=bbssubj placeholder=Subject><input id=bbsbody placeholder=Message size=40>
+<button onclick="bbsPost()">Post</button>
+<input id=bbscmd placeholder="L / R 1 / S TO SUBJ BODY / K 1" size=40>
+<button onclick="bbsCmd()">Run BBS command</button><pre id=bbsout></pre>
+<h3>Connected packet mode</h3><input id=connpeer placeholder="Peer callsign">
+<button onclick="packetConn('connect')">Connect (SABM)</button>
+<button onclick="packetConn('accept')">Accept (UA)</button>
+<input id=conntext placeholder="Text"><button onclick="packetConn('send')">Send I-frame</button>
+<button onclick="packetConn('disconnect')">Disconnect</button><span id=connstat></span></div>
+<div class=tab id=tab-logs><h3>Logs</h3><div id=loglinks></div>
+<pre id=logview style="white-space:pre-wrap;max-height:500px;overflow:auto;background:#0c141c;padding:6px"></pre>
+<h3>SSH / SCP</h3><pre>ssh pi@rigdeck.local
+scp pi@rigdeck.local:/boot/firmware/rigdeck-setup.log .
+scp pi@rigdeck.local:/home/pi/rigdeck-log.db .
+scp pi@rigdeck.local:/home/pi/.rigdeck-web.json .
+ssh pi@rigdeck.local journalctl -u rigdeck-web -n 500 --no-pager</pre></div>
+<div class=tab id=tab-settings><h3>Settings</h3><div id=setform></div>
+<button onclick="saveSettings()">Save settings</button>
+<button onclick="doUpdate()">Update RigDeck</button><span id=setmsg></span>
+<button onclick="gpsClock()">Set Pi clock from GPS</button><h3>Space weather</h3><button onclick="fetch('/api/spacewx').then(r=>r.text()).then(t=>wx.textContent=t)">Fetch</button><pre id=wx></pre>
+</div>
+<script>
+let S=null,selCall="";
+const $=id=>document.getElementById(id);
+async function post(p,b){let r=await fetch(p,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b||{})});return r.json()}
+async function cmd(a,extra){let r=await post('/api/cmd',Object.assign({action:a},extra||{}));if(r.state)render(r.state);else refresh()}
+function setAuto(a){cmd('auto',{auto:a})}
+function workSel(){if(selCall)cmd('work',{call:selCall});else alert('Tap a decode line first')}
+async function doUpdate(){if(!confirm('Download latest RigDeck-Surface from GitHub and restart?'))return;
+ $('updstat').textContent='Updating…';let r=await post('/api/update',{});$('updstat').textContent=r.message;
+ if(r.ok)setTimeout(()=>location.reload(),6000)}
+const TABS=[['operate','Operate'],['logger','SSB/CW Log'],['logbook','Logbook'],['psk','PSK31'],['aprs','Packet/APRS'],['trainer','CW Trainer'],['radio','Radio'],['map','Map'],['bbs','BBS/Packet'],['logs','Logs'],['settings','Settings']];
+$('tabs').innerHTML=TABS.map(t=>`<button onclick="showTab('${t[0]}')">${t[1]}</button>`).join('');
+function showTab(t){document.querySelectorAll('.tab').forEach(x=>x.classList.remove('on'));$('tab-'+t).classList.add('on');if(t=='logbook')loadLog();if(t=='logs')loadLogs();if(t=='map')loadMap()}
+function render(s){S=s;
+ $('hdr').textContent=`${s.freq_mhz} MHz  ${s.band}  ${s.mode}   ${s.utc} UTC   ${s.demo?'DEMO (no radio)':s.radio_status}   Log: ${s.log_count}   ${s.version}${s.commit?' @'+s.commit:''}`;
+ $('txbtn').textContent=s.tx_enabled?'HALT TX':'Enable TX';$('txbtn').className=s.tx_enabled?'on':'';
+ $('autost').textContent='Mode: '+s.auto+(s.watchdog_left!=null?'  TX watchdog '+Math.ceil(s.watchdog_left/60)+'m':'');
+ $('updstat').textContent=s.update_status||'';
+ $('list').innerHTML=s.decodes.concat(s.activity).map(l=>`<div onclick="pick(this)">${l.replace(/</g,'&lt;')}</div>`).join('');
+ $('list').scrollTop=1e9;
+ $('bands').innerHTML=s.bands.map(b=>`<button class="${b==s.band?'sel':''}" onclick="cmd('band',{band:'${b}'})">${b}</button>`).join('');
+ $('modes').innerHTML=s.modes.map(m=>`<button class="${m==s.mode?'sel':''}" onclick="cmd('mode',{mode:'${m}'})">${m}</button>`).join('');
+ $('macros').innerHTML=(s.settings.macros||[]).map(m=>`<button onclick="sendMacro('${m[1].replace(/'/g,"")}')">${m[0]}</button>`).join('');
+ if(!$('rsel').options.length){$('rsel').innerHTML=s.radios.map(r=>`<option value="${r.id}">${r.name} — ${r.note}</option>`).join('');
+  $('rsel').value=s.settings.radio||'auto';
+  $('setform').innerHTML=['call','grid','operator','my_sig','my_sig_info','directed_cq','watchdog_min','tx_level','ftcw_wpm','key_wpm','aprs_freq','log_host','log_port','log_proto','decoder_cmd','gps_port','kiss_port','qrz_user','qrz_pass','alc_target','audio_device','web_password']
+   .map(k=>`<label>${k} <input id=set_${k} value="${(s.settings[k]??'').toString().replace(/"/g,'&quot;')}"></label>`).join('<br>');}
+ $('rstat').textContent=s.radio_status+'  ports: '+(s.ports.join(' ')||'none');
+ $('aprslist').textContent='Stations: '+JSON.stringify(s.aprs)+'\nPacket: '+JSON.stringify(s.packet);
+ drawSpec();
+}
+function pick(el){let m=el.textContent.match(/\b([A-Z0-9]{1,2}\d[A-Z0-9/]{1,})\b/);selCall=m?m[1]:'';
+ document.querySelectorAll('#list div').forEach(d=>d.style.background='');el.style.background='#2a6a9a'}
+async function drawSpec(){let r=await (await fetch('/api/spec')).json();let c=$('wf'),x=c.getContext('2d');
+ x.fillStyle='#081018';x.fillRect(0,0,c.width,c.height);
+ r.row.forEach((v,i)=>{let w=c.width/r.row.length;x.fillStyle=`rgb(0,${Math.floor(40+v*215)},255)`;
+  x.fillRect(i*w,180-v*170,w,180)});
+ x.fillStyle='red';x.fillRect(r.df/3000*c.width,0,2,180)}
+$('wf').onclick=e=>{let r=e.target.getBoundingClientRect();cmd('df',{df:Math.round((e.clientX-r.left)/r.width*3000)})};
+async function refresh(){render(await (await fetch('/api/state')).json())}
+async function logManual(){let r=await post('/api/log_manual',{call:lcall.value,mhz:lmhz.value,mode:lmode.value,
+ rst_sent:lrsts.value,rst_rcvd:lrstr.value,name:lname.value,grid:lgrid.value,comment:lcomment.value});
+ $('lmsg').textContent=r.ok?('Logged #'+r.id+(r.dupe?' (DUPE on band)':'')):'Failed';refresh()}
+async function sendMacro(t){let r=await post('/api/macro',{text:t,call:lcall.value,rst:lrsts.value});alert(r.text+' via '+r.via)}
+async function loadLog(){let rows=await (await fetch('/api/log')).json();
+ $('logtbl').innerHTML='<table><tr><th>Call</th><th>Band</th><th>Mode</th><th>MHz</th><th>Date</th><th></th></tr>'+
+ rows.map(r=>`<tr><td>${r.call}</td><td>${r.band}</td><td>${r.mode}</td><td>${(r.freq_hz/1e6).toFixed(6)}</td><td>${r.qso_date} ${r.time_on}</td>
+ <td><button onclick="post('/api/log_delete',{id:${r.id}}).then(loadLog)">Delete</button></td></tr>`).join('')+'</table>'}
+async function connectRadio(){let r=await post('/api/radio_connect',{radio:rsel.value,port:rport.value,baud:rbaud.value});
+ $('rstat').textContent=r.status;refresh()}
+function setFreq(){let v=parseFloat(freqin.value);cmd('freq',{mhz:v>1000?v/1000:v})}
+function stepFreq(d){cmd('freq',{mhz:(S.freq+d)/1e6})}
+async function saveSettings(){let b={};document.querySelectorAll('[id^=set_]').forEach(i=>{let k=i.id.slice(4);
+ b[k]=isNaN(i.value)||i.value===''||/[A-Za-z]/.test(i.value)?i.value:Number(i.value)});
+ await post('/api/settings',b);$('setmsg').textContent='Saved';refresh()}
+// CW trainer (browser audio)
+const MORSE={A:'.-',B:'-...',C:'-.-.',D:'-..',E:'.',F:'..-.',G:'--.',H:'....',I:'..',J:'.---',K:'-.-',L:'.-..',M:'--',N:'-.',O:'---',P:'.--.',Q:'--.-',R:'.-.',S:'...',T:'-',U:'..-',V:'...-',W:'.--',X:'-..-',Y:'-.--',Z:'--..',0:'-----',1:'.----',2:'..---',3:'...--',4:'....-',5:'.....',6:'-....',7:'--...',8:'---..',9:'----.'};
+let trAnswer='';
+function playMorse(text){let ctx=new (window.AudioContext||window.webkitAudioContext)(),t=ctx.currentTime+0.1,dit=0.06;
+ for(let ch of text.toUpperCase()){if(ch==' '){t+=dit*4;continue}for(let el of (MORSE[ch]||'')){
+  let o=ctx.createOscillator(),g=ctx.createGain();o.frequency.value=700;o.connect(g);g.connect(ctx.destination);
+  g.gain.value=0.2;o.start(t);o.stop(t+(el=='.'?dit:dit*3));t+=(el=='.'?dit:dit*3)+dit}t+=dit*2}}
+function trainer(){let m=trmode.value,chars='ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
+ let pick=n=>Array.from({length:n},()=>chars[Math.floor(Math.random()*chars.length)]).join('');
+ trAnswer=m=='Characters'?pick(1):m=='Groups'?pick(5):m=='Words'?['CQ','DE','RST','QTH','ANT','RIG','PWR','73'][Math.floor(Math.random()*8)]
+  :m=='Callsigns'?pick(1)+Math.floor(Math.random()*10)+pick(3):'CQ DE '+pick(1)+Math.floor(Math.random()*10)+pick(3)+' K';
+ playMorse(trAnswer)}
+function checkTrainer(){$('trmsg').textContent=trans.value.trim().toUpperCase()==trAnswer?'Correct: '+trAnswer:'Was: '+trAnswer}
+async function loadLogs(){let r=await (await fetch('/api/logs')).json();
+ $('loglinks').innerHTML=r.logs.map(l=>`<button onclick="viewLog('${l.name}')">${l.name}</button>
+ <a href="${l.download}"><button>Download ${l.name}</button></a>`).join('')}
+async function viewLog(n){$('logview').textContent=await (await fetch('/logs/'+n+'.txt')).text()}
+async function loadMap(){let r=await (await fetch('/api/map')).json();let c=$('map'),x=c.getContext('2d');
+ x.fillStyle='#0a1a2a';x.fillRect(0,0,c.width,c.height);x.strokeStyle='#245';
+ for(let lon=-180;lon<=180;lon+=30){let px=(lon+180)/360*c.width;x.beginPath();x.moveTo(px,0);x.lineTo(px,c.height);x.stroke()}
+ for(let lat=-60;lat<=60;lat+=30){let py=(90-lat)/180*c.height;x.beginPath();x.moveTo(0,py);x.lineTo(c.width,py);x.stroke()}
+ let img=new Image();img.crossOrigin='anonymous';
+ img.onload=()=>{x.globalAlpha=0.55;x.drawImage(img,0,0,c.width,c.height);x.globalAlpha=1;dots()};
+ img.onerror=()=>dots();img.src='https://tile.openstreetmap.org/2/1/1.png';
+ function dots(){r.points.forEach(pt=>{let px=(pt.lon+180)/360*c.width,py=(90-pt.lat)/180*c.height;
+  x.fillStyle=pt.kind=='aprs'?'#ff0':'#0ff';x.beginPath();x.arc(px,py,5,0,7);x.fill();
+  x.fillStyle='#fff';x.fillText(pt.call||'',px+7,py)});
+  let hx=(r.home[1]+180)/360*c.width,hy=(90-r.home[0])/180*c.height;
+  x.strokeStyle='gold';x.lineWidth=3;x.beginPath();x.moveTo(hx-10,hy);x.lineTo(hx+10,hy);
+  x.moveTo(hx,hy-10);x.lineTo(hx,hy+10);x.stroke()}
+ $('maplist').textContent=r.points.map(pt=>`${pt.kind} ${pt.call} ${pt.lat.toFixed(2)},${pt.lon.toFixed(2)} ${pt.grid||''}`).join('\n')}
+async function bbsPost(){let r=await post('/api/bbs',{action:'post',to:bbsto.value||'ALL',subject:bbssubj.value,body:bbsbody.value});
+ $('bbsout').textContent='Stored #'+r.msg.id}
+async function bbsCmd(){let r=await post('/api/bbs',{command:bbscmd.value});$('bbsout').textContent=r.result}
+async function packetConn(a){let r=await post('/api/packet_conn',{action:a,peer:connpeer.value,text:conntext.value});
+ $('connstat').textContent=JSON.stringify(r.conn)}
+async function qrzLookup(){let r=await post('/api/qrz',{call:lcall.value});alert(JSON.stringify(r.result||r,null,1))}
+async function alcAuto(){let r=await post('/api/alc',{});alert(JSON.stringify(r))}
+async function gpsClock(){let r=await post('/api/gps_clock',{});alert(JSON.stringify(r))}
+refresh();setInterval(refresh,2000);
+document.addEventListener('click',()=>post('/api/cmd',{action:'present'}));
+</script></body></html>"""
+
+# ---------------- selftest ----------------
+def selftest():
+    import urllib.request as ur
+    tmp=tempfile.mkdtemp()
+    # codecs
+    assert morse_decode(morse_encode("CQ AC9HP"))=="CQ AC9HP"
+    assert psk_decode_bits(psk_encode_bits("cq"))=="cq"
+    fr=ax25_frame("AC9HP","APRDCK","!3900.00N/08500.00W>RigDeck",("WIDE1-1",))
+    p=ax25_parse(fr); assert p["src"]=="AC9HP" and p["dst"]=="APRDCK" and "RigDeck" in p["info"], p
+    assert kiss_decode(kiss_encode(fr))[0]==fr
+    assert parse_nmea("$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*6A")["lat"]>48
+    assert len(tone_wav(morse="CQ"))>1000
+    # fake radios over pty: kenwood + yaesu + civ
+    import pty
+    def fake(handler):
+        m,s=pty.openpty(); stop=threading.Event()
+        def run():
+            buf=b""
+            while not stop.is_set():
+                try:
+                    d=os.read(m,256)
+                except OSError: break
+                if not d: continue
+                buf+=d
+                resp,buf=handler(buf)
+                if resp: os.write(m,resp)
+        threading.Thread(target=run,daemon=True).start()
+        return os.ttyname(s), stop
+    def ken(buf):
+        out=b""
+        while b";" in buf:
+            c,buf=buf.split(b";",1); c=c.decode()
+            if c=="FA": out+=b"FA00014074000;"
+            elif c=="ID": out+=b"ID019;"
+        return out,buf
+    port,stop=fake(ken)
+    r=Radio("qmx",port); assert r.connect() and r.freq==14074000, r.status
+    r.set_freq(7074000); r.set_mode("CW"); r.ptt(True); r.ptt(False); assert r.cw_text("CQ AC9HP")
+    stop.set()
+    def yae(buf):
+        out=b""
+        while b";" in buf:
+            c,buf=buf.split(b";",1); c=c.decode()
+            if c=="FA": out+=b"FA014074000;"
+            elif c=="ID": out+=b"ID0761;"
+        return out,buf
+    port,stop=fake(yae)
+    r=Radio("ftx1",port); assert r.connect() and r.freq==14074000
+    r.set_freq(7074000); r.set_mode("FT8"); r.ptt(True); r.ptt(False); stop.set()
+    def civ(buf):
+        out=b""
+        while b"\xfd" in buf:
+            frame,buf=buf.split(b"\xfd",1)
+            if len(frame)>=5 and frame[4]==0x03:
+                out+=bytes([0xFE,0xFE,0xE0,0x88,0x03])+Radio._bcd_freq(14074000)+bytes([0xFD])
+            elif len(frame)>=5:
+                out+=bytes([0xFE,0xFE,0xE0,0x88,0xFB,0xFD])
+        return out,buf
+    port,stop=fake(civ)
+    r=Radio("ic7100",port); assert r.connect() and r.freq==14074000, r.freq
+    r.set_freq(7074000); r.set_mode("FT8"); r.ptt(True); r.ptt(False); stop.set()
+    assert Radio._unbcd_freq(Radio._bcd_freq(144390000))==144390000
+    # engine + HTTP demo
+    class A: pass
+    a=A(); a.log=os.path.join(tmp,"log.db"); a.settings=os.path.join(tmp,"s.json")
+    a.call="AC9HP"; a.grid="EM78"; a.port=None; a.demo=True; a.decoder_cmd=None
+    e=Engine(a)
+    srv=ThreadingHTTPServer(("127.0.0.1",0),make_handler(e))
+    threading.Thread(target=srv.serve_forever,daemon=True).start()
+    base=f"http://127.0.0.1:{srv.server_address[1]}"
+    # web login: default password rigdeck, unauthenticated blocked
+    try:
+        ur.urlopen(base+"/api/state"); raise AssertionError("auth not enforced")
+    except Exception as ex:
+        assert "401" in str(ex), ex
+    req=ur.Request(base+"/api/login",data=json.dumps({"password":"rigdeck"}).encode(),
+                   headers={"Content-Type":"application/json"})
+    resp=ur.urlopen(req); cookie=resp.headers.get("Set-Cookie","").split(";")[0]
+    assert cookie.startswith("rigdeck_session=")
+    def get(path):
+        return ur.urlopen(ur.Request(base+path,headers={"Cookie":cookie}))
+    html=get("/").read().decode()
+    assert "RigDeck Web" in html and "Update" in html and "Logs" in html and "BBS" in html
+    st=json.load(get("/api/state")); assert st["demo"] and st["freq"]==14074000
+    assert st["settings"]["qrz_pass"] in ("","***")
+    def post(path,obj):
+        req=ur.Request(base+path,data=json.dumps(obj).encode(),
+                       headers={"Content-Type":"application/json","Cookie":cookie})
+        return json.load(ur.urlopen(req))
+    assert post("/api/cmd",{"action":"band","band":"40m"})["state"]["freq"]==7074000
+    assert post("/api/cmd",{"action":"mode","mode":"FT-CW"})["ok"]
+    assert post("/api/log_manual",{"call":"W8PIG","mode":"CW","mhz":"7.030"})["ok"]
+    assert "W8PIG" in get("/log.adi").read().decode()
+    assert post("/api/aprs_beacon",{})["ok"] and post("/api/macro",{"text":"CQ {MYCALL} {GRID}"})["text"]=="CQ AC9HP EM78"
+    assert post("/api/import_adif",{"text":"<CALL:4>K3LR <BAND:3>20m <MODE:3>FT8 <FREQ:6>14.074 <EOR>"})["imported"]==1
+    # logs endpoints
+    logs=json.load(get("/api/logs")); assert any(l["name"]=="setup" for l in logs["logs"])
+    assert "RigDeck Web" in get("/logs/sysinfo.txt").read().decode()
+    assert "W8PIG" in get("/logs/logbook.txt?download=1").read().decode()
+    assert "settings" in get("/logs/all.txt").read().decode()
+    # PSK31 + AFSK1200 RX roundtrips
+    txt,_=psk31_decode_wav(psk31_wav("cq de ac9hp")); assert "cq" in txt and "ac9hp" in txt, txt
+    fr2=ax25_frame("AC9HP","APRDCK","!3900.00N/08500.00W>test",("WIDE1-1",))
+    dec=afsk1200_decode_wav(afsk1200_wav(fr2))
+    assert dec and dec[0]["src"]=="AC9HP" and "test" in dec[0]["info"], dec
+    import base64 as b64
+    r=post("/api/rx_audio",{"kind":"afsk","wav_b64":b64.b64encode(afsk1200_wav(fr2)).decode()})
+    assert r["frames"] and r["frames"][0]["src"]=="AC9HP"
+    # BBS + connected packet
+    assert post("/api/bbs",{"action":"post","to":"ALL","subject":"hi","body":"hello"})["msg"]["id"]>=1
+    assert "hi" in post("/api/bbs",{"command":"L"})["result"]
+    assert post("/api/packet_conn",{"action":"connect","peer":"W8PIG"})["conn"]["state"].startswith("connecting")
+    assert post("/api/packet_conn",{"action":"accept","peer":"W8PIG"})["conn"]["state"]=="connected"
+    assert post("/api/packet_conn",{"action":"send","peer":"W8PIG","text":"hello"})["ok"]
+    # map + ALC + GPS clock guard
+    assert "points" in json.load(get("/api/map"))
+    assert post("/api/alc",{})["note"]
+    assert not post("/api/gps_clock",{})["ok"]
+    # QRZ against local mock XML server (user-supplied creds only)
+    class QH(BaseHTTPRequestHandler):
+        def log_message(self,*a): pass
+        def do_GET(self):
+            body=(b"<QRZDatabase><Session><Key>TESTKEY</Key></Session></QRZDatabase>"
+                  if "username=" in self.path else
+                  b"<QRZDatabase><Callsign><call>W8PIG</call><fname>Flying</fname><name>Pigs</name><grid>EM78</grid></Callsign></QRZDatabase>")
+            self.send_response(200); self.send_header("Content-Length",str(len(body))); self.end_headers(); self.wfile.write(body)
+    qsrv=ThreadingHTTPServer(("127.0.0.1",0),QH); threading.Thread(target=qsrv.serve_forever,daemon=True).start()
+    q=qrz_lookup("user","pass","W8PIG",base=f"http://127.0.0.1:{qsrv.server_address[1]}/")
+    assert q["call"]=="W8PIG" and q["grid"]=="EM78"; qsrv.shutdown()
+    # FT8 tones via mock ft8code on PATH (real one installed by firstboot wsjtx)
+    bindir=os.path.join(tmp,"bin"); os.makedirs(bindir)
+    with open(os.path.join(bindir,"ft8code"),"w") as f:
+        f.write("#!/bin/sh\necho '0123456701234567012345670123456701234567012345670123456701234567012345670123456'\n")
+    os.chmod(os.path.join(bindir,"ft8code"),0o755)
+    oldpath=os.environ.get("PATH",""); os.environ["PATH"]=bindir+":"+oldpath
+    try:
+        tones=ft8_tones("CQ AC9HP EM78","FT8"); assert len(tones)==79
+        assert len(ft8_wav(tones,1500,"FT8"))>100000
+    finally: os.environ["PATH"]=oldpath
+    # shared DB with tkinter Log schema
+    assert Log(a.log).count()==2
+    # update from mock source
+    src=os.path.join(tmp,"src")
+    for repo_path,local in UPDATE_FILES:
+        p=os.path.join(src,repo_path); os.makedirs(os.path.dirname(p),exist_ok=True)
+        orig=open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                  local if local in ("rigdeck_surface.py","rigdeck_web.py") else "../image/pi/"+local),"rb").read() \
+             if os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)),local)) or local.endswith(".sh") or "wifi" in local else b"# mock\n"*50
+        open(p,"wb").write(orig)
+    # point update at a copy of appdir so real files are not replaced in test:
+    # do_update uses __file__ dir; instead test failure path + staged validation via bad base
+    bad=do_update(e, base=os.path.join(tmp,"nonexistent"), restart=False)
+    assert not bad["ok"] and "kept" in bad["message"]
+    srv.shutdown()
+    print("SELFTEST OK: codecs, radios pty, HTTP+login, logs, PSK31/AFSK RX roundtrip, BBS/connected, map/ALC/GPS guard, QRZ mock, FT8 tones mock-ft8code, shared DB, update failure-safe")
+    return 0
+
+if __name__=="__main__":
+    ap=argparse.ArgumentParser()
+    ap.add_argument("--port",type=int,default=8080); ap.add_argument("--bind",default="0.0.0.0")
+    ap.add_argument("--demo",action="store_true"); ap.add_argument("--radio-port",dest="port_serial")
+    ap.add_argument("--call",default=""); ap.add_argument("--grid",default="")
+    ap.add_argument("--log",default=os.path.expanduser("~/rigdeck-log.db"))
+    ap.add_argument("--settings",default=os.path.expanduser("~/.rigdeck-web.json"))
+    ap.add_argument("--decoder-cmd"); ap.add_argument("--selftest",action="store_true")
+    a=ap.parse_args(); a.port_serial=getattr(a,"port_serial",None)
+    # Engine expects args.port = serial port; HTTP port kept separate
+    http_port=a.port; a.port=a.port_serial
+    if a.selftest: sys.exit(selftest())
+    a.port=http_port
+    # serve() needs both: patch Engine arg name
+    class Args: pass
+    ea=Args(); ea.__dict__.update(a.__dict__); ea.port=a.port_serial; ea.bind=a.bind
+    engine=Engine(ea)
+    srv=ThreadingHTTPServer((a.bind,http_port),make_handler(engine))
+    print(f"RigDeck Web {VERSION} on http://{a.bind}:{http_port}/  {engine.radio.status}",flush=True)
+    srv.serve_forever()

@@ -1,0 +1,14 @@
+[Unit]
+Description=RigDeck Web (HTML control, port 8080)
+After=network.target rigdeck-wifi-setup.service
+Wants=network.target
+
+[Service]
+User=pi
+WorkingDirectory=/opt/rigdeck
+ExecStart=/usr/bin/python3 /opt/rigdeck/rigdeck_web.py --port 8080 --log /home/pi/rigdeck-log.db --settings /home/pi/.rigdeck-web.json
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,13 @@
+[Unit]
+Description=RigDeck GUI on virtual display (VNC, headless)
+After=network.target rigdeck-firstboot.service
+ConditionPathExists=/etc/rigdeck/firstboot-done
+
+[Service]
+User=pi
+ExecStart=/opt/rigdeck/rigdeck-gui.sh
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

@@ -129,7 +129,7 @@ Live USB does not modify the internal drive. The only destructive step is
 writing the ISO to a USB stick — verify the target device before flashing.
 TX/PTT only operates when a real radio is connected and you press Enable TX/CQ.
 
-## Image notes (2026-12-19 build, offline rebuild)
+## Image notes (2026-12-26 rebuild: upstream a509466/0b546eb + Pi headless AP)
 - `rigdeck-surface.iso` (511 MB, 535539712 bytes): Alpine Linux 3.22.8 live
   (diskless) remaster. All RigDeck packages baked in as a signed local apk
   repo (`apks-rigdeck/x86_64`, 144 packages) installed by the initramfs
@@ -141,18 +141,110 @@ TX/PTT only operates when a real radio is connected and you press Enable TX/CQ.
   Secure Boot must be off. Verified by simulating the initramfs diskless
   install offline from the final ISO (144 packages, app selftest + tkinter
   import OK in chroot); not yet boot-tested on Surface Pro 2 hardware.
-  SHA256: a414cf45ab1f25547d7bc01bf46869d01f75d198d8f7b49fba2475e7a3894a0b
-- `rigdeck-pi.img` (3.0 GB) / `rigdeck-pi.img.xz` (597 MB): Raspberry Pi OS Lite
-  ARM64 with RigDeck + first-boot service injected. **First boot needs
-  Ethernet once** (no Wi-Fi is baked in) to install the GUI packages, then
-  RigDeck autostarts; later boots need no network. Autologin fix
-  (2026-12-19): stock Pi OS Lite ships `pi` with a nologin shell and
-  `userconfig.service` enabled, which would have broken autologin/autostart —
-  the image now gives `pi` a bash shell, disables userconfig, and restarts
-  getty after the first-boot install. Verified in the image (passwd,
-  service links, e2fsck clean, xz test OK); not yet boot-tested on Pi
-  hardware. img SHA256:
-  22615150e031b8dc744d5617bff200e5b136cd7e0b71bce09dcf413ac4be60cc
-  xz SHA256: 499b2d660a910294a9f58150d9cc5ba09196702b7011eab6be681ebf1d0ec773
+  SHA256: 5e06c0cbd3c316f3b0d2ebaeb5c13476ae0f28c9374c8b29e33cc58a01c18878
+- `rigdeck-pi.img` (3.0 GB) / `rigdeck-pi.img.xz`: Raspberry Pi OS Lite ARM64,
+  **fully headless, no display/keyboard/Ethernet needed**:
+  1. Flash `.img.xz` to SD, boot the Pi. With no saved Wi-Fi and no
+     Ethernet it broadcasts AP **RigDeck-Setup** (password `rigdeck-setup`).
+  2. Join that AP from a phone/PC, open **http://10.42.0.1/**, pick your
+     home Wi-Fi + password. The AP drops, the Pi joins home Wi-Fi, and the
+     first-boot GUI/VNC package install runs over that Wi-Fi.
+  3. Then: SSH `pi@rigdeck.local` (password `rigdeck`), VNC
+     `rigdeck.local:5900` (password `rigdeck`) shows the RigDeck GUI
+     (Xvfb virtual display). **Change both passwords after first login**
+     (`passwd`; `x11vnc -storepasswd`).
+  Re-enter Wi-Fi setup: create an empty file `rigdeck-wifi-reset` on the
+  boot/FAT partition, or delete the saved connection over SSH
+  (`nmcli connection delete <SSID>`) and reboot. Later boots with saved
+  Wi-Fi (or Ethernet) skip the AP. Not yet boot-tested on Pi hardware.
 - Images are too large for GitHub repo; they live in the workspace, repo has
   app + build scripts to reproduce them.
+
+## RigDeck Web (HTML, Pi image v5)
+
+`app/rigdeck_web.py` — stdlib-only Python HTTP server, no pip deps.
+On the Pi image it runs as `rigdeck-web.service`: **http://rigdeck.local:8080/**
+(VNC GUI on :5900 stays). Run anywhere: `python3 app/rigdeck_web.py --demo`
+then http://127.0.0.1:8080/ . Selftest: `python3 app/rigdeck_web.py --selftest`.
+
+Compatibility with RigDeck / RigDeck-Surface:
+- Same SQLite log file as the tkinter GUI (`/home/pi/rigdeck-log.db` on Pi),
+  same `qso` schema (web adds nullable columns the GUI ignores) — logs are
+  interchangeable. Same ADIF fields/format, band/mode/frequency conventions,
+  call/grid defaults (AC9HP/EM78), demo decode line format labelled `[DEMO]`.
+- CAT families from RigDeck's radio list: Icom CI-V (IC-7100/705/7300/7610/
+  9700/905), Yaesu (FTX-1/FTDX10/FT-991A/FT-710/FTDX101), QRP Labs QMX/QMX+
+  (Kenwood-style, MD6, TQ1/TQ0, KY macros), Kenwood/Elecraft (TS-2000 with RTS
+  handshake, TS-480/590, K2/K3/KX2/KX3), FX-4CR, Xiegu X5105 (CI-V via Digirig),
+  No CAT (SignaLink/VOX, RTS/DTR PTT options). Auto-detect probes serial ports
+  with query-only commands. **None of these drivers is hardware-tested in the
+  web port yet** — Kenwood/QMX, Yaesu and CI-V are pty-tested against fake
+  radios in `--selftest`. RigDeck firmware status (tested on air vs untested)
+  is shown next to each radio in the selector.
+- Ported: FT8/FT4 operate screen (waterfall tap = TX df, decode list,
+  Enable/HALT TX, CQ, Manual/Auto CQ/Auto hunt, Log QSO, Tune, TX watchdog),
+  FT-CW mode/frequencies/messages, PSK31 tab, SSB/CW logger + CW macros
+  (radio keyer where supported), logbook (view/delete/clear-current/archive
+  ADIF download/import, dupe check, network ADIF UDP/TCP send + test),
+  packet/APRS (AX.25/APRS frame codec, position beacon, messages, KISS codec
+  + optional KISS TCP server), CW trainer (browser audio), radio control head
+  (freq/mode/band), settings persisted to `~/.rigdeck-web.json`, GPS NMEA
+  parse, space-weather fetch, directed CQ, operator/MY_SIG_INFO ADIF fields.
+- **Update button** (Operate + Settings): downloads `app/rigdeck_surface.py`,
+  `app/rigdeck_web.py`, `image/pi/firstboot.sh`, `image/pi/rigdeck-gui.sh`,
+  `image/pi/rigdeck-wifi-setup.py` from github.com/wrmichael/RigDeck-Surface
+  `main`, validates (compile/shebang/size), backs up current files to
+  `/opt/rigdeck/.backup-<timestamp>/`, replaces atomically, records commit,
+  restarts rigdeck-web + rigdeck-gui via a narrow sudoers rule. Any failure
+  keeps the current version. Note: the HTML code reaches GitHub only when
+  pushed there; until then Update pulls the older upstream files.
+- Pi firstboot deadlock fixed: `systemctl start --no-block rigdeck-gui`
+  (GUI is `After=rigdeck-firstboot`, a blocking start deadlocked; hardware-
+  proved on Pi 400 with v3 + manual stop/start).
+
+Ported in v5 (aligned to RigDeck 1.1.81 stable release / main c405f7d,
+checked 2026-12-28; tkinter/VNC GUI aligned too, shared DB + settings):
+- **Logs tab**: view/download rigdeck-setup.log (boot partition), journal for
+  rigdeck-web/gui/firstboot/wifi-setup + combined, sysinfo, activity,
+  decodes, settings (passwords redacted), logbook ADIF, all-in-one bundle.
+  Endpoints `/api/logs`, `/logs/<name>.txt[?download=1]`, `/api/sysinfo`.
+  SSH/SCP: `ssh pi@rigdeck.local`,
+  `scp pi@rigdeck.local:/boot/firmware/rigdeck-setup.log .`,
+  `scp pi@rigdeck.local:/home/pi/rigdeck-log.db .`,
+  `scp pi@rigdeck.local:/home/pi/.rigdeck-web.json .`,
+  `ssh pi@rigdeck.local journalctl -u rigdeck-web -n 500 --no-pager`.
+- **FT8/FT4 decode**: firstboot installs `wsjtx` (jt9/ft8code); with a real
+  radio the web worker captures ALSA audio and runs `jt9 -8/-4`. Demo mode
+  stays labelled DEMO. **TX encoding**: proper message encoding via WSJT-X
+  `ft8code`, tones synthesized (FT8 79 tones/6.25 Hz, FT4 105/20.833 Hz),
+  PTT around playback. Host-tested with mock ft8code; real jt9/ft8code and
+  on-air timing need hardware test.
+- **PSK31 RX decode** (BPSK31 phase-diff demod + varicode, capture button)
+  and real PSK31 TX waveform; **AFSK1200 RX decode** (Bell202 Goertzel,
+  NRZI, HDLC destuff, FCS check, AX.25 parse) + proper HDLC/AFSK TX.
+  Both host roundtrip-tested.
+- **APRS + contacts map** (canvas, OSM tile if online, grid/dots offline,
+  home gold cross), **packet BBS mailbox** (L/R/S/K, persisted JSON) and
+  **connected packet mode** (SABM/UA/I-frame/DISC state machine over AFSK).
+- **QRZ lookup**: user-supplied username/password in Settings only, never
+  hardcoded; XML session + callsign lookup. Mock-server tested.
+- **ALC auto-level**: reads ALC where CAT supports it (Icom CI-V meter,
+  Yaesu RM4, Kenwood RM), nudges TX level/amixer toward target; other
+  families report unavailable honestly.
+- **GPS clock**: NMEA date/time -> validated sudo helper
+  `/opt/rigdeck/rigdeck-setclock.sh` (narrow sudoers) sets Pi UTC clock.
+- **Web login**: default password `rigdeck` (change in Settings,
+  `web_password` field; only hash stored), session cookie, all endpoints
+  protected except login page. LAN HTTP, not HTTPS.
+- ESP32-only equivalents: SD log = ADIF/log download + SCP, OTA = Update
+  button, touch UI = tkinter GUI over VNC (Logbook/Map/Logger/Logs/Settings
+  windows, Manual/Auto CQ/Auto hunt/Tune, shared DB/settings with web).
+
+Still not ported / impossible here:
+- RigDeck 1.1.81 extras not in Pi port: Share QR/secure HTTPS page, Talk
+  (phone mic), DX badge/cty.dat, APRS mailbox email/share, map tracking
+  trails/Track call persistence, FTX-1 SUB-receiver APRS, screenshot PNG,
+  stall detector, multi-station/peers/worked-before sync, repeater/parks DBs.
+- FT8/FT4/PSK/APRS on-air performance, ALC values, QRZ live, GPS clock and
+  all radio drivers are host/mock/pty-tested only until Wayne hardware-tests.
+- No HTTPS on Pi web (login cookie over LAN HTTP); no speaker audio stream.

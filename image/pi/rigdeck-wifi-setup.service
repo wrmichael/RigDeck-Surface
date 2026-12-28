@@ -1,0 +1,17 @@
+[Unit]
+Description=RigDeck headless Wi-Fi setup AP (only when no network configured)
+After=NetworkManager.service
+Wants=NetworkManager.service
+Before=rigdeck-firstboot.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=infinity
+Restart=on-failure
+RestartSec=30
+ExecStartPre=/bin/sh -c "echo rigdeck-wifi-setup ExecStartPre $(date) >> /boot/firmware/rigdeck-setup.log; echo rigdeck-wifi-setup ExecStartPre >> /boot/rigdeck-setup.log"
+ExecStart=/usr/bin/python3 /opt/rigdeck/rigdeck-wifi-setup.py
+
+[Install]
+WantedBy=multi-user.target

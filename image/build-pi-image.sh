@@ -1,75 +1,225 @@
 #!/bin/bash
-# Build Raspberry Pi ARM64 SD image: Raspberry Pi OS Lite + RigDeck autostart.
-# Run as root on Linux. Needs: curl, xz-utils, kpartx or loop mount, e2fsprogs.
-# Output: rigdeck-pi.img  (flash with Raspberry Pi Imager / balenaEtcher / dd)
+# Build Raspberry Pi ARM64 SD image: Raspberry Pi OS Lite + RigDeck,
+# fully headless:
+#  - No configured Wi-Fi (and no Ethernet): broadcasts AP "RigDeck-Setup"
+#    (password rigdeck-setup), setup page http://10.42.0.1/ to join home
+#    Wi-Fi; first-boot package install then runs over that Wi-Fi.
+#  - Hostname rigdeck (rigdeck.local via avahi), SSH on (pi / rigdeck),
+#    RigDeck GUI on Xvfb + VNC rigdeck.local:5900 (password rigdeck).
+# Change those passwords after first login (passwd; x11vnc -storepasswd).
+# Re-enter Wi-Fi setup: create empty file "rigdeck-wifi-reset" on the
+# boot/FAT partition, or delete the saved connection over SSH.
+#
+# No loop mount needed: files are injected into the ext4 partition with
+# debugfs, so this runs in VMs/containers without loop devices.
+# Needs: curl, xz-utils, e2fsprogs (debugfs), openssl, python3.
+# Output: rigdeck-pi.img + rigdeck-pi.img.xz
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"; APP="$HERE/../app/rigdeck_surface.py"
 WORK="${WORK:-$HERE/work-pi}"; mkdir -p "$WORK"; cd "$WORK"
 IMG_URL="${IMG_URL:-https://downloads.raspberrypi.com/raspios_lite_arm64/images/raspios_lite_arm64-2026-12-18/2026-12-18-raspios-trixie-arm64-lite.img.xz}"
 if [ ! -f base.img ]; then
-  curl -L -o base.img.xz "$IMG_URL"; xz -dk base.img.xz; mv base.img base.img.tmp 2>/dev/null || true
-  ls *.img >/dev/null 2>&1 && mv "$(ls *.img | head -1)" base.img || mv base.img.tmp base.img
+  curl -L -o base.img.xz "$IMG_URL"; xz -dk base.img.xz
+  for f in *.img; do [ "$f" = base.img ] || mv "$f" base.img; done
 fi
 cp base.img rigdeck-pi.img
-# Grow image by 1GB for app/packages headroom
-truncate -s +1G rigdeck-pi.img
-LOOP=$(losetup -fP --show rigdeck-pi.img)
-trap 'umount mnt/boot mnt 2>/dev/null || true; losetup -d "$LOOP" || true' EXIT
-parted -s "$LOOP" resizepart 2 100% || true
-e2fsck -fy "${LOOP}p2" || true; resize2fs "${LOOP}p2" || true
-mkdir -p mnt; mount "${LOOP}p2" mnt; mkdir -p mnt/boot/firmware
-mount "${LOOP}p1" mnt/boot/firmware 2>/dev/null || mount "${LOOP}p1" mnt/boot || true
-# Inject app (pure Python, ARM64-safe) + first-boot installer for python3-tk/X
-mkdir -p mnt/opt/rigdeck; cp "$APP" mnt/opt/rigdeck/
-cat > mnt/opt/rigdeck/firstboot.sh <<'EOF'
-#!/bin/bash
-# Runs once on the Pi (needs network): install GUI deps, set autostart.
-set -e
-apt-get update
-apt-get install -y --no-install-recommends python3-tk alsa-utils xserver-xorg-core \
-  xserver-xorg-input-libinput xinit x11-xserver-utils
-usermod -aG dialout,audio,video pi || true
-chsh -s /bin/bash pi || true
-cat > /home/pi/.bash_profile <<'EOC'
-if [ -z "$DISPLAY" ] && [ "$(tty)" = "/dev/tty1" ]; then exec startx -- -nocursor; fi
-EOC
-cat > /home/pi/.xinitrc <<'EOC'
-#!/bin/sh
-xset s off -dpms
-exec python3 /opt/rigdeck/rigdeck_surface.py --fullscreen --log /home/pi/rigdeck-log.db
-EOC
-chmod +x /home/pi/.xinitrc; chown -R pi:pi /home/pi
-systemctl disable rigdeck-firstboot.service || true
-systemctl restart getty@tty1.service || true
+
+# Partition 2 offset from the MBR (no parted/loop needed)
+OFFSET=$(python3 - <<'PY'
+import struct
+with open("rigdeck-pi.img","rb") as f:
+    mbr = f.read(512)
+entry = mbr[446+16:446+32]
+start_lba = struct.unpack("<I", entry[8:12])[0]
+print(start_lba * 512)
+PY
+)
+echo "ext4 partition offset: $OFFSET"
+IMG="rigdeck-pi.img?offset=$OFFSET"
+
+# --- stage edited account/host files -------------------------------------
+mkdir -p stage
+debugfs -R "cat /etc/passwd" "$IMG" 2>/dev/null > stage/passwd
+debugfs -R "cat /etc/shadow" "$IMG" 2>/dev/null > stage/shadow
+debugfs -R "cat /etc/hosts"  "$IMG" 2>/dev/null > stage/hosts
+# pi: real shell (was nologin) + documented password "rigdeck"
+sed -i 's|^pi:\([^:]*\):1000:1000::/home/pi:/usr/sbin/nologin$|pi:\1:1000:1000::/home/pi:/bin/bash|' stage/passwd
+HASH=$(openssl passwd -6 rigdeck)
+python3 - "$HASH" <<'PY'
+import sys
+lines = open("stage/shadow").read().splitlines()
+out = []
+for line in lines:
+    if line.startswith("pi:"):
+        parts = line.split(":"); parts[1] = sys.argv[1]; line = ":".join(parts)
+    out.append(line)
+open("stage/shadow","w").write("\n".join(out) + "\n")
+PY
+# Wi-Fi country/radio pre-seed: base image ships WirelessEnabled=false and
+# rfkill-blocked Wi-Fi until a country is set by the (removed) first-boot
+# wizard, which kept the setup AP from ever appearing. Bake in US + on.
+printf 'REGDOMAIN=US\n' > stage/crda
+printf '[main]\nWirelessEnabled=true\n' > stage/NetworkManager.state
+printf 'country=US\nctrl_interface=DIR=/var/run/wpa_supplicant GROUP=netdev\nupdate_config=1\n' > stage/wpa_supplicant.conf
+echo rigdeck > stage/hostname
+sed -i 's/raspberrypi/rigdeck/g' stage/hosts
+grep -q rigdeck stage/hosts || echo "127.0.1.1 rigdeck" >> stage/hosts
+
+# --- debugfs injection ----------------------------------------------------
+# write creates a new file; rm first where replacing. Units MUST be symlinks
+# in multi-user.target.wants: systemd ignores regular files there (v2 bug:
+# hardlink copies meant rigdeck services never ran, no AP, no log).
+# debugfs symlink <linkname> <target>. userconfig wizard removed.
+cat > stage/debugfs.cmds <<EOF
+mkdir /opt/rigdeck
+mkdir /etc/rigdeck
+mkdir /home/pi/.vnc
+rm /opt/rigdeck/rigdeck_surface.py
+write $APP /opt/rigdeck/rigdeck_surface.py
+sif /opt/rigdeck/rigdeck_surface.py mode 0100755
+sif /opt/rigdeck/rigdeck_surface.py uid 1000
+sif /opt/rigdeck/rigdeck_surface.py gid 1000
+rm /opt/rigdeck/rigdeck_web.py
+write $HERE/../app/rigdeck_web.py /opt/rigdeck/rigdeck_web.py
+sif /opt/rigdeck/rigdeck_web.py mode 0100755
+sif /opt/rigdeck/rigdeck_web.py uid 1000
+sif /opt/rigdeck/rigdeck_web.py gid 1000
+sif /opt/rigdeck uid 1000
+sif /opt/rigdeck gid 1000
+rm /opt/rigdeck/rigdeck-wifi-setup.py
+write $HERE/pi/rigdeck-wifi-setup.py /opt/rigdeck/rigdeck-wifi-setup.py
+sif /opt/rigdeck/rigdeck-wifi-setup.py mode 0100755
+sif /opt/rigdeck/rigdeck-wifi-setup.py uid 1000
+sif /opt/rigdeck/rigdeck-wifi-setup.py gid 1000
+rm /opt/rigdeck/firstboot.sh
+write $HERE/pi/firstboot.sh /opt/rigdeck/firstboot.sh
+sif /opt/rigdeck/firstboot.sh mode 0100755
+sif /opt/rigdeck/firstboot.sh uid 1000
+sif /opt/rigdeck/firstboot.sh gid 1000
+rm /opt/rigdeck/rigdeck-gui.sh
+write $HERE/pi/rigdeck-gui.sh /opt/rigdeck/rigdeck-gui.sh
+sif /opt/rigdeck/rigdeck-gui.sh mode 0100755
+sif /opt/rigdeck/rigdeck-gui.sh uid 1000
+sif /opt/rigdeck/rigdeck-gui.sh gid 1000
+rm /etc/systemd/system/rigdeck-wifi-setup.service
+write $HERE/pi/rigdeck-wifi-setup.service /etc/systemd/system/rigdeck-wifi-setup.service
+sif /etc/systemd/system/rigdeck-wifi-setup.service mode 0100644
+rm /etc/systemd/system/rigdeck-firstboot.service
+write $HERE/pi/rigdeck-firstboot.service /etc/systemd/system/rigdeck-firstboot.service
+sif /etc/systemd/system/rigdeck-firstboot.service mode 0100644
+rm /etc/systemd/system/rigdeck-gui.service
+write $HERE/pi/rigdeck-gui.service /etc/systemd/system/rigdeck-gui.service
+sif /etc/systemd/system/rigdeck-gui.service mode 0100644
+rm /etc/systemd/system/multi-user.target.wants/rigdeck-wifi-setup.service
+symlink /etc/systemd/system/multi-user.target.wants/rigdeck-wifi-setup.service /etc/systemd/system/rigdeck-wifi-setup.service
+rm /etc/systemd/system/multi-user.target.wants/rigdeck-firstboot.service
+symlink /etc/systemd/system/multi-user.target.wants/rigdeck-firstboot.service /etc/systemd/system/rigdeck-firstboot.service
+rm /etc/systemd/system/multi-user.target.wants/rigdeck-gui.service
+symlink /etc/systemd/system/multi-user.target.wants/rigdeck-gui.service /etc/systemd/system/rigdeck-gui.service
+rm /etc/systemd/system/rigdeck-web.service
+write $HERE/pi/rigdeck-web.service /etc/systemd/system/rigdeck-web.service
+sif /etc/systemd/system/rigdeck-web.service mode 0100644
+rm /etc/systemd/system/multi-user.target.wants/rigdeck-web.service
+symlink /etc/systemd/system/multi-user.target.wants/rigdeck-web.service /etc/systemd/system/rigdeck-web.service
+rm /opt/rigdeck/rigdeck-setclock.sh
+write $HERE/pi/rigdeck-setclock.sh /opt/rigdeck/rigdeck-setclock.sh
+sif /opt/rigdeck/rigdeck-setclock.sh mode 0100755
+rm /etc/sudoers.d/rigdeck-update
+write $HERE/pi/rigdeck-sudoers /etc/sudoers.d/rigdeck-update
+sif /etc/sudoers.d/rigdeck-update mode 0100440
+rm /etc/systemd/system/multi-user.target.wants/ssh.service
+symlink /etc/systemd/system/multi-user.target.wants/ssh.service /lib/systemd/system/ssh.service
+rm /etc/systemd/system/multi-user.target.wants/userconfig.service
+mkdir /etc/systemd/system/getty@tty1.service.d
+rm /etc/systemd/system/getty@tty1.service.d/autologin.conf
+write $WORK/stage/autologin.conf /etc/systemd/system/getty@tty1.service.d/autologin.conf
+sif /etc/systemd/system/getty@tty1.service.d/autologin.conf mode 0100644
+rm /etc/passwd
+write $WORK/stage/passwd /etc/passwd
+sif /etc/passwd mode 0100644
+rm /etc/shadow
+write $WORK/stage/shadow /etc/shadow
+sif /etc/shadow mode 0100640
+sif /etc/shadow gid 42
+rm /etc/hostname
+write $WORK/stage/hostname /etc/hostname
+sif /etc/hostname mode 0100644
+rm /etc/hosts
+write $WORK/stage/hosts /etc/hosts
+sif /etc/hosts mode 0100644
+rm /etc/default/crda
+write $WORK/stage/crda /etc/default/crda
+sif /etc/default/crda mode 0100644
+rm /var/lib/NetworkManager/NetworkManager.state
+write $WORK/stage/NetworkManager.state /var/lib/NetworkManager/NetworkManager.state
+sif /var/lib/NetworkManager/NetworkManager.state mode 0100644
+mkdir /etc/wpa_supplicant
+rm /etc/wpa_supplicant/wpa_supplicant.conf
+write $WORK/stage/wpa_supplicant.conf /etc/wpa_supplicant/wpa_supplicant.conf
+sif /etc/wpa_supplicant/wpa_supplicant.conf mode 0100600
+sif /home/pi/.vnc uid 1000
+sif /home/pi/.vnc gid 1000
+sif /home/pi/.vnc mode 040755
 EOF
-chmod +x mnt/opt/rigdeck/firstboot.sh
-cat > mnt/etc/systemd/system/rigdeck-firstboot.service <<'EOF'
-[Unit]
-Description=RigDeck first-boot setup
-After=network-online.target
-Wants=network-online.target
-[Service]
-Type=oneshot
-ExecStart=/opt/rigdeck/firstboot.sh
-[Install]
-WantedBy=multi-user.target
-EOF
-mkdir -p mnt/etc/systemd/system/multi-user.target.wants
-ln -sf /etc/systemd/system/rigdeck-firstboot.service \
-  mnt/etc/systemd/system/multi-user.target.wants/rigdeck-firstboot.service
-# Autologin pi on tty1. Stock Pi OS Lite ships pi with a nologin shell and
-# userconfig.service enabled; autologin would fail and the user wizard would
-# rename pi, so give pi a real shell and disable the wizard.
-sed -i 's|^pi:\([^:]*\):1000:1000::/home/pi:/usr/sbin/nologin$|pi:\1:1000:1000::/home/pi:/bin/bash|' mnt/etc/passwd
-rm -f mnt/etc/systemd/system/multi-user.target.wants/userconfig.service
-mkdir -p mnt/etc/systemd/system/getty@tty1.service.d
-cat > mnt/etc/systemd/system/getty@tty1.service.d/autologin.conf <<'EOF'
+cat > stage/autologin.conf <<'EOF'
 [Service]
 ExecStart=
 ExecStart=-/sbin/agetty --autologin pi --noclear %I $TERM
 EOF
-sync; umount mnt/boot/firmware mnt/boot mnt 2>/dev/null || umount mnt
-losetup -d "$LOOP"; trap - EXIT
+debugfs -w -f stage/debugfs.cmds "$IMG" > stage/debugfs.log 2>&1 || true
+grep -v -E 'debugfs [0-9]|File not found|already exists' stage/debugfs.log || true
+
+# --- verify injection ------------------------------------------------------
+for p in /opt/rigdeck/rigdeck_surface.py /opt/rigdeck/rigdeck-wifi-setup.py \
+         /opt/rigdeck/firstboot.sh /opt/rigdeck/rigdeck-gui.sh \
+         /etc/systemd/system/rigdeck-wifi-setup.service \
+         /etc/systemd/system/multi-user.target.wants/rigdeck-wifi-setup.service \
+         /etc/systemd/system/multi-user.target.wants/ssh.service; do
+  debugfs -R "stat $p" "$IMG" 2>/dev/null | grep -q '^Inode:' \
+    || { echo "MISSING in image: $p"; exit 1; }
+done
+debugfs -R "cat /opt/rigdeck/rigdeck_surface.py" "$IMG" 2>/dev/null > stage/verify-app.py
+grep -q -- '--call' stage/verify-app.py \
+  || { echo "new app code (--call) not in image"; exit 1; }
+# dump to files first: grep -q + pipefail + debugfs SIGPIPE = false failure
+debugfs -R "cat /opt/rigdeck/rigdeck-wifi-setup.py" "$IMG" 2>/dev/null > stage/verify-setup.py
+for pat in 'RigDeck-Setup' 'rigdeck-setup.log' 'do_wifi_country' '"bg"' 'ipv4.method.*shared'; do
+  grep -q "$pat" stage/verify-setup.py \
+    || { echo "Wi-Fi setup v2 marker missing in image: $pat"; exit 1; }
+done
+cmp stage/verify-setup.py "$HERE/pi/rigdeck-wifi-setup.py" \
+  || { echo "setup script in image differs from source"; exit 1; }
+debugfs -R "cat /opt/rigdeck/firstboot.sh" "$IMG" 2>/dev/null > stage/verify-firstboot.sh
+cmp stage/verify-firstboot.sh "$HERE/pi/firstboot.sh" \
+  || { echo "firstboot script in image differs from source"; exit 1; }
+grep -q 'systemctl start --no-block rigdeck-gui' stage/verify-firstboot.sh \
+  || { echo "firstboot --no-block deadlock fix missing in image"; exit 1; }
+debugfs -R "cat /opt/rigdeck/rigdeck_web.py" "$IMG" 2>/dev/null > stage/verify-web.py
+cmp stage/verify-web.py "$HERE/../app/rigdeck_web.py" \
+  || { echo "web app in image differs from source"; exit 1; }
+for pat in 'RigDeck Web' 'do_update' 'UPDATE_FILES' 'IC-7100' 'FTX-1' 'Xiegu X5105' 'aprs_beacon' 'collect_log' 'ft8_tones' 'psk31_decode_wav' 'afsk1200_decode_wav' 'qrz_lookup' 'LOGIN_HTML' 'rigdeck-setclock'; do
+  grep -q "$pat" stage/verify-web.py || { echo "web marker missing in image: $pat"; exit 1; }
+done
+debugfs -R "cat /var/lib/NetworkManager/NetworkManager.state" "$IMG" 2>/dev/null > stage/verify-nm.state
+grep -q 'WirelessEnabled=true' stage/verify-nm.state \
+  || { echo "WirelessEnabled=true not in image"; exit 1; }
+debugfs -R "cat /etc/default/crda" "$IMG" 2>/dev/null > stage/verify-crda
+grep -q 'REGDOMAIN=US' stage/verify-crda \
+  || { echo "REGDOMAIN=US not in image"; exit 1; }
+debugfs -R "cat /etc/wpa_supplicant/wpa_supplicant.conf" "$IMG" 2>/dev/null > stage/verify-wpa.conf
+grep -q 'country=US' stage/verify-wpa.conf \
+  || { echo "country=US not in image"; exit 1; }
+for u in rigdeck-wifi-setup rigdeck-firstboot rigdeck-gui rigdeck-web ssh; do
+  debugfs -R "stat /etc/systemd/system/multi-user.target.wants/$u.service" "$IMG" 2>/dev/null > stage/verify-link.txt
+  grep -q 'Type: symlink' stage/verify-link.txt || { echo "wants entry not a symlink: $u"; exit 1; }
+done
+echo "verified: app (--call), web UI+login+logs+FT8/PSK/AFSK/QRZ/BBS/map, Wi-Fi AP, preseed, symlink units, ssh"
+
 mv rigdeck-pi.img "$HERE/../rigdeck-pi.img"
-sha256sum "$HERE/../rigdeck-pi.img"; ls -lh "$HERE/../rigdeck-pi.img"
-echo "Flash rigdeck-pi.img to SD with Raspberry Pi Imager. First boot needs network once (installs GUI deps), then RigDeck autostarts."
+xz -k -f -T0 "$HERE/../rigdeck-pi.img"
+sha256sum "$HERE/../rigdeck-pi.img" "$HERE/../rigdeck-pi.img.xz"
+ls -lh "$HERE/../rigdeck-pi.img" "$HERE/../rigdeck-pi.img.xz"
+echo "Flash rigdeck-pi.img.xz to SD. Headless: join AP RigDeck-Setup"
+echo "(password rigdeck-setup), open http://10.42.0.1/ , join home Wi-Fi."
+echo "Then SSH pi@rigdeck.local (password rigdeck), VNC rigdeck.local:5900"
+echo "(password rigdeck). Change passwords after first login."

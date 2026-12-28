@@ -6,12 +6,12 @@ Real FT8 decoding: if `jt9`/`wsjtx` decoder binary is present it can be wired vi
 uses arecord (ALSA) when available for waterfall; else synthetic demo waterfall.
 CAT: Kenwood-style (QMX/QMX+ compatible subset): FA, MD, TX/RX, IF polling.
 """
-import argparse, datetime, glob, math, os, random, sqlite3, subprocess, sys, threading, time
+import argparse, datetime, glob, json, math, os, random, sqlite3, subprocess, sys, threading, time
 
 BANDS = [("160m",1840000),("80m",3573000),("60m",5357000),("40m",7074000),
          ("30m",10136000),("20m",14074000),("17m",18100000),("15m",21074000),
          ("12m",24915000),("10m",28074000),("6m",50313000)]
-MODES = ["FT8","FT4","CW","SSB","PSK31"]
+MODES = ["FT8","FT4","FT-CW","CW","SSB","PSK31","APRS"]
 DEMO_CALLS = ["W1AW","K3LR","N8IE","KB9BVN","W0EB","KG5ZID","DL7ABC","JA1XYZ","G4XYZ","PY2ABC"]
 
 def utcnow(): return datetime.datetime.now(datetime.timezone.utc)
@@ -141,6 +141,12 @@ def gui(args):
     if args.fullscreen: root.attributes("-fullscreen", True)
     else: root.geometry("1280x800")
     log=Log(args.log)
+    # Shared settings with web UI (~/.rigdeck-web.json): same call/grid/radio/log.
+    settings_path=os.path.expanduser("~/.rigdeck-web.json"); settings={}
+    try: settings=json.load(open(settings_path))
+    except Exception: pass
+    if settings.get("call"): args.call=settings["call"]
+    if settings.get("grid"): args.grid=settings["grid"]
     ports=CAT.find_ports()
     cat=CAT(args.port or (ports[0] if ports and not args.demo else None))
     dec=Decoder(demo=cat.demo, decoder_cmd=args.decoder_cmd)
@@ -201,6 +207,74 @@ def gui(args):
         p=filedialog.asksaveasfilename(defaultextension=".adi",initialfile="rigdeck.adi")
         if p: open(p,"w").write(log.adif()); messagebox.showinfo("ADIF",f"Wrote {log.count()} QSOs to {p}")
     btn("Export ADIF",export)
+    def top(title):
+        w=tk.Toplevel(root); w.title(title); w.configure(bg="#101820"); w.geometry("900x600"); return w
+    def show_logbook():
+        w=top("Logbook"); lb=tk.Listbox(w,bg="#0c141c",fg="#cfe8ff",font=("DejaVu Sans Mono",12))
+        lb.pack(fill="both",expand=True)
+        for r in log.rows()[-500:]: lb.insert("end",f"{r[0]} {r[1]} {r[2]} {r[3]/1e6:.6f} {r[7]} {r[8]}")
+        tk.Label(w,text=f"Log: {log.count()}  (shared DB {args.log})",bg="#101820",fg="#ffd75e").pack()
+    def show_map():
+        w=top("Contacts map"); c=tk.Canvas(w,bg="#0a1a2a",height=500); c.pack(fill="both",expand=True)
+        def draw():
+            c.delete("all"); W,H=max(c.winfo_width(),400),max(c.winfo_height(),300)
+            for lon in range(-180,181,30):
+                x=(lon+180)/360*W; c.create_line(x,0,x,H,fill="#224455")
+            for lat in range(-60,61,30):
+                y=(90-lat)/180*H; c.create_line(0,y,W,y,fill="#224455")
+            try:
+                rows=log.db.execute("SELECT call,grid FROM qso WHERE grid!='' ORDER BY id DESC LIMIT 500").fetchall()
+            except Exception: rows=[]
+            for call,grid in rows:
+                g=(grid+"00")[:4].upper()
+                try:
+                    lon=(ord(g[0])-65)*20-180+int(g[2])*2+1; lat=(ord(g[1])-65)*10-90+int(g[3])+0.5
+                except Exception: continue
+                x,y=(lon+180)/360*W,(90-lat)/180*H
+                c.create_oval(x-4,y-4,x+4,y+4,fill="cyan"); c.create_text(x+6,y,text=call,anchor="w",fill="white")
+        w.after(200,draw)
+    def show_logs():
+        w=top("Logs"); t=tk.Text(w,bg="#0c141c",fg="#cfe8ff",font=("DejaVu Sans Mono",11)); t.pack(fill="both",expand=True)
+        txt=""
+        for path in ("/boot/firmware/rigdeck-setup.log","/boot/rigdeck-setup.log"):
+            if os.path.exists(path): txt+=f"== {path} ==\n"+open(path,errors="ignore").read()[-20000:]
+        for unit in ("rigdeck-web","rigdeck-gui","rigdeck-firstboot","rigdeck-wifi-setup"):
+            try:
+                txt+=f"\n== journal {unit} ==\n"+subprocess.run(
+                    ["journalctl","-u",unit,"-n","100","--no-pager"],capture_output=True,text=True,timeout=5).stdout
+            except Exception as e: txt+=f"\n{unit}: {e}"
+        txt+="\nSSH: ssh pi@rigdeck.local  SCP: scp pi@rigdeck.local:/home/pi/rigdeck-log.db ."
+        t.insert("end",txt or "(no logs yet)")
+    def show_logger():
+        w=top("SSB / CW logger")
+        fields={}
+        for name in ("call","mhz","mode","rst_sent","rst_rcvd","grid","name"):
+            tk.Label(w,text=name,bg="#101820",fg="#cfe8ff").pack()
+            e=tk.Entry(w,font=("DejaVu Sans",14)); e.pack(fill="x",padx=8); fields[name]=e
+        fields["mode"].insert(0,"SSB")
+        def save():
+            freq=int(float(fields["mhz"].get() or cat.freq/1e6)*1e6)
+            log.add(fields["call"].get(),state["band"],fields["mode"].get() or "SSB",freq,
+                    fields["rst_sent"].get() or "59",fields["rst_rcvd"].get() or "59",fields["grid"].get())
+            activity.insert("end",f"LOGGED {fields['call'].get()}"); w.destroy()
+        tk.Button(w,text="LOG",command=save,bg="#1d3a52",fg="white",font=("DejaVu Sans",14,"bold"),height=2).pack(fill="x",padx=8,pady=8)
+    def show_settings():
+        w=top("Settings (shared with web)"); fields={}
+        for name in ("call","grid","operator","radio","qrz_user"):
+            tk.Label(w,text=name,bg="#101820",fg="#cfe8ff").pack()
+            e=tk.Entry(w,font=("DejaVu Sans",14)); e.insert(0,str(settings.get(name,""))); e.pack(fill="x",padx=8); fields[name]=e
+        def save():
+            for k,e in fields.items(): settings[k]=e.get()
+            json.dump(settings,open(settings_path,"w"),indent=1)
+            args.call=settings.get("call",args.call); args.grid=settings.get("grid",args.grid); w.destroy()
+        tk.Button(w,text="Save",command=save,bg="#1d3a52",fg="white",font=("DejaVu Sans",14,"bold"),height=2).pack(fill="x",padx=8,pady=8)
+    btn("Logbook",show_logbook); btn("Map",show_map); btn("SSB/CW Log",show_logger)
+    btn("Logs",show_logs); btn("Settings",show_settings)
+    btn("Manual",lambda:state.update(auto="manual"))
+    btn("Auto CQ",lambda:state.update(auto="autocq"))
+    btn("Auto hunt",lambda:state.update(auto="autohunt"))
+    btn("Tune",lambda:(cat.ptt(True),root.after(2000,lambda:cat.ptt(False))))
+    btn("Update",lambda:messagebox.showinfo("Update","Use Update button in web UI http://rigdeck.local:8080/"))
     btn("Quit",root.destroy,"#444444")
     bands=tk.Frame(root,bg="#101820"); bands.pack(fill="x",padx=8,pady=4)
     for name,hz in BANDS:
