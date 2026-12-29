@@ -2404,7 +2404,7 @@ class Engine:
         if getattr(self,"_grid_migrated",False):
             self.activity.append("Grid migrated EM78 -> EM69 (old wrong default); CQ/PSK Reporter now EM69")
         self.output=[]  # Operate feed ONLY: decodes + QSO lines, newest first in UI.
-        self._output_at=0  # epoch of last Operate line (decode freshness in UI)
+        self._output_at=0; self._decode_total=0; self._last_decode_at=0; self._last_decode_count=0
         # activity = diagnostics/debug (CAT, audio, jt9 stats, peers, errors);
         # shown in Logs/Diagnostics tab, never on Operate.
         self.qso=None; self.last_present=time.time(); self.lock=threading.Lock()
@@ -2546,7 +2546,8 @@ class Engine:
             self.decodes=(self.decodes+list(lines))[-200:]
             self.output=[l for l in self.output if "[DEMO]" not in l]
             self.output=(self.output+list(lines))[-300:]
-            self._output_at=time.time()
+            self._output_at=time.time(); self._last_decode_at=self._output_at
+            self._last_decode_count=len(lines); self._decode_total+=len(lines)
     def spec_json(self):
         """Cached /api/spec payload. Rows go out as ints 0..100, last 110
         only (canvas shows at most 110): 220x256 floats re-serialized on
@@ -3340,7 +3341,7 @@ class Engine:
           "radio_mode_warning":self.radio.mode_warning,
           "tx_enabled":self.tx_enabled,"auto":self.auto,"df":self.df,"last_tx":self.last_tx,"log_count":self.log.count(),
           "decodes":self.decodes[-60:],"activity":self.activity[-60:],"diagnostics":self.activity[-60:],
-          "output":list(reversed(self.output[-120:])),"output_at":self._output_at,"qso":self.qso,"qso_status":self.qso_status(),
+          "output":list(reversed(self.output[-120:])),"output_at":self._output_at,"decode_total":self._decode_total,"last_decode_at":self._last_decode_at,"last_decode_count":self._last_decode_count,"output_len":len(self.output),"qso":self.qso,"qso_status":self.qso_status(),
           "settings":_redact(self.settings),"bbs":self.bbs.msgs[-50:],"conn":self.conn,"psk_rx":self.psk_rx,"jtty_rx":self.jtty_rx[-50:],"radios":[{"id":r[0],"name":r[1],"family":r[2],"baud":r[3],"note":r[5]} for r in RADIOS],
           "ports":Radio.find_ports(),"bands":[b[0] for b in ALL_BANDS],"modes":ALL_MODES,
           "radio_diag":self.radio.diag,"ptt_method":self.radio.ptt_method,"bound_ports":self.bound_ports,
@@ -4187,7 +4188,13 @@ async function copyAllLogs(btn){let t=await (await fetch('/logs/all.txt')).text(
  $('logview').textContent=t;copyText(t,btn)}
 async function jttySend(t){if(!t||!t.trim()){alert('Type a JTTY message first');return}
  let r=await post('/api/jtty_send',{text:t});if(!r.ok)alert('JTTY TX failed: '+(r.error||''));refresh()}
-function render(s){S=s;let jr=document.getElementById('jttyrx');
+function render(s){S=s;
+ {let lines=(s.output||[]).map(l=>String(l));
+  let sig=(s.output_at||0)+'|'+(s.decode_total||0)+'|'+lines.length+'|'+(lines[0]||'');
+  if(sig!==window._listSig){window._listSig=sig;
+   $('list').innerHTML=lines.length?lines.map(l=>`<div onclick="pick(this)">${l.replace(/</g,'&lt;')}</div>`).join(''):'<div>No decodes yet — waiting for RX slot</div>';
+   $('list').scrollTop=0}}
+ let jr=document.getElementById('jttyrx');
  if(jr)jr.textContent=(s.jtty_rx||[]).join('\n');
  $('hdr').textContent=`${s.freq_mhz} MHz  ${s.band}  ${s.mode}   ${s.utc} UTC   ${s.no_radio?'NO RADIO — '+s.radio_status:s.radio_status}   Log: ${s.log_count}   ${s.version}${s.commit?' @'+s.commit:''}`+
   (s.radio_mode_warning?'   '+s.radio_mode_warning:'')+
@@ -4206,7 +4213,7 @@ function render(s){S=s;let jr=document.getElementById('jttyrx');
  $('txbtn').textContent=s.tx_enabled?'HALT TX':'Enable TX';$('txbtn').className=s.tx_enabled?'txon':'';
  ['manual','autocq','autohunt'].forEach(a=>$('auto-'+a).className=s.auto==a?'on':'');
  $('autost').textContent='Mode: '+s.auto+(s.watchdog_left!=null?'  TX watchdog '+Math.ceil(s.watchdog_left/60)+'m':'')+
-  (s.output_at?'  · decodes updated '+new Date(s.output_at*1000).toTimeString().slice(0,8):'');
+  (s.output_at?'  · decodes '+(s.last_decode_count??'?')+' last / '+(s.decode_total??'?')+' total · updated '+new Date(s.output_at*1000).toTimeString().slice(0,8):'  · no decodes yet');
  {const q=s.qso_status||{},esc=t=>String(t??'').replace(/</g,'&lt;');
   $('qsost').className=q.tx_now?'tx':(q.active?'qso':'');
   let h=`<span class=big>${esc(q.headline||'NO QSO')}</span>`;
@@ -4221,15 +4228,6 @@ function render(s){S=s;let jr=document.getElementById('jttyrx');
   } else if(!q.tx_enabled)h+=' · TX disabled';
   $('qsost').innerHTML=h}
  $('updstat').textContent=s.update_status||'';
- // Operate = decodes/QSO only, newest first (state() reverses the
- // chronological feed; newest slot batch on top). Only re-render when
- // the feed actually changed: rebuilding every 1s poll reset scroll
- // and selection and could look frozen between slots.
- {let lines=(s.output||s.decodes.slice().reverse()).map(l=>String(l));
-  let sig=lines.length+'|'+(lines[0]||'')+'|'+(lines[lines.length-1]||'');
-  if(sig!==window._listSig){window._listSig=sig;
-   $('list').innerHTML=lines.map(l=>`<div onclick="pick(this)">${l.replace(/</g,'&lt;')}</div>`).join('');
-   $('list').scrollTop=0}}
  $('bands').innerHTML=s.bands.map(b=>`<button class="${b==s.band?'sel':''}" onclick="cmd('band',{band:'${b}'})">${b}</button>`).join('');
  $('modes').innerHTML=s.modes.map(m=>`<button class="${m==s.mode?'sel':''}" onclick="cmd('mode',{mode:'${m}'})">${m}</button>`).join('');
  $('macros').innerHTML=(s.settings.macros||[]).map(m=>`<button onclick="sendMacro('${m[1].replace(/'/g,"")}')">${m[0]}</button>`).join('');
@@ -4316,7 +4314,7 @@ async function refresh(){if(_refreshBusy)return;_refreshBusy=1;
  // (jt9 + cache-expiry subprocesses); browsers cap ~6 connections per
  // host, so state+spec starved and the decode list stopped updating.
  // A hung fetch now aborts and the next poll retries.
- try{render(await fetchJson('/api/state',4000))}catch(e){}finally{_refreshBusy=0}}
+ try{render(await fetchJson('/api/state',12000))}catch(e){let a=$('autost');if(a)a.textContent='State fetch failed: '+e+' — retrying'}finally{_refreshBusy=0}}
 function pollRefresh(){refresh().finally(()=>setTimeout(pollRefresh,1000))}
 async function logManual(){let r=await post('/api/log_manual',{call:lcall.value,mhz:lmhz.value,mode:lmode.value,
  rst_sent:lrsts.value,rst_rcvd:lrstr.value,name:lname.value,grid:lgrid.value,comment:lcomment.value});
@@ -5111,7 +5109,7 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
     _idx=[next(i for i,l in enumerate(st["output"]) if c in l)
           for c in ("NEWER1","OLDER1","OLDER2")]
     assert _idx[0]<_idx[1] and _idx[0]<_idx[2], st["output"][:6]  # newest slot first
-    assert st["output_at"]>0
+    assert st["output_at"]>0 and st["decode_total"]>=3 and st["last_decode_count"]>=1 and "decode_total" in html and "No decodes yet" in html
     assert "pollRefresh" in html and "_refreshBusy" in html and "AbortController" in html
     assert "visibilitychange" in html and "_listSig" in html
     assert "refresh();setInterval(refresh" not in html
