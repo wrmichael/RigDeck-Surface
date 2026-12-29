@@ -963,7 +963,10 @@ def jt9_decode_wav(data,mode="FT8"):
 
 # ---------------- QRZ / APRS position / BBS / connected packet / ALC / GPS clock ----------------
 def qrz_lookup(user,password,call,base="https://xmldata.qrz.com/xml/current/"):
-    if not user or not password: raise RuntimeError("QRZ username/password not set in Settings (user-supplied)")
+    if not str(call or "").strip(): raise RuntimeError("Enter a callsign first")
+    if not user or not password:
+        raise RuntimeError("QRZ username/password not set: Settings > Logbook > "
+                           "QRZ user / QRZ password (your own QRZ login), then Save settings")
     def get(params):
         url=base+"?"+urllib.parse.urlencode(params)
         req=urllib.request.Request(url,headers={"User-Agent":"RigDeck-Web"})
@@ -981,6 +984,7 @@ def qrz_lookup(user,password,call,base="https://xmldata.qrz.com/xml/current/"):
     if not out:
         err=re.search(r"<Error>([^<]+)</Error>",xml)
         raise RuntimeError("QRZ lookup failed: "+(err.group(1) if err else xml[:200]))
+    out["display_name"]=" ".join(x for x in (out.get("fname",""),out.get("name","")) if x).strip()
     return out
 def aprs_parse_position(info):
     m=re.search(r"([0-9]{4}\.[0-9]{2})([NS]).([0-9]{5}\.[0-9]{2})([EW])",info or "")
@@ -1186,6 +1190,7 @@ class WorkedList:
     def __init__(self,engine):
         self.e=engine; self.path=os.path.join(os.path.dirname(os.path.abspath(engine.log_path)),"rigdeck-worked.txt")
         self.epoch=int(time.time()); self.seq=0; self.entries={}; self.claims={}
+        self._lock=threading.RLock()  # background + manual sync must not race seq/entries
         self.last_sync_at=0; self.last_result="never synced"; self.last_error=""
         self.last_reply=""  # raw master reply snippet, for diagnostics
         try:
@@ -1217,6 +1222,8 @@ class WorkedList:
             return f"ERR the master keeps the list of {mine}, not {str(call or '').strip().upper()}\n"
         return ""
     def add_lines(self,text,numbered=False):
+        with self._lock: return self._add_lines(text,numbered)
+    def _add_lines(self,text,numbered=False):
         n=0; out=[]
         for ln in str(text).splitlines():
             ln=ln.strip()
@@ -1273,6 +1280,8 @@ class WorkedList:
                      "master: other RigDecks copy from this Pi (set their master IP to this Pi)" if role=="master" else
                      f"copy: syncing from master {(self.e.settings.get('wl_master') or '').strip() or '(no master IP set)'} every 30s")}
     def sync_copy(self):
+        with self._lock: return self._sync_copy_locked()
+    def _sync_copy_locked(self):
         master=(self.e.settings.get("wl_master") or "").strip()
         if wl_role_norm(self.e.settings.get("wl_role"))!="copy" or not master:
             self.last_result="not a copy / no master"; return self.last_result
@@ -1915,7 +1924,13 @@ class Engine:
                 self.note(f"TX encode FAILED: {e}",operate=True); self.last_tx=f"TX encode FAILED: {e}"
         threading.Thread(target=tx,daemon=True).start()
     def start_qso(self,call):
+        # stage tracks the exchange on THIS station: cq/hunt -> sent_report
+        # or sent_rreport -> sent_rr73. Logging requires got_report plus a
+        # closing RR73/73 after that (see advance_qso): a station merely
+        # heard (decode / PSK Reporter spot / RR73 to another AC9HP RigDeck)
+        # must never create a logbook QSO.
         self.qso={"call":call or "","step":0,"rst_s":"-10","rst_r":"-12","repeats":0,
+                  "stage":"hunt" if call else "cq","got_report":False,"grid":"",
                   "msg":(f"CQ {self.settings.get('directed_cq','')} {self.settings['call']} {self.settings['grid']}".replace("  "," ")
                          if not call else f"{call} {self.settings['call']} {self.settings['grid']}")}
         msg=self.qso["msg"]
@@ -1925,30 +1940,59 @@ class Engine:
         else: self.note("TX not sent: TX disabled (Enable TX)",operate=True)
     def advance_qso(self,lines=None):
         # Real replies only. Repeat current msg up to 4 cycles, then timeout
-        # (Auto CQ then restarts). RR73/73 from partner logs the QSO.
+        # (Auto CQ then restarts). A QSO is logged ONLY after a completed
+        # exchange on this station: partner's report received (got_report)
+        # and our RR73/R-report sent, then partner's RR73/73. A closing
+        # RR73/73 heard with no prior exchange (e.g. N8IE closing with
+        # another AC9HP RigDeck, or a station only heard / PSK-Reported)
+        # is noted and ignored -- never logged, never adopted as partner.
         if not self.qso: return
         me=self.settings.get("call",""); partner=self.qso.get("call","")
-        reply=None
+        stage=self.qso.get("stage","cq" if not partner else "hunt")
+        completable=bool(self.qso.get("got_report")) and stage in ("sent_rr73","sent_rreport")
+        reply=None; reply_snr=None
         for l in (lines or []):
             toks=l.split("~")[-1].split()
             if len(toks)>=2 and toks[0].strip("<>")==me:
                 if partner and toks[1].strip("<>")!=partner: continue
-                reply=toks; break
+                rest=toks[2] if len(toks)>2 else ""
+                if rest in ("RR73","73","RRR") and not completable:
+                    self.note(f"Heard {toks[1].strip('<>')} {rest} with no completed "
+                              f"exchange on this station -- not logged",operate=True)
+                    continue  # keep scanning: a real caller may also be here
+                reply=toks
+                m=re.match(r"\d{6}\s+([+-]?\d+)\s",str(l).strip())
+                reply_snr=m.group(1) if m else None
+                break
         if reply:
             partner=reply[1].strip("<>"); self.qso["call"]=partner
             rest=reply[2] if len(reply)>2 else ""
+            if reply_snr: self.qso["rst_s"]=f"{int(reply_snr):+03d}"
             self.note(f"RX reply from {partner}: {' '.join(reply)}",operate=True)
             if rest in ("RR73","73","RRR"):
+                # completable checked above: got_report + RR73/R-report sent
                 self.log_qso(partner,self.band,self.radio.mode,self.radio.freq,
-                             self.qso["rst_s"],self.qso["rst_r"],"")
+                             self.qso["rst_s"],self.qso["rst_r"],self.qso.get("grid",""))
                 self.note(f"LOGGED {partner}",operate=True); self.qso=None; return
             if re.match(r"R?[+-]\d\d$",rest or ""):
-                self.qso["rst_r"]=rest.lstrip("R")
-                msg=f"{partner} {me} RR73"
-            elif re.match(r"^[A-R]{2}\d\d$",rest or ""):
-                msg=f"{partner} {me} {self.qso['rst_s']}"
+                self.qso["rst_r"]=rest.lstrip("R"); self.qso["got_report"]=True
+                if stage=="hunt":
+                    msg=f"{partner} {me} R{self.qso['rst_s']}"
+                    self.qso["stage"]="sent_rreport"
+                else:
+                    msg=f"{partner} {me} RR73"
+                    self.qso["stage"]="sent_rr73"
+            elif re.match(r"^[A-R]{2}\d\d$",rest or "") and rest not in ("RR73","RRR"):
+                self.qso["grid"]=rest
+                if stage in ("cq","hunt"):
+                    msg=f"{partner} {me} {self.qso['rst_s']}"
+                    self.qso["stage"]="sent_report"
+                else:
+                    msg=self.qso["msg"]  # partner repeating grid: repeat ours
             else:
-                msg=f"{partner} {me} {self.qso['rst_s']}"
+                msg=self.qso["msg"] if stage not in ("cq","hunt") else \
+                    f"{partner} {me} {self.qso['rst_s']}"
+                if stage in ("cq","hunt"): self.qso["stage"]="sent_report"
             self.qso["msg"]=msg; self.qso["repeats"]=0; self.qso["step"]+=1
             if self.tx_enabled: self._tx_msg(msg)
             return
@@ -2026,6 +2070,7 @@ class Engine:
           "radio_diag":self.radio.diag,"ptt_method":self.radio.ptt_method,"bound_ports":self.bound_ports,
           "time_sync":time_sync_status(),"dt_median":self.dt_median,
           "pskreporter":self.pskreporter.status(),
+          "qrz_configured":bool(self.settings.get("qrz_user") and self.settings.get("qrz_pass")),
           "audio":{"in":self.audio_in,"in_label":self.audio_in_label,
                    "out":self.audio_out,"out_label":self.audio_out_label,
                    "capture":list_audio_devices("capture"),
@@ -2412,6 +2457,10 @@ def make_handler(engine):
             if path=="/api/settings":
                 if b.get("web_password"): e.settings["web_password_hash"]=pw_hash(b["web_password"])
                 for k,v in b.items():
+                    # Passwords are redacted ("***") in /api/state: a settings
+                    # save must never overwrite the real QRZ password with
+                    # "***" or blank (that silently broke name lookup).
+                    if k=="qrz_pass" and str(v or "") in ("","***"): continue
                     if k in DEFAULT_SETTINGS and k not in ("web_password_hash","ptt_method"):
                         e.settings[k]=v
                 e.settings["wl_role"]=wl_role_norm(e.settings.get("wl_role"))
@@ -2484,8 +2533,16 @@ def make_handler(engine):
             if path=="/api/netlog_test":
                 return {"ok":True,"result":e.send_netlog("T1EST",e.band,r.mode,r.freq,"-10","-12",e.settings["grid"])}
             if path=="/api/qrz":
-                return {"ok":True,"result":qrz_lookup(e.settings.get("qrz_user"),e.settings.get("qrz_pass"),b.get("call",""),
-                        b.get("base") or "https://xmldata.qrz.com/xml/current/")}
+                call=str(b.get("call","") or "").strip().upper()
+                try:
+                    r=qrz_lookup(e.settings.get("qrz_user"),e.settings.get("qrz_pass"),call,
+                            b.get("base") or "https://xmldata.qrz.com/xml/current/")
+                    e.note(f"QRZ lookup {call}: {r.get('display_name','')} {r.get('grid','')}")
+                    return {"ok":True,"result":r}
+                except Exception as ex:
+                    e.note(f"QRZ lookup {call or '(blank)'} failed: {ex}")
+                    return {"ok":False,"error":str(ex),
+                            "qrz_configured":bool(e.settings.get("qrz_user") and e.settings.get("qrz_pass"))}
             if path=="/api/rx_audio":
                 import base64
                 data=base64.b64decode(b.get("wav_b64",""))
@@ -2637,6 +2694,7 @@ table{border-collapse:collapse} td,th{border:1px solid #3a5a7a;padding:4px 8px}
 </style></head><body>
 <div id=hdr>loading…</div>
 <div class=row id=tabs></div>
+<div class=row id=setsub style="display:none"></div>
 <div class="tab on" id=tab-operate>
 <canvas id=wf width=1024 height=220 title="Waterfall 0-3000 Hz, newest on top. Click to set TX df"></canvas>
 <div style="display:flex;justify-content:space-between;color:#8498a5;font-size:12px;padding:0 2px"><span>0</span><span>500</span><span>1000</span><span>1500</span><span>2000</span><span>2500</span><span>3000 Hz</span></div>
@@ -2660,11 +2718,11 @@ table{border-collapse:collapse} td,th{border:1px solid #3a5a7a;padding:4px 8px}
 <div class=row id=bands></div><div class=row id=modes></div>
 </div>
 <div class=tab id=tab-logger><h3>SSB / CW logger</h3>
-<input id=lcall placeholder=Callsign><input id=lmhz placeholder="MHz (blank=radio)">
+<input id=lcall placeholder="Callsign (Tab/Enter = QRZ name lookup)" onblur="qrzLookup()" onkeydown="if(event.key=='Enter'){event.preventDefault();qrzLookup()}"><input id=lmhz placeholder="MHz (blank=radio)">
 <select id=lmode><option>SSB</option><option>CW</option><option>FT8</option><option>FT4</option><option>PSK31</option></select>
 <input id=lrsts placeholder="RST sent"><input id=lrstr placeholder="RST rcvd">
 <input id=lname placeholder=Name><input id=lgrid placeholder=Grid><input id=lcomment placeholder=Note>
-<button onclick="logManual()">LOG</button><button onclick="qrzLookup()">QRZ lookup</button><span id=lmsg></span>
+<button onclick="logManual()">LOG</button><button onclick="qrzLookup(1)">QRZ lookup</button><span id=lmsg></span>
 <h3>CW macros</h3><div class=row id=macros></div>
 <input id=cwtext placeholder="Free CW text" size=40><button onclick="sendMacro(document.getElementById('cwtext').value)">Send CW</button>
 </div>
@@ -2730,7 +2788,7 @@ scp pi@rigdeck.local:/boot/firmware/rigdeck-setup.log .
 scp pi@rigdeck.local:/home/pi/rigdeck-log.db .
 scp pi@rigdeck.local:/home/pi/.rigdeck-web.json .
 ssh pi@rigdeck.local journalctl -u rigdeck-web -n 500 --no-pager</pre></div>
-<div class=tab id=tab-settings><h3>Settings</h3><div class=row id=setsub></div><div id=setform></div>
+<div class=tab id=tab-settings><h3>Settings</h3><div id=setform></div>
 <div data-setgroup="audio"><label>Audio In <select id=rain onchange="radioDirty=1"></select></label>
 <label>Audio Out <select id=raout onchange="radioDirty=1"></select></label>
 <p>Auto picks the USB codec (SignaLink/QMX). Connect in Settings&gt;Radio applies audio changes.</p></div>
@@ -2755,7 +2813,7 @@ PSK Reporter spotting (FT8/FT4 decodes uploaded as receiver call/grid)</label>
 <h3>Space weather</h3><button onclick="fetch('/api/spacewx').then(r=>r.text()).then(t=>wx.textContent=t)">Fetch</button><pre id=wx></pre></div>
 </div>
 <script>
-let S=null,selCall="",radioDirty=0,pttDirty=0,wlDirty=0;
+let S=null,selCall="",radioDirty=0,pttDirty=0,wlDirty=0,curSub="general";
 // Login token (only if a non-default web password is set): sessionStorage +
 // X-RD-Auth, so the page works inside /multi tiles where iframe cookies
 // don't stick. No token needed with the default password (login off).
@@ -2784,10 +2842,13 @@ const SETSUB=[['general','General'],['radio','Radio'],['audio','Audio'],['tx','T
 $('tabs').innerHTML=TABS.map(t=>`<button id="tabbtn-${t[0]}" class="${t[0]=='operate'?'on':''}" onclick="showTab('${t[0]}')">${t[1]}</button>`).join('');
 $('setsub').innerHTML=SETSUB.map(t=>`<button id="setbtn-${t[0]}" onclick="showSettings('${t[0]}')">${t[1]}</button>`).join('');
 function showTab(t){if(t=='radio'||t=='logs'){showSettings(t);return}
+ if(t=='settings'){showSettings(curSub);return}  // reopen last submenu, not General
+ $('setsub').style.display='none';
  document.querySelectorAll('.tab').forEach(x=>x.classList.remove('on'));$('tab-'+t).classList.add('on');
  TABS.forEach(x=>$('tabbtn-'+x[0]).className=x[0]==t?'on':'');
- if(t=='logbook')loadLog();if(t=='map')loadMap();if(t=='settings')showSettings('general')}
-function showSettings(sub){document.querySelectorAll('.tab').forEach(x=>x.classList.remove('on'));
+ if(t=='logbook')loadLog();if(t=='map')loadMap()}
+function showSettings(sub){curSub=sub;$('setsub').style.display='flex';
+ document.querySelectorAll('.tab').forEach(x=>x.classList.remove('on'));
  TABS.forEach(x=>$('tabbtn-'+x[0]).className=x[0]=='settings'?'on':'');
  SETSUB.forEach(x=>$('setbtn-'+x[0]).className=x[0]==sub?'on':'');
  if(sub=='radio'){$('tab-radio').classList.add('on')}
@@ -2836,12 +2897,12 @@ function render(s){S=s;
    audio_device:[['','Auto (USB codec)']].concat([...(s.audio?.capture||[]),...(s.audio?.playback||[])].map(d=>[d.device,d.device+' '+d.name])),
    capture_offset_s:[-2,-1.5,-1,-0.5,0,0.5,1,1.5,2],last_df:[500,800,1000,1298,1500,1800,2000,2400],
    last_band:[['','(from radio)']].concat(s.bands),last_mode:[['','(from radio)']].concat(s.modes)};
-  const LABEL={call:'Callsign',grid:'Grid',operator:'Operator',rig_name:'Rig name (multi)',lat:'Latitude (0=from grid)',lon:'Longitude (0=from grid)',aprs_comment:'APRS comment',aprs_freq:'APRS frequency',my_sig:'My SIG (POTA etc)',my_sig_info:'My SIG info',civ_addr:'Icom CI-V address',audio_device:'Audio device (legacy/shared)',capture_offset_s:'FT8 capture offset (s)',tx_level:'TX level %',watchdog_min:'TX watchdog (min)',alc_target:'ALC target',key_wpm:'CW key WPM',ftcw_wpm:'FT-CW WPM',directed_cq:'Directed CQ',decoder_cmd:'Decoder command (blank=jt9)',last_band:'Band (saved/restored)',last_mode:'Mode (saved/restored)',last_freq:'Frequency Hz (saved/restored)',last_df:'TX df Hz (saved/restored)',log_host:'Network log host',log_port:'Network log port',log_proto:'Network log protocol',qrz_user:'QRZ user',qrz_pass:'QRZ password',kiss_port:'KISS TNC TCP port',gps_port:'GPS serial port',web_password:'Web password (blank=keep; rigdeck=login off)'};
+  const LABEL={call:'Callsign',grid:'Grid',operator:'Operator',rig_name:'Rig name (multi)',lat:'Latitude (0=from grid)',lon:'Longitude (0=from grid)',aprs_comment:'APRS comment',aprs_freq:'APRS frequency',my_sig:'My SIG (POTA etc)',my_sig_info:'My SIG info',civ_addr:'Icom CI-V address',audio_device:'Audio device (legacy/shared)',capture_offset_s:'FT8 capture offset (s)',tx_level:'TX level %',watchdog_min:'TX watchdog (min)',alc_target:'ALC target',key_wpm:'CW key WPM',ftcw_wpm:'FT-CW WPM',directed_cq:'Directed CQ',decoder_cmd:'Decoder command (blank=jt9)',last_band:'Band (saved/restored)',last_mode:'Mode (saved/restored)',last_freq:'Frequency Hz (saved/restored)',last_df:'TX df Hz (saved/restored)',log_host:'Network log host',log_port:'Network log port',log_proto:'Network log protocol',qrz_user:'QRZ user',qrz_pass:'QRZ password (blank=keep saved)',kiss_port:'KISS TNC TCP port',gps_port:'GPS serial port',web_password:'Web password (blank=keep; rigdeck=login off)'};
   const optHtml=(k,cur)=>{let opts=SETOPTS[k].map(o=>Array.isArray(o)?o:[o,o]);
    if(!opts.some(o=>String(o[0])==String(cur)))opts.push([cur,cur+' (current)']);
    return `<select id=set_${k}>`+opts.map(o=>`<option value="${o[0]}"${String(o[0])==String(cur)?' selected':''}>${o[1]}</option>`).join('')+'</select>'};
   const field=k=>`<label>${LABEL[k]||k} ${SETOPTS[k]?optHtml(k,s.settings[k]??''):
-     `<input id=set_${k} ${k=='qrz_pass'||k=='web_password'?'type=password':''} value="${(s.settings[k]??'').toString().replace(/"/g,'&quot;')}">`}</label>`;
+     `<input id=set_${k} ${k=='qrz_pass'||k=='web_password'?'type=password placeholder="(saved; blank=keep)"':''} value="${(k=='qrz_pass'||k=='web_password')?'':(s.settings[k]??'').toString().replace(/"/g,'&quot;')}">`}</label>`;
   const GROUPS={general:['call','grid','operator','lat','lon','aprs_comment','aprs_freq','my_sig','my_sig_info'],
    audio:['audio_device','capture_offset_s'],tx:['tx_level','watchdog_min','alc_target','key_wpm','ftcw_wpm'],
    ft8:['directed_cq','decoder_cmd','last_band','last_mode','last_freq','last_df'],
@@ -2853,7 +2914,7 @@ function render(s){S=s;
   $('macroform').innerHTML=(s.settings.macros||[]).map((m,i)=>
    `<label>Macro ${i+1} <input id=macro_name_${i} value="${(m[0]||'').replace(/"/g,'&quot;')}"></label>
     <input id=macro_text_${i} size=40 value="${(m[1]||'').replace(/"/g,'&quot;')}">`).join('<br>');
-  showSettings('general')}
+  if($('setsub').style.display!='none')showSettings(curSub)}
  $('rstat').textContent=s.radio_status;
  let fill=(id,opts,val)=>{let el=$(id),cur=el.value;
    el.innerHTML=opts.map(o=>`<option value="${o[0]}">${o[1]}</option>`).join('');
@@ -2907,7 +2968,7 @@ async function syncWl(){await saveWl();let r=await post('/api/wl_sync',{});
 async function saveSettings(){let b={};document.querySelectorAll('[id^=set_]').forEach(i=>{let k=i.id.slice(4);
  b[k]=i.value!==''&&/^-?\d+(\.\d+)?$/.test(i.value)?Number(i.value):i.value});
  b.macros=[...document.querySelectorAll('[id^=macro_name_]')].map((n,i)=>[n.value,$('macro_text_'+i).value]);
- if(!b.web_password)delete b.web_password;
+ if(!b.web_password)delete b.web_password;if(!b.qrz_pass||b.qrz_pass=='***')delete b.qrz_pass;
  await post('/api/settings',b);$('setmsg').textContent='Saved';refresh()}
 // CW trainer (browser audio)
 const MORSE={A:'.-',B:'-...',C:'-.-.',D:'-..',E:'.',F:'..-.',G:'--.',H:'....',I:'..',J:'.---',K:'-.-',L:'.-..',M:'--',N:'-.',O:'---',P:'.--.',Q:'--.-',R:'.-.',S:'...',T:'-',U:'..-',V:'...-',W:'.--',X:'-..-',Y:'-.--',Z:'--..',0:'-----',1:'.----',2:'..---',3:'...--',4:'....-',5:'.....',6:'-....',7:'--...',8:'---..',9:'----.'};
@@ -2945,7 +3006,18 @@ async function bbsPost(){let r=await post('/api/bbs',{action:'post',to:bbsto.val
 async function bbsCmd(){let r=await post('/api/bbs',{command:bbscmd.value});$('bbsout').textContent=r.result}
 async function packetConn(a){let r=await post('/api/packet_conn',{action:a,peer:connpeer.value,text:conntext.value});
  $('connstat').textContent=JSON.stringify(r.conn)}
-async function qrzLookup(){let r=await post('/api/qrz',{call:lcall.value});alert(JSON.stringify(r.result||r,null,1))}
+let _qrzLast='',_qrzBusy=0;
+async function qrzLookup(force){let call=lcall.value.trim().toUpperCase();lcall.value=call;
+ if(!call){$('lmsg').textContent='Enter a callsign for QRZ lookup';return}
+ if(_qrzBusy||(!force&&call==_qrzLast))return;_qrzBusy=1;_qrzLast=call;
+ $('lmsg').textContent='QRZ lookup '+call+'…';
+ try{let r=await post('/api/qrz',{call});
+  if(r.ok&&r.result){let q=r.result,name=q.display_name||[q.fname,q.name].filter(Boolean).join(' ');
+   if(name)lname.value=name;if(q.grid)lgrid.value=q.grid;
+   $('lmsg').textContent='QRZ: '+(name||call)+[q.addr2,q.state,q.grid].filter(Boolean).map(x=>' '+x).join('')}
+  else{$('lmsg').textContent='QRZ: '+(r.error||'lookup failed');_qrzLast=''}}
+ catch(e){$('lmsg').textContent='QRZ lookup failed: '+e;_qrzLast=''}
+ finally{_qrzBusy=0}}
 async function alcAuto(){let r=await post('/api/alc',{});alert(JSON.stringify(r))}
 async function gpsClock(){let r=await post('/api/gps_clock',{});alert(JSON.stringify(r))}
 refresh();setInterval(refresh,2000);
@@ -3120,7 +3192,19 @@ def selftest():
             self.send_response(200); self.send_header("Content-Length",str(len(body))); self.end_headers(); self.wfile.write(body)
     qsrv=ThreadingHTTPServer(("127.0.0.1",0),QH); threading.Thread(target=qsrv.serve_forever,daemon=True).start()
     q=qrz_lookup("user","pass","W8PIG",base=f"http://127.0.0.1:{qsrv.server_address[1]}/")
-    assert q["call"]=="W8PIG" and q["grid"]=="EM78"; qsrv.shutdown()
+    assert q["call"]=="W8PIG" and q["grid"]=="EM78" and q["display_name"]=="Flying Pigs"
+    # SSB/CW Log name lookup: endpoint returns name/grid; missing creds diagnosed;
+    # settings save with redacted/blank password must not clobber the real one
+    assert 'onblur="qrzLookup()"' in html and "lname.value=name" in html and "lgrid.value=q.grid" in html
+    _r=post("/api/qrz",{"call":"W8PIG"}); assert not _r["ok"] and "Settings > Logbook" in _r["error"], _r
+    assert not _r["qrz_configured"]
+    post("/api/settings",{"qrz_user":"user","qrz_pass":"pass"})
+    post("/api/settings",{"qrz_pass":"***"}); assert e.settings["qrz_pass"]=="pass"
+    post("/api/settings",{"qrz_pass":""}); assert e.settings["qrz_pass"]=="pass"
+    _r=post("/api/qrz",{"call":"W8PIG","base":f"http://127.0.0.1:{qsrv.server_address[1]}/"})
+    assert _r["ok"] and _r["result"]["display_name"]=="Flying Pigs" and _r["result"]["grid"]=="EM78", _r
+    assert json.load(get("/api/state"))["qrz_configured"]
+    qsrv.shutdown()
     # FT8 tones via mock ft8code on PATH (real one installed by firstboot wsjtx)
     bindir=os.path.join(tmp,"bin"); os.makedirs(bindir)
     with open(os.path.join(bindir,"ft8code"),"w") as f:
@@ -3408,6 +3492,18 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
     # TX path: mock aplay, level scaling, auto CQ on real-decode path, logs bundle, settings submenus
     assert "Copy All Logs" in html and "Download All Logs" in html and "/logs/all.txt?download=1" in html
     assert "SETSUB" in html and "['radio','Radio']" in html and "['logs','Logs/Diag']" in html
+    # Settings submenu bar persists for every submenu (Radio/Logs panels are
+    # separate tabs: bar must live outside tab-settings or it vanishes)
+    assert html.index('id=setsub')<html.index('id=tab-operate'), "setsub bar inside a tab"
+    assert 'id=tab-settings><h3>Settings</h3><div id=setform>' in html
+    assert "curSub" in html and "showSettings(curSub)" in html
+    assert "$('setsub').style.display='flex'" in html
+    for _sub in ("general","radio","audio","tx","ft8","logbook","network","logs","power"):
+        assert f"['{_sub}'," in html, _sub  # submenu button
+    for _grp in ("general","audio","tx","ft8","logbook","network"):
+        assert f"{_grp}:[" in html, _grp  # generated settings group
+    assert 'data-setgroup="power"' in html and 'data-setgroup="audio"' in html
+    assert 'id=tab-radio' in html and 'id=tab-logs' in html
     for _g in ("general","audio","tx","ft8","logbook","network","power"):
         assert f"['{_g}'" in html, _g
     # every setting exposed in menu system (web_password_hash via web_password field)
@@ -3423,14 +3519,38 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
     assert 0.4<max(abs(x) for x in _s)<0.6, max(abs(x) for x in _s)
     _ok,_detail=play_wav(tone_wav(1500,0.05),"plughw:9,0",level_pct=50)
     assert isinstance(_ok,bool) and "aplay" in _detail  # mock/failure reported, never silent default
+    # Heard-only stations never log: decodes + PSK Reporter spots are not QSOs
+    _logn=e.log.count()
+    e.add_decodes(["000000 -10 0.1 1000 ~ CQ N8IE EN91",
+                   "000000 -10 0.1 1000 ~ AC9HP N8IE RR73"])
+    e.pskreporter.add_decodes(["000000 -10 0.1 1000 ~ CQ N8IE EN91"],"FT8",7074000,1700000100)
+    assert e.log.count()==_logn, "decode/PSK spot created a logbook QSO"
     e.tx_enabled=True; e.auto="autocq"; e.qso=None; _tx=[]
     e._tx_msg=lambda m:_tx.append(m)
     e.auto_step(["000000 -10 0.1 1000 ~ CQ W1AW FN31"])
     assert e.qso and _tx and _tx[0].startswith("CQ AC9HP EM69"), _tx
+    # RR73 heard while calling CQ, no exchange with N8IE (e.g. closing with
+    # another AC9HP RigDeck): not logged, not adopted as partner
+    e.auto_step(["000000 -10 0.1 1000 ~ AC9HP N8IE RR73"])
+    assert e.log.count()==_logn and e.qso and not e.qso["call"], (e.log.count(),e.qso)
+    assert any("not logged" in l for l in e.output), e.output[-3:]
     e.auto_step(["000000 -10 0.1 1000 ~ AC9HP W1AW FN31"])
     assert _tx[-1].startswith("W1AW AC9HP -"), _tx
+    # Premature RR73 after grid only (no report exchange yet): still no log
     e.auto_step(["000000 -10 0.1 1000 ~ AC9HP W1AW RR73"])
-    assert e.qso is None
+    assert e.log.count()==_logn and e.qso and e.qso["call"]=="W1AW", (e.log.count(),e.qso)
+    e.auto_step(["000000 -10 0.1 1000 ~ AC9HP W1AW R-12"])
+    assert _tx[-1]=="W1AW AC9HP RR73", _tx
+    e.auto_step(["000000 -10 0.1 1000 ~ AC9HP W1AW 73"])
+    assert e.qso is None and e.log.count()==_logn+1, (e.qso,e.log.count())
+    # Hunt flow: premature RR73 no log; report -> R-report -> RR73 logs
+    e.auto="manual"; e.start_qso("K3LR"); _logn=e.log.count()
+    e.auto_step(["000000 -10 0.1 1000 ~ AC9HP K3LR RR73"])
+    assert e.log.count()==_logn and e.qso and e.qso["call"]=="K3LR", (e.log.count(),e.qso)
+    e.auto_step(["000000 -10 0.1 1000 ~ AC9HP K3LR -08"])
+    assert _tx[-1].startswith("K3LR AC9HP R-"), _tx
+    e.auto_step(["000000 -10 0.1 1000 ~ AC9HP K3LR RR73"])
+    assert e.qso is None and e.log.count()==_logn+1, (e.qso,e.log.count())
     print("SELFTEST OK: codecs, radios pty, HTTP+login, logs, PSK31/AFSK RX roundtrip, BBS/connected, map/ALC/GPS guard, power buttons, QRZ mock, FT8 tones mock-ft8code, shared DB, update failure-safe")
     return 0
 
