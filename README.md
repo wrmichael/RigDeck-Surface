@@ -218,6 +218,15 @@ checked 2026-12-28; tkinter/VNC GUI aligned too, shared DB + settings):
   radio the web worker captures ALSA audio and runs `jt9 -8/-4`.
 - **No demo mode**: no fake decodes/signals; header shows NO RADIO + CAT
   error, real audio decodes still run if a codec is present.
+- **Band/freq/mode persist**: every band/mode/freq/df change (and knob tuning
+  seen via CAT poll) is saved; on reboot the saved state is restored and, if
+  CAT answers, the radio's actual freq wins and band is derived from it —
+  no reset to 20m.
+- **PSK Reporter spotting** (default on, Settings checkbox): FT8/FT4 decodes
+  uploaded as IPFIX UDP datagrams to report.pskreporter.info:4739, receiver =
+  Settings call/grid, software `RigDeck-Pi`. First datagram ~20s after first
+  spots, then every ~5 min (or when full); each callsign at most once/5 min.
+  Upload status in Logs/Diag diagnostics and Settings.
 - **Decode timing**: capture starts 2s before slot boundary and trims lead-in
   (sample 0 = boundary), DT median logged; DEMO decodes suppressed/purged
   once real audio decode is available. TS-2000 CAT tries RTS/DTR combos and

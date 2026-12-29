@@ -106,7 +106,15 @@ RADIOS = [
 ]
 RADIO_BY_ID = {r[0]: r for r in RADIOS}
 
+_BAND_RANGES=[("160m",1800000,2000000),("80m",3500000,4000000),("60m",5330000,5410000),
+ ("40m",7000000,7300000),("30m",10100000,10150000),("20m",14000000,14350000),
+ ("17m",18068000,18168000),("15m",21000000,21450000),("12m",24890000,24990000),
+ ("10m",28000000,29700000),("6m",50000000,54000000),("2m",144000000,148000000),
+ ("70cm",420000000,450000000)]
 def band_for_freq(hz):
+    hz=int(hz or 0)
+    for name,lo,hi in _BAND_RANGES:
+        if lo<=hz<=hi: return name
     best, bd = "20m", 10**18
     for name, f in ALL_BANDS:
         if abs(f-hz) < bd: best, bd = name, abs(f-hz)
@@ -637,6 +645,7 @@ def sysinfo_text(engine):
            f"log_db={engine.log_path} count={engine.log.count()} settings={engine.settings_path}",
            f"audio in={engine.audio_in} ({engine.audio_in_label}) out={engine.audio_out} ({engine.audio_out_label})",
            f"time_sync={time_sync_status()}",
+           f"pskreporter={engine.pskreporter.status()}",
            "radio diag:\n" + "\n".join(engine.radio.diag or ["(none)"]),
            "settings(redacted)="+json.dumps(_redact(engine.settings),default=str)]
     for cmd in (["uname","-a"],["hostname"],["ip","-br","addr"],["df","-h","/","/boot/firmware"],
@@ -957,7 +966,7 @@ DEFAULT_SETTINGS = {
  "watchdog_min":6,"tx_level":50,"directed_cq":"","ftcw_wpm":40,"key_wpm":20,
  "aprs_freq":144390000,"aprs_comment":"RigDeck Web","lat":0,"lon":0,
  "log_host":"","log_port":2237,"log_proto":"udp-adif","decoder_cmd":"",
- "gps_port":"","kiss_port":0,"rig_name":"RigDeck Pi","wl_role":"off","wl_master":"","qrz_user":"","qrz_pass":"","alc_target":120,"audio_device":"","audio_in":"","audio_out":"","capture_offset_s":0,
+ "gps_port":"","kiss_port":0,"rig_name":"RigDeck Pi","wl_role":"off","wl_master":"","qrz_user":"","qrz_pass":"","alc_target":120,"audio_device":"","audio_in":"","audio_out":"","capture_offset_s":0,"pskreporter":1,"last_band":"","last_freq":0,"last_mode":"","last_df":1500,
  "web_password_hash":"7b21ae9de782889c5bb23d46925f4cbe88e4cfee90601dfd9670b1d3bb2250f9",
  "macros":[["CQ","CQ {MYCALL} {GRID}"],["His call","{CALL} {MYCALL}"],["Report","{CALL} {RST} {RST}"],
            ["TU 73","TU 73 {MYCALL}"],["My call","{MYCALL}"],["AGN?","AGN? {MYCALL}"]],
@@ -1107,6 +1116,212 @@ class WorkedList:
             n=self.add_lines("\n".join(lines[1:]),numbered=True)
             return f"synced {n} new, {len(self.entries)} total"
         return "master reply not understood"
+# ---------------- PSK Reporter spotting (FT8/FT4) ----------------
+# IPFIX (RFC 5101) datagrams to report.pskreporter.info:4739 per
+# https://pskreporter.info/pskdev.html : receiver record (template 0x9992:
+# receiverCallsign/receiverLocator/decoderSoftware) + sender records
+# (template 0x9993: senderCallsign/frequency/sNR/mode/informationSource/
+# senderLocator/flowStartSeconds), enterprise 30351. Descriptors in first
+# 3 datagrams then hourly; same UDP source port all session; at most one
+# datagram per 5 min unless full; a callsign reported at most once/5 min.
+PSK_REPORTER_HOST="report.pskreporter.info"; PSK_REPORTER_PORT=4739
+_PSK_PEN=30351; _PSK_RX_TMPL=0x9992; _PSK_TX_TMPL=0x9993
+def _psk_str(s):
+    b=str(s or "").encode("utf-8","ignore")[:254]; return bytes([len(b)])+b
+def _psk_pad(b): return b+b"\x00"*((4-len(b)%4)%4)
+def _psk_descriptor(set_id,template_id,fields,scope=0):
+    # fields: (attribute id, length, enterprise?) ; length 0xffff = variable
+    body=struct.pack(">HH",template_id,len(fields))
+    if set_id==3: body+=struct.pack(">H",scope)  # options template scope count
+    for aid,length,ent in fields:
+        body+=struct.pack(">HHI",0x8000|aid,length,_PSK_PEN) if ent else struct.pack(">HH",aid,length)
+    body=_psk_pad(body)
+    return struct.pack(">HH",set_id,len(body)+4)+body
+def _psk_rx_descriptor():
+    return _psk_descriptor(3,_PSK_RX_TMPL,[(2,0xffff,True),(4,0xffff,True),(8,0xffff,True)],scope=1)
+def _psk_tx_descriptor():
+    return _psk_descriptor(2,_PSK_TX_TMPL,[(1,0xffff,True),(5,4,True),(6,1,True),
+                                           (10,0xffff,True),(11,1,True),(3,0xffff,True),(150,4,False)])
+def _psk_data_set(template_id,records):
+    body=_psk_pad(b"".join(records))
+    return struct.pack(">HH",template_id,len(body)+4)+body
+def pskreporter_packet(receiver_call,receiver_grid,software,spots,sequence=0,
+                       random_id=1,export_time=None,include_descriptors=True):
+    """One IPFIX datagram. spots: dicts call/freq/snr/mode/locator/time."""
+    rx=_psk_data_set(_PSK_RX_TMPL,[_psk_str(receiver_call.upper())+
+                                   _psk_str(receiver_grid.upper())+_psk_str(software)])
+    recs=[]
+    for s in spots:
+        recs.append(_psk_str(s["call"].upper())+
+                    struct.pack(">I",int(s["freq"])&0xffffffff)+
+                    struct.pack(">b",max(-128,min(127,int(s.get("snr",0)))))+
+                    _psk_str(str(s.get("mode","FT8")).upper())+
+                    b"\x01"+  # informationSource: automatically extracted
+                    _psk_str(str(s.get("locator","") or "").upper())+
+                    struct.pack(">I",int(s.get("time") or export_time or time.time())&0xffffffff))
+    tx=_psk_data_set(_PSK_TX_TMPL,recs)
+    desc=(_psk_rx_descriptor()+_psk_tx_descriptor()) if include_descriptors else b""
+    total=16+len(desc)+len(rx)+len(tx)
+    hdr=struct.pack(">HHIII",10,total,int(export_time or time.time())&0xffffffff,
+                    int(sequence)&0xffffffff,int(random_id)&0xffffffff)
+    return hdr+desc+rx+tx
+_PSK_GRID_RE=re.compile(r"^[A-R]{2}\d{2}([A-X]{2})?$")
+_PSK_CALL_RE=re.compile(r"^(?=.*\d)(?=.*[A-Z])[A-Z0-9/]{3,}$")
+def parse_ft_decode(line):
+    """jt9 line -> dict(snr,df,message) or None."""
+    m=re.match(r"\d{6}\s+([+-]?\d+)\s+[+-]?[0-9.]+\s+(\d+)\s+~\s+(.+)$",str(line).strip())
+    if not m: return None
+    return {"snr":int(m.group(1)),"df":int(m.group(2)),"message":m.group(3).strip()}
+def ft_sender(message):
+    """(sender callsign, sender locator) from an FT8/FT4 message, or (None,'').
+    CQ [directed] CALL [GRID] -> CALL; CALL1 CALL2 [GRID|report...] -> CALL2."""
+    # hashed callsign <...> keeps its position as a non-callsign placeholder
+    toks=[("HASHED" if "..." in t else t.strip("<>"))
+          for t in str(message).upper().split() if t not in ("a1","?","A1")]
+    # RR73/RRR match the grid pattern but are roger reports, not locators
+    _is_grid=lambda t: bool(_PSK_GRID_RE.match(t)) and t not in ("RR73","RRR")
+    _is_call=lambda t: bool(_PSK_CALL_RE.match(t)) and not _is_grid(t)
+    toks=[t for t in toks if t and t!="..."]
+    if not toks: return None,""
+    if toks[0]=="CQ":
+        rest=toks[1:]
+        # directed CQ: CQ DX/NA/EU/... CALL GRID
+        if len(rest)>=2 and not _is_call(rest[0]) and _is_call(rest[1]):
+            rest=rest[1:]
+        if not rest or not _is_call(rest[0]): return None,""
+        loc=rest[1] if len(rest)>1 and _is_grid(rest[1]) else ""
+        return rest[0],loc
+    if len(toks)>=2 and _is_call(toks[1]):
+        loc=toks[2] if len(toks)>2 and _is_grid(toks[2]) else ""
+        return toks[1],loc
+    return None,""
+class PskReporter:
+    """Queue FT8/FT4 spots, upload to PSK Reporter (default on, like RigDeck).
+    First datagram ~20s after first spots so the operator can verify, then
+    every ~5 min (randomized, not clock-synchronized) or when full."""
+    def __init__(self,engine,host=PSK_REPORTER_HOST,port=PSK_REPORTER_PORT,
+                 flush_interval=300,first_delay=20):
+        self.e=engine; self.host=host; self.port=port
+        self.flush_interval=flush_interval; self.first_delay=first_delay
+        self.queue={}; self.last_reported={}; self.lock=threading.Lock()
+        self.sequence=0; self.random_id=random.getrandbits(32) or 1
+        self.packets_sent=0; self.spots_sent=0; self.last_sent=0; self.last_error=""
+        self._due=None; self._sock=None; self._descriptors_at=0
+    def enabled(self):
+        return str(self.e.settings.get("pskreporter",1)).strip().lower() \
+            not in ("0","false","off","no","")
+    def software(self): return f"RigDeck-Pi {VERSION}"
+    def status(self):
+        with self.lock:
+            return {"enabled":self.enabled(),"queued":len(self.queue),
+                    "sent":self.spots_sent,"packets":self.packets_sent,
+                    "last_sent":int(self.last_sent) or None,"last_error":self.last_error,
+                    "receiver":self.e.settings.get("call",""),
+                    "grid":self.e.settings.get("grid",""),"host":self.host,"port":self.port}
+    def on_toggle(self):
+        if self.enabled():
+            self.e.note(f"PSK Reporter spotting ON (receiver {self.e.settings.get('call','')} "
+                        f"{self.e.settings.get('grid','')}, UDP {self.host}:{self.port})")
+        else:
+            with self.lock: n=len(self.queue); self.queue.clear(); self._due=None
+            self.e.note(f"PSK Reporter spotting OFF ({n} queued spots dropped)")
+    def add_decodes(self,lines,mode,base_freq,slot_time=None):
+        if mode not in ("FT8","FT4") or not self.enabled() or not base_freq: return 0
+        mycall=str(self.e.settings.get("call","") or "").upper()
+        if not mycall: return 0
+        when=int(slot_time or time.time()); queued=0; now=time.time()
+        with self.lock:
+            self.last_reported={k:v for k,v in self.last_reported.items() if now-v<3600}
+            for line in lines or []:
+                d=parse_ft_decode(line)
+                if not d: continue
+                call,loc=ft_sender(d["message"])
+                if not call or call==mycall: continue
+                freq=int(base_freq)+d["df"]; band=band_for_freq(freq)
+                key=(call,band,mode)
+                if now-self.last_reported.get(key,0)<300: continue  # once/5min
+                old=self.queue.get(key)
+                spot={"call":call,"freq":freq,"snr":d["snr"],"mode":mode,
+                      "locator":loc or (old or {}).get("locator",""),"time":when}
+                if old is None or d["snr"]>=old["snr"]: self.queue[key]=spot
+                elif loc and not old.get("locator"): old["locator"]=loc
+                if old is None: queued+=1
+            if self.queue and self._due is None:
+                self._due=now+(self.first_delay if not self.packets_sent
+                               else self.flush_interval+random.uniform(0,30))
+            full=len(self.queue)>=90
+        if full: self.flush()
+        return queued
+    def _send(self,data):
+        if self._sock is None:
+            self._sock=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
+            self._sock.bind(("",0))  # one source port for the whole session
+            self._sock.settimeout(5)
+        addr=socket.gethostbyname(self.host)
+        self._sock.sendto(data,(addr,self.port))
+    def flush(self,force=False):
+        """Send queued spots (split into <=~1300-byte datagrams). Returns count."""
+        if not self.enabled():
+            with self.lock: self.queue.clear(); self._due=None
+            return 0
+        with self.lock:
+            if not self.queue: self._due=None; return 0
+            if not force and self._due and time.time()<self._due and len(self.queue)<90:
+                return 0
+            spots=sorted(self.queue.values(),key=lambda s:(s["time"],s["call"]))
+            self.queue.clear(); self._due=None
+        call=str(self.e.settings.get("call","") or "").upper()
+        grid=str(self.e.settings.get("grid","") or "").upper()
+        if not call:
+            self.last_error="no receiver callsign in Settings"
+            self.e.note("PSK Reporter: not sent — "+self.last_error); return 0
+        # chunk so each datagram stays well under path MTU
+        chunks=[]; cur=[]
+        for s in spots:
+            cur.append(s)
+            if len(pskreporter_packet(call,grid,self.software(),cur))>1300:
+                chunks.append(cur[:-1] or cur); cur=[] if len(cur)==1 else [s]
+        if cur: chunks.append(cur)
+        sent=0; now=time.time()
+        try:
+            for chunk in chunks:
+                with self.lock:
+                    seq=self.sequence
+                    desc=(self.packets_sent<3 or now-self._descriptors_at>3600)
+                pkt=pskreporter_packet(call,grid,self.software(),chunk,sequence=seq,
+                                       random_id=self.random_id,export_time=int(now),
+                                       include_descriptors=desc)
+                self._send(pkt)
+                with self.lock:
+                    self.sequence+=len(chunk); self.packets_sent+=1
+                    self.spots_sent+=len(chunk)
+                    if desc: self._descriptors_at=now
+                    for s in chunk:
+                        self.last_reported[(s["call"],band_for_freq(s["freq"]),s["mode"])]=now
+                sent+=len(chunk)
+            self.last_sent=now; self.last_error=""
+            self.e.note(f"PSK Reporter: sent {sent} spots as {call} {grid} "
+                        f"({len(chunks)} UDP datagram{'s' if len(chunks)!=1 else ''} to "
+                        f"{self.host}:{self.port}, software {self.software()}; "
+                        f"total {self.spots_sent} spots/{self.packets_sent} packets)")
+            return sent
+        except Exception as ex:
+            self.last_error=str(ex)
+            with self.lock:  # requeue unsent, retry at next flush
+                for s in spots[sent:]:
+                    self.queue.setdefault((s["call"],band_for_freq(s["freq"]),s["mode"]),s)
+                self._due=time.time()+60
+            self.e.note(f"PSK Reporter upload failed ({sent} sent, {len(spots)-sent} requeued): {ex}")
+            return sent
+    def run(self):
+        while True:
+            time.sleep(5)
+            try:
+                with self.lock: due=self._due
+                if due and time.time()>=due: self.flush()
+            except Exception as ex:
+                self.last_error=str(ex)
+
 class Engine:
     def __init__(self, args):
         self.args=args
@@ -1127,16 +1342,40 @@ class Engine:
         self.radio=Radio(self.settings.get("radio","auto"),
                          args.port or self.settings.get("port") or None, baud, addr,
                          self.settings.get("ptt_method","cat"))
+        # Restore last band/freq/mode (persisted on every change): seed from
+        # settings, then CAT's actual freq wins if the radio answers. Never
+        # reset a 40m station to the 20m default after a reboot.
+        _saved_freq=int(self.settings.get("last_freq") or 0)
+        _saved_mode=self.settings.get("last_mode") or ""
+        if _saved_freq: self.radio.freq=_saved_freq
+        if _saved_mode in ALL_MODES: self.radio.mode=_saved_mode
+        _cat_freq=None
         if not args.demo:
-            try: self.radio.connect()
+            try:
+                if self.radio.connect() and self.radio.family!="nocat":
+                    _cat_freq=self.radio.freq  # connect() queried CAT FA;/IF;
             except Exception as e: self.radio.status=f"NO RADIO (connect failed: {e})"
+        _saved_band=self.settings.get("last_band") or ""
+        self._restore_note=(
+            f"Restored {band_for_freq(_cat_freq)} {self.radio.mode} from CAT freq {_cat_freq/1e6:.6f} MHz"
+            if _cat_freq else
+            f"Restored {_saved_band or band_for_freq(self.radio.freq)} {self.radio.mode} "
+            f"{self.radio.freq/1e6:.6f} MHz from saved settings (CAT not answering yet)"
+            if _saved_freq or _saved_band else
+            f"No saved band/freq yet; starting {band_for_freq(self.radio.freq)} {self.radio.mode}")
         self.audio_in=self.audio_out=self.audio_in_label=self.audio_out_label=""
         self.resolve_audio()
         self.decoder=Decoder(demo=False, decoder_cmd=args.decoder_cmd or self.settings.get("decoder_cmd") or None)
-        self.band="20m"; self.tx_enabled=False; self.auto="manual"; self.df=1500
+        self.band=(band_for_freq(_cat_freq) if _cat_freq else
+                   _saved_band if _saved_band in dict(ALL_BANDS) else band_for_freq(self.radio.freq))
+        self.tx_enabled=False; self.auto="manual"
+        try: self.df=max(0,min(3000,int(self.settings.get("last_df") or 1500)))
+        except Exception: self.df=1500
+        self._persisted_state=None; self._persist_at=0
         self.decodes=[]; self.activity=[f"RigDeck Web {VERSION} ready — {self.radio.status}",
             f"Audio in {self.audio_in or 'NONE'} ({self.audio_in_label}); out {self.audio_out or 'default'} ({self.audio_out_label})"]
         self.activity += [f"CAT {d}" for d in self.radio.diag]
+        self.activity.append(self._restore_note)
         self.output=[]  # Operate feed ONLY: decodes + QSO lines, newest first in UI.
         # activity = diagnostics/debug (CAT, audio, jt9 stats, peers, errors);
         # shown in Logs/Diagnostics tab, never on Operate.
@@ -1148,9 +1387,14 @@ class Engine:
         self.version_commit=self._read_commit(); self.bound_ports=[]
         self.spec_row=[0.02]*96
         self.peers=Peers(self); self.worked_list=WorkedList(self)
+        self.pskreporter=PskReporter(self)
+        self.activity.append(f"PSK Reporter spotting {'ON' if self.pskreporter.enabled() else 'OFF'} "
+            f"(receiver {self.settings.get('call','')} {self.settings.get('grid','')}, "
+            f"UDP {PSK_REPORTER_HOST}:{PSK_REPORTER_PORT}, software {self.pskreporter.software()})")
         self._cat_retry_at=time.time()+5; self._cat_retry_delay=5
         self._ntp_warned_at=0; self._ntp_wait_noted=False
         threading.Thread(target=self._worker,daemon=True).start()
+        threading.Thread(target=self.pskreporter.run,daemon=True).start()
         threading.Thread(target=self.peers.run,daemon=True).start()
         threading.Thread(target=self._wl_worker,daemon=True).start()
         if self.settings.get("kiss_port"): threading.Thread(target=self._kiss_server,daemon=True).start()
@@ -1205,6 +1449,22 @@ class Engine:
             try: os.fsync(fd)
             finally: os.close(fd)
         except Exception: pass
+    def persist_state(self,force=False):
+        """Save band/freq/mode/df so a reboot returns to the same place.
+        Throttled for knob tuning (poll); forced on band/mode/freq buttons."""
+        state=(self.band,int(self.radio.freq),self.radio.mode,int(self.df))
+        if state==getattr(self,"_persisted_state",None): return
+        if not force and time.time()-getattr(self,"_persist_at",0)<5: return
+        self.settings.update({"last_band":state[0],"last_freq":state[1],
+                              "last_mode":state[2],"last_df":state[3]})
+        try: self.save_settings()
+        except Exception: return
+        self._persisted_state=state; self._persist_at=time.time()
+    def sync_from_cat(self,note=True):
+        """CAT freq is truth: derive band from it and persist."""
+        self.band=band_for_freq(self.radio.freq)
+        self.persist_state(force=True)
+        if note: self.note(f"Band/freq from CAT: {self.band} {self.radio.freq/1e6:.6f} MHz {self.radio.mode} (saved for reboot)")
     def note(self,msg,operate=False):
         """Diagnostics by default (Logs/Diagnostics tab). operate=True only for
         QSO lines the operator needs on Operate (TX message, LOGGED, timeout)."""
@@ -1240,6 +1500,7 @@ class Engine:
         self.activity += [f"CAT {d}" for d in radio.diag]
         if ok:
             self.note(f"CAT connected on retry: {radio.status} ptt={radio.ptt_method}")
+            self.sync_from_cat()
             self._cat_retry_delay=5
         else:
             self._cat_retry_delay=min(self._cat_retry_delay*2,60)
@@ -1263,7 +1524,11 @@ class Engine:
                 self.spec_row=r or [0.02]*96  # flat: no fake signals
                 if time.time()-last_poll>2:
                     last_poll=time.time()
-                    if not self.radio.demo: self.radio.poll()
+                    if not self.radio.demo:
+                        _old_freq=self.radio.freq; self.radio.poll()
+                        if self.radio.freq!=_old_freq:
+                            _old_band=self.band; self.band=band_for_freq(self.radio.freq)
+                            self.persist_state(force=self.band!=_old_band)
                     # watchdog
                     wd=self.settings.get("watchdog_min",6)
                     if self.tx_enabled and wd and time.time()-self.last_present>wd*60:
@@ -1302,6 +1567,8 @@ class Engine:
                         offset=float(self.settings.get("capture_offset_s",0) or 0))
                     lines=jt9_decode_wav(wav,self.radio.mode)
                     self.add_decodes(lines)
+                    try: self.pskreporter.add_decodes(lines,self.radio.mode,self.radio.freq,boundary)
+                    except Exception as ex: self.note(f"PSK Reporter queue failed: {ex}")
                     dt=dt_median(lines)
                     self.dt_median=dt
                     self.note(f"jt9 decoded {len(lines)} (slot-aligned capture, audio {self.audio_in}, "
@@ -1319,6 +1586,11 @@ class Engine:
             self.note(f"No decodes: {self.radio.status}; audio in {self.audio_in or 'NONE'} "
                       f"({self.audio_in_label}); jt9 {'found' if shutil.which('jt9') else 'NOT installed'}")
         self.add_decodes(lines)
+        try:
+            period=7.5 if self.radio.mode=="FT4" else 15.0
+            self.pskreporter.add_decodes(lines,self.radio.mode,self.radio.freq,
+                                         int(time.time()//period*period))
+        except Exception as ex: self.note(f"PSK Reporter queue failed: {ex}")
         if self.auto=="autocq" and self.tx_enabled and not self.qso:
             self.start_qso(None)
         elif self.auto=="autohunt" and self.tx_enabled and not self.qso:
@@ -1422,6 +1694,7 @@ class Engine:
           "ports":Radio.find_ports(),"bands":[b[0] for b in ALL_BANDS],"modes":ALL_MODES,
           "radio_diag":self.radio.diag,"ptt_method":self.radio.ptt_method,"bound_ports":self.bound_ports,
           "time_sync":time_sync_status(),"dt_median":self.dt_median,
+          "pskreporter":self.pskreporter.status(),
           "audio":{"in":self.audio_in,"in_label":self.audio_in_label,
                    "out":self.audio_out,"out_label":self.audio_out_label,
                    "capture":list_audio_devices("capture"),
@@ -1712,10 +1985,10 @@ def make_handler(engine):
                     elif r.mode=="FT-CW": freq=FTCW_FREQ.get(e.band,freq)
                     elif r.mode=="PSK31": freq=PSK_FREQ.get(e.band,freq)
                     elif r.mode in ("APRS","PKT"): freq=int(e.settings.get("aprs_freq",144390000))
-                    r.set_freq(freq)
-                elif action=="mode": r.set_mode(b["mode"])
-                elif action=="freq": r.set_freq(int(float(b["mhz"])*1e6)); e.band=band_for_freq(r.freq)
-                elif action=="df": e.df=max(0,min(3000,int(b["df"])))
+                    r.set_freq(freq); e.persist_state(force=True)
+                elif action=="mode": r.set_mode(b["mode"]); e.persist_state(force=True)
+                elif action=="freq": r.set_freq(int(float(b["mhz"])*1e6)); e.band=band_for_freq(r.freq); e.persist_state(force=True)
+                elif action=="df": e.df=max(0,min(3000,int(b["df"]))); e.persist_state(force=True)
                 elif action=="tx":
                     e.tx_enabled=bool(b.get("on", not e.tx_enabled))
                     if not e.tx_enabled: r.ptt(False); e.qso=None
@@ -1790,7 +2063,8 @@ def make_handler(engine):
                     e.settings["ptt_method"]=b["ptt_method"]; e.radio.ptt_method=b["ptt_method"]
                 e.save_settings(); e.resolve_audio(note=True)
                 e.note(f"Settings saved (ptt={e.settings.get('ptt_method')})")
-                return {"ok":True,"settings":e.settings}
+                if "pskreporter" in b: e.pskreporter.on_toggle()
+                return {"ok":True,"settings":e.settings,"pskreporter":e.pskreporter.status()}
             if path=="/api/radio_connect":
                 try:
                     if r.ser: r.ser.close()
@@ -1803,11 +2077,15 @@ def make_handler(engine):
                     if k in b: e.settings[k]=b[k] or ""
                 e.save_settings(); e.resolve_audio(note=True)
                 baud=e.settings.get("baud") or None
+                _old_mode,_old_freq=r.mode,r.freq
                 e.radio=Radio(e.settings["radio"], e.settings["port"] or None, baud, None,
                               e.settings.get("ptt_method","cat"))
+                e.radio.mode=_old_mode; e.radio.freq=_old_freq
                 ok=False
                 try: ok=e.radio.connect()
                 except Exception as ex: e.radio.status=f"NO RADIO (connect failed: {ex})"
+                if ok and e.radio.family!="nocat": e.sync_from_cat()
+                else: e.band=band_for_freq(e.radio.freq); e.persist_state(force=True)
                 e.decoder.demo=False
                 for d in e.radio.diag: e.note(f"CAT {d}")
                 e.note(f"Radio: {e.radio.status}; ptt={e.radio.ptt_method}; audio in {e.audio_in or 'NONE'} ({e.audio_in_label})")
@@ -2058,6 +2336,9 @@ scp pi@rigdeck.local:/home/pi/rigdeck-log.db .
 scp pi@rigdeck.local:/home/pi/.rigdeck-web.json .
 ssh pi@rigdeck.local journalctl -u rigdeck-web -n 500 --no-pager</pre></div>
 <div class=tab id=tab-settings><h3>Settings</h3><div id=setform></div>
+<div><label><input type=checkbox id=pskrep onchange="post('/api/settings',{pskreporter:this.checked?1:0}).then(()=>refresh())">
+PSK Reporter spotting (FT8/FT4 decodes uploaded as receiver call/grid above)</label>
+<span id=pskrepstat></span></div>
 <div id=timesync></div><button onclick="saveSettings()">Save settings</button>
 <button onclick="doUpdate()">Update RigDeck</button><span id=setmsg></span>
 <button onclick="gpsClock()">Set Pi clock from GPS</button>
@@ -2088,6 +2369,9 @@ function render(s){S=s;
  $('hdr').textContent=`${s.freq_mhz} MHz  ${s.band}  ${s.mode}   ${s.utc} UTC   ${s.no_radio?'NO RADIO — '+s.radio_status:s.radio_status}   Log: ${s.log_count}   ${s.version}${s.commit?' @'+s.commit:''}`+
   (s.time_sync&&!s.time_sync.synced?'   ⚠ CLOCK NOT NTP-SYNCED':'')+
   (s.time_sync&&s.time_sync.offset_s!=null?'   NTP offset '+s.time_sync.offset_s.toFixed(3)+'s':'');
+ if($('pskrep')){$('pskrep').checked=!!s.pskreporter?.enabled;
+  $('pskrepstat').textContent=s.pskreporter?(' queued '+s.pskreporter.queued+' sent '+s.pskreporter.sent+
+   (s.pskreporter.last_error?' error: '+s.pskreporter.last_error:'')):''}
  if($('timesync'))$('timesync').textContent='Time sync: '+(s.time_sync?.synced?'NTP synced':'NOT synced')+
   ' offset='+(s.time_sync?.offset_s??'?')+'s server='+(s.time_sync?.server||'?')+' '+(s.time_sync?.warning||'');
  $('txbtn').textContent=s.tx_enabled?'HALT TX':'Enable TX';$('txbtn').className=s.tx_enabled?'txon':'';
@@ -2466,6 +2750,67 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
     assert not bad["ok"] and "kept" in bad["message"]
     srv.server_close()
     assert "#f6b93b" in HTML and "auto-autocq" in HTML and "txon" in HTML  # RigDeck amber active / red TX
+    # PSK Reporter: decode parsing, packet encoding, mock UDP upload
+    assert DEFAULT_SETTINGS["pskreporter"]==1 and e.pskreporter.enabled()
+    assert ft_sender("CQ KJ5LDV EM13")==("KJ5LDV","EM13")
+    assert ft_sender("CQ DX SP6JIU JO80")==("SP6JIU","JO80")
+    assert ft_sender("HI8JCD KO4LRC RR73")==("KO4LRC","")
+    assert ft_sender("AC9HP G4XYZ EM78")==("G4XYZ","EM78")
+    assert ft_sender("<...> AU4EAI CI48")==("AU4EAI","CI48")
+    assert ft_sender("CQ W1AW/5MS")==("W1AW/5MS","")
+    assert parse_ft_decode("000000 -10 0.1 1476 ~ CQ KJ5LDV EM13")["df"]==1476
+    _spot={"call":"KJ5LDV","freq":7074000+1476,"snr":-10,"mode":"FT8","locator":"EM13","time":1700000000}
+    pkt=pskreporter_packet("AC9HP","EM78","RigDeck-Pi "+VERSION,[_spot],
+                           sequence=0,random_id=0x12345678,export_time=1700000300)
+    assert pkt[:2]==b"\x00\x0a" and struct.unpack(">H",pkt[2:4])[0]==len(pkt), pkt[:16].hex()
+    assert struct.unpack(">III",pkt[4:16])==(1700000300,0,0x12345678)
+    assert _psk_rx_descriptor() in pkt and _psk_tx_descriptor() in pkt
+    for frag in (b"\x05AC9HP",b"\x04EM78",b"RigDeck-Pi",b"\x06KJ5LDV",b"\x03FT8",b"\x04EM13"):
+        assert frag in pkt, frag
+    assert struct.pack(">I",7075476) in pkt and struct.pack(">b",-10) in pkt
+    assert struct.pack(">I",1700000000) in pkt and b"\x99\x92" in pkt and b"\x99\x93" in pkt
+    # descriptor field layout: enterprise 30351, sender freq 4B, sNR/infoSource 1B
+    assert struct.pack(">HHI",0x8005,4,30351) in pkt
+    assert struct.pack(">HHI",0x8006,1,30351) in pkt
+    assert struct.pack(">HHI",0x800b,1,30351) in pkt
+    assert struct.pack(">HH",150,4) in pkt
+    # mock UDP sender (sandbox may block real UDP): queue decodes (own call
+    # skipped, dupe deduped), flush, inspect captured datagram
+    _sent=[]
+    _pr=PskReporter(e,host="127.0.0.1",port=4739)
+    _pr._send=lambda data: _sent.append(data)
+    _lines=["000000 -10 0.1 1476 ~ CQ KJ5LDV EM13",
+            "000000 -12 0.1 1306 ~ CQ NP3XF FK68",
+            "000000 -9 0.1 1000 ~ CQ AC9HP EM78",
+            "000000 -8 0.1 1476 ~ CQ KJ5LDV EM13"]
+    assert _pr.add_decodes(_lines,"FT8",7074000,1700000000)==2
+    assert _pr.status()["queued"]==2
+    assert _pr.flush(force=True)==2
+    assert len(_sent)==1; _data=_sent[0]
+    assert b"AC9HP" in _data and b"KJ5LDV" in _data and b"NP3XF" in _data
+    assert struct.unpack(">H",_data[2:4])[0]==len(_data)
+    assert _pr.status()["sent"]==2 and _pr.status()["packets"]==1
+    assert any("PSK Reporter: sent 2 spots as AC9HP EM78" in l for l in e.activity)
+    # reported callsign not re-queued within 5 min; toggle off drops queue
+    assert _pr.add_decodes(_lines[:1],"FT8",7074000,1700000015)==0
+    e.settings["pskreporter"]=0
+    assert not _pr.enabled() and _pr.add_decodes(_lines,"FT8",7074000,1700000030)==0
+    e.settings["pskreporter"]=1
+    assert "pskrep" in html and "PSK Reporter spotting" in html
+    assert json.load(get("/api/state"))["pskreporter"]["enabled"] in (True,1)
+    # band/freq/mode persist across reboot; CAT freq derives band
+    assert band_for_freq(7074000)=="40m" and band_for_freq(14074000)=="20m"
+    assert band_for_freq(10136000)=="30m" and band_for_freq(144390000)=="2m"
+    post("/api/cmd",{"action":"band","band":"40m"})
+    post("/api/cmd",{"action":"mode","mode":"FT8"})
+    _saved=json.load(open(a.settings))
+    assert _saved["last_band"]=="40m" and _saved["last_freq"]==7074000 and _saved["last_mode"]=="FT8", _saved
+    assert json.load(get("/api/state"))["band"]=="40m"
+    _e2=Engine(a)  # simulated reboot, same settings file, no CAT answer
+    assert _e2.band=="40m" and _e2.radio.freq==7074000 and _e2.radio.mode=="FT8", (_e2.band,_e2.radio.freq)
+    assert any("Restored 40m FT8 7.074000 MHz from saved settings" in l for l in _e2.activity), _e2.activity
+    _e2.radio.freq=14074000; _e2.sync_from_cat()  # CAT says 20m: band follows CAT
+    assert _e2.band=="20m" and json.load(open(a.settings))["last_band"]=="20m"
     print("SELFTEST OK: codecs, radios pty, HTTP+login, logs, PSK31/AFSK RX roundtrip, BBS/connected, map/ALC/GPS guard, power buttons, QRZ mock, FT8 tones mock-ft8code, shared DB, update failure-safe")
     return 0
 
