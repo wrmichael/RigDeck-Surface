@@ -841,10 +841,13 @@ def ft8_wav(tones,df=1500,mode="FT8",rate=12000):
         for i in range(n):
             phase+=2*math.pi*f/rate; out.append(0.7*math.sin(phase))
     return samples_wav(out,rate)
-def capture_wav(seconds=13,device="",_started=None):
+class CaptureAborted(Exception):
+    """RX capture aborted because its slot became a TX slot (Auto CQ)."""
+def capture_wav(seconds=13,device="",_started=None,_abort=None):
     """Capture under the single-owner lock; retry 'Device or resource busy'
     with backoff (another process releasing the codec at boot). _started is
-    an optional dict filled with actual arecord start epoch for slot trim."""
+    an optional dict filled with actual arecord start epoch for slot trim.
+    _abort: callable -> True kills arecord (slot turned into TX slot)."""
     dev,label=choose_audio_device(device,"capture")
     if not dev:
         raise RuntimeError("no USB audio capture device found (arecord -l shows no codec); "
@@ -855,9 +858,19 @@ def capture_wav(seconds=13,device="",_started=None):
         delay=0.3
         for attempt in range(5):
             if _started is not None: _started["t"]=time.time()
-            p=subprocess.run(cmd,capture_output=True,timeout=seconds+10)
-            if not p.returncode and p.stdout[:4]==b"RIFF": return p.stdout
-            err=p.stderr.decode(errors="ignore")
+            proc=subprocess.Popen(cmd,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+            deadline=time.time()+seconds+10
+            while proc.poll() is None:
+                if _abort is not None and _abort():
+                    proc.kill(); proc.communicate()
+                    raise CaptureAborted("RX capture aborted: slot is TX")
+                if time.time()>deadline:
+                    proc.kill(); proc.communicate()
+                    raise RuntimeError(f"arecord -D {dev} ({label}) timed out")
+                time.sleep(0.1)
+            out,errb=proc.communicate()
+            if not proc.returncode and out[:4]==b"RIFF": return out
+            err=errb.decode(errors="ignore")
             if "busy" not in err.lower() or attempt==4:
                 raise RuntimeError(f"arecord -D {dev} ({label}) failed: "+err[:300])
             time.sleep(delay); delay=min(delay*2,2.0)
@@ -873,14 +886,34 @@ def wav_trim(data, seconds):
         w.setnchannels(ch); w.setsampwidth(sw); w.setframerate(rate)
         w.writeframes(frames[drop:])
     return buf.getvalue()
+_fft_cache={}
 def _fft(x):
+    """Iterative Cooley-Tukey (power-of-2). Recursive version + 52 rows per
+    FT8 capture delayed jt9/auto-TX by seconds on the Pi."""
     n=len(x)
-    if n<=1: return x
-    even=_fft(x[0::2]); odd=_fft(x[1::2]); out=[0j]*n
-    for k in range(n//2):
-        t=complex(math.cos(-2*math.pi*k/n),math.sin(-2*math.pi*k/n))*odd[k]
-        out[k]=even[k]+t; out[k+n//2]=even[k]-t
-    return out
+    if n<=1: return list(x)
+    if n&(n-1):
+        even=_fft(x[0::2]); odd=_fft(x[1::2]); out=[0j]*n
+        for k in range(n//2):
+            t=complex(math.cos(-2*math.pi*k/n),math.sin(-2*math.pi*k/n))*odd[k]
+            out[k]=even[k]+t; out[k+n//2]=even[k]-t
+        return out
+    rev,roots=_fft_cache.get(n,(None,None))
+    if rev is None:
+        bits=n.bit_length()-1
+        rev=[int(format(i,f"0{bits}b")[::-1],2) for i in range(n)]
+        roots=[complex(math.cos(-2*math.pi*k/n),math.sin(-2*math.pi*k/n)) for k in range(n//2)]
+        _fft_cache[n]=(rev,roots)
+    a=[x[rev[i]] for i in range(n)]
+    size=2
+    while size<=n:
+        half=size//2; step=n//size
+        for base in range(0,n,size):
+            for k in range(half):
+                t=roots[k*step]*a[base+k+half]; u=a[base+k]
+                a[base+k]=u+t; a[base+k+half]=u-t
+        size*=2
+    return a
 def wf_normalize(powers):
     """RigDeck waterfall auto-level (main/web/index.html drawSpec): noise
     floor = quartile of the row, intensity=(2*dB_above_floor+4)/70, i.e.
@@ -924,17 +957,29 @@ def spectrum_rows_from_wav(data,width=256,rows=None):
             v=spec[k]; powers.append(v.real*v.real+v.imag*v.imag)
         out.append(wf_normalize(powers))
     return out
-def capture_wav_aligned(mode="FT8",device="",lead=2.0,offset=0.0):
+def capture_wav_aligned(mode="FT8",device="",lead=2.0,offset=0.0,skip=None,on_skip=None):
     """Capture starting `lead`s before next slot boundary, trim lead-in so
     sample 0 = boundary (corrects arecord startup latency / DT offset).
-    Returns (wav, boundary_epoch, start_error_s)."""
+    Returns (wav, boundary_epoch, start_error_s).
+    skip(boundary)->True: that slot is a TX slot -- never capture it (Auto
+    CQ phase-lock bug: capture recorded own TX slot every cycle, RX slots
+    were never decoded). Checked while waiting AND during capture, because
+    the TX decision (after jt9) lands after the next capture has started."""
     period=7.5 if mode=="FT4" else 15.0
     dur=6.0 if mode=="FT4" else 13.0
     boundary=math.ceil((time.time()+0.2)/period)*period
-    wait=(boundary-lead)-time.time()
-    if wait>0: time.sleep(wait)
+    _skips=0
+    while True:
+        if skip is not None and skip(boundary) and _skips<10:
+            _skips+=1
+            if on_skip is not None: on_skip(boundary)
+            boundary+=period; continue
+        wait=(boundary-lead)-time.time()
+        if wait<=0: break
+        time.sleep(min(wait,0.25))  # re-check skip: TX may be scheduled meanwhile
     started={}
-    wav=capture_wav(int(lead+dur),device,_started=started)
+    wav=capture_wav(int(lead+dur),device,_started=started,
+                    _abort=(lambda: skip(boundary)) if skip is not None else None)
     t0=started.get("t",time.time())
     start_err=t0-(boundary-lead)
     return wav_trim(wav,lead-start_err+offset), boundary, start_err
@@ -1628,7 +1673,9 @@ class Engine:
         self.aprs_stations={}; self.packet_log=[]; self.gps=None; self.update_status=""
         self.bbs=BBS(os.path.join(os.path.dirname(os.path.abspath(args.log)),"rigdeck-bbs.json"))
         self.conn={"state":"disconnected","peer":"","ns":0,"nr":0}
-        self.psk_rx=""; self._decoding=False; self.dt_median=None
+        self.psk_rx=""; self._decoding=False; self._capturing=0; self.dt_median=None
+        self._tx_slots=set(); self._tx_active_until=0; self._tx_started_at=0
+        self._decode_attempted_boundary=0; self._last_rx_boundary=0
         self.version_commit=self._read_commit(); self.bound_ports=[]
         self.spec_row=[0.0]*256; self.spec_rows=[]; self.spec_at=0
         self.peers=Peers(self); self.worked_list=WorkedList(self)
@@ -1743,6 +1790,24 @@ class Engine:
             self.decodes=(self.decodes+list(lines))[-200:]
             self.output=[l for l in self.output if "[DEMO]" not in l]
             self.output=(self.output+list(lines))[-300:]
+    def _add_spec_rows(self,rows):
+        """Append waterfall rows, dropping all-zero (silence/TX) rows that
+        flooded history black and pushed real rows out (thin-row screenshot)."""
+        rows=[r for r in (rows or []) if r and any(r)]
+        if not rows: return
+        with self.lock:
+            self.spec_rows=(self.spec_rows+rows)[-220:]
+            self.spec_row=rows[-1]; self.spec_at=time.time()
+    def _reserve_tx_slot(self,boundary):
+        now=time.time()
+        self._tx_slots={b for b in self._tx_slots if b>now-60}
+        self._tx_slots.add(int(boundary)); return int(boundary)
+    def _is_tx_slot(self,boundary):
+        """True if this FT slot is reserved for / occupied by our TX."""
+        b=int(boundary)
+        if b in self._tx_slots: return True
+        period=7.5 if self.radio.mode=="FT4" else 15.0
+        return self._tx_started_at<boundary+period and self._tx_active_until>boundary
     def _cat_retry(self):
         """USB serial settles after boot: if CAT got no answer at startup,
         keep retrying with backoff until it answers (TS-2000 answered later
@@ -1770,24 +1835,26 @@ class Engine:
             self._cat_retry_delay=min(self._cat_retry_delay*2,60)
         self._cat_retry_at=time.time()+self._cat_retry_delay
     def _worker(self):
-        last_decode=0; last_poll=0; last_owner=0
+        last_decode=0; last_poll=0; last_owner=0; last_wf=0
         while True:
             try:
                 if time.time()-last_owner>10:
                     last_owner=time.time(); claim_audio_owner()
                 self._cat_retry()
-                r=None
-                # Waterfall capture only when jt9 capture lock is free: web is
-                # single capture owner, never two arecords on the codec.
-                if (not self.radio.demo or self.audio_in) and not self._decoding \
+                # Waterfall live row only outside FT8/FT4: in FT modes rows
+                # come from the jt9 capture (52/slot). The old worker ran a
+                # 1s arecord + 256-bin Goertzel every loop, blocking this
+                # thread, stealing the capture lock at slot lead-in, and
+                # appending black rows that flooded waterfall history.
+                if self.radio.mode not in ("FT8","FT4") and time.time()-last_wf>1.0 \
+                        and (not self.radio.demo or self.audio_in) and not self._capturing \
                         and _capture_lock.acquire(blocking=False):
+                    last_wf=time.time()
                     try:
                         try: r=audio_row(device=self.audio_in)
                         except TypeError: r=audio_row()
                     finally: _capture_lock.release()
-                if r:  # keep last real row; never blank between captures
-                    self.spec_row=r; self.spec_at=time.time()
-                    self.spec_rows=(self.spec_rows+[r])[-110:]
+                    if r: self._add_spec_rows([r])
                 if time.time()-last_poll>2:
                     last_poll=time.time()
                     if not self.radio.demo:
@@ -1795,28 +1862,57 @@ class Engine:
                         if self.radio.freq!=_old_freq:
                             _old_band=self.band; self.band=band_for_freq(self.radio.freq)
                             self.persist_state(force=self.band!=_old_band)
-                    # watchdog
                     wd=self.settings.get("watchdog_min",6)
                     if self.tx_enabled and wd and time.time()-self.last_present>wd*60:
                         self.tx_enabled=False; self.radio.ptt(False); self.note("TX watchdog: TX off (operator absent)")
-                if time.time()-last_decode> (7 if self.radio.mode=="FT8" else 3.5):
+                if self.radio.mode in ("FT8","FT4"):
+                    # Slot-scheduled decode: trigger 3.5s before boundary so
+                    # capture lead-in (boundary-2s) is never missed. Old
+                    # fixed 7s timer phase drifted and skipped whole slots.
+                    period=7.5 if self.radio.mode=="FT4" else 15.0
+                    boundary=math.ceil((time.time()+0.2)/period)*period
+                    if boundary-time.time()<=3.5 and int(boundary)!=self._decode_attempted_boundary:
+                        self._decode_attempted_boundary=int(boundary)
+                        self.decode_cycle()
+                elif time.time()-last_decode>3.5:
                     last_decode=time.time(); self.decode_cycle()
             except Exception: pass
-            time.sleep(0.5)
+            time.sleep(0.25)
     def decode_cycle(self):
         # Real decode needs audio, not CAT: SignaLink + dead CAT still decodes.
+        # Pipeline: capture thread (slot-aligned, skips/aborts TX slots) ->
+        # process thread (jt9 -> auto_step/TX decision -> waterfall rows).
+        # Capture is NOT blocked by jt9/spectrum, and spectrum FFT no longer
+        # delays the TX decision. Old single thread phase-locked Auto CQ:
+        # jt9 finished after next capture started, TX was scheduled into
+        # that same slot, capture recorded own TX, RX slots never decoded.
         self.resolve_audio()
         real=(self.radio.mode in ("FT8","FT4") and self.audio_in
               and shutil.which("jt9"))
         if real:
-            if self._decoding: return  # never interleave DEMO while jt9 busy
-            self._decoding=True
-            def run():
+            self._capturing+=1; self._decoding=True
+            def process(wav,boundary,start_err,ts):
+                try:
+                    lines=jt9_decode_wav(wav,self.radio.mode)
+                    self._last_rx_boundary=int(boundary)
+                    self.add_decodes(lines)
+                    try: self.pskreporter.add_decodes(lines,self.radio.mode,self.radio.freq,boundary)
+                    except Exception as ex: self.note(f"PSK Reporter queue failed: {ex}")
+                    dt=dt_median(lines); self.dt_median=dt
+                    self.note(f"jt9 decoded {len(lines)} (RX slot {int(boundary)%86400}, slot-aligned capture, audio {self.audio_in}, "
+                              f"DT median {dt if dt is None else round(dt,2)}, start err {start_err:.2f}s, "
+                              f"clock {'synced' if ts['synced'] else 'NOT synced'}"
+                              f"{'' if ts['offset_s'] is None else f", NTP offset {ts['offset_s']:.3f}s"})")
+                    if dt is not None and abs(dt)>0.7:
+                        self.note(f"DT offset {dt:.1f}s: check NTP sync; adjust Settings capture_offset_s if clock is synced")
+                    self.auto_step(lines)  # TX decision before waterfall FFT
+                    try: self._add_spec_rows(spectrum_rows_from_wav(wav))
+                    except Exception as ex: self.note(f"waterfall spectrum failed: {ex}")
+                except Exception as e: self.note(f"jt9 decode failed: {e}")
+            def run_capture():
                 try:
                     ts=time_sync_status()
                     if not ts["synced"]:
-                        # Boot grace: NTP needs network+time after reboot.
-                        # Wait quietly up to 3 min, then warn at most /5min.
                         age=time.time()-self.started_at
                         if age<180:
                             if not self._ntp_wait_noted:
@@ -1830,31 +1926,19 @@ class Engine:
                         self.note(f"Clock NTP-synced (offset {ts['offset_s']}s, server {ts['server']})")
                     wav,boundary,start_err=capture_wav_aligned(
                         self.radio.mode,self.audio_in,
-                        offset=float(self.settings.get("capture_offset_s",0) or 0))
-                    try:  # waterfall from same capture (lock starves separate arecord)
-                        rows=spectrum_rows_from_wav(wav)
-                        if rows:
-                            self.spec_rows=(self.spec_rows+rows)[-110:]
-                            self.spec_row=rows[-1]; self.spec_at=time.time()
-                    except Exception as ex: self.note(f"waterfall spectrum failed: {ex}")
-                    lines=jt9_decode_wav(wav,self.radio.mode)
-                    self.add_decodes(lines)
-                    try: self.pskreporter.add_decodes(lines,self.radio.mode,self.radio.freq,boundary)
-                    except Exception as ex: self.note(f"PSK Reporter queue failed: {ex}")
-                    dt=dt_median(lines)
-                    self.dt_median=dt
-                    self.note(f"jt9 decoded {len(lines)} (slot-aligned capture, audio {self.audio_in}, "
-                              f"DT median {dt if dt is None else round(dt,2)}, start err {start_err:.2f}s, "
-                              f"clock {'synced' if ts['synced'] else 'NOT synced'}"
-                              f"{'' if ts['offset_s'] is None else f", NTP offset {ts['offset_s']:.3f}s"})")
-                    if dt is not None and abs(dt)>0.7:
-                        self.note(f"DT offset {dt:.1f}s: check NTP sync; adjust Settings capture_offset_s if clock is synced")
-                    # Auto CQ/hunt/QSO advance on REAL decodes too (was only
-                    # in non-real branch: Auto CQ never transmitted on Pi).
-                    self.auto_step(lines)
+                        offset=float(self.settings.get("capture_offset_s",0) or 0),
+                        skip=self._is_tx_slot,
+                        on_skip=lambda b: self.note(
+                            f"RX capture skipped TX slot {int(b)%86400} (Auto CQ TX; next RX slot captured)"))
+                    threading.Thread(target=process,args=(wav,boundary,start_err,ts),daemon=True).start()
+                except CaptureAborted:
+                    self.note("RX capture aborted: slot became TX slot (Auto CQ); "
+                              "decoding resumes next RX slot")
                 except Exception as e: self.note(f"jt9 decode failed: {e}")
-                finally: self._decoding=False
-            threading.Thread(target=run,daemon=True).start(); return
+                finally:
+                    self._capturing=max(0,self._capturing-1)
+                    self._decoding=self._capturing>0
+            threading.Thread(target=run_capture,daemon=True).start(); return
         lines=self.decoder.cycle(self.band) if self.settings.get("decoder_cmd") or self.args.decoder_cmd else []
         if not lines and time.time()-getattr(self,"_last_noradio_note",0)>60:
             self._last_noradio_note=time.time()
@@ -1870,7 +1954,7 @@ class Engine:
     def worked(self,call,band):
         r=self.log.db.execute("SELECT COUNT(*) FROM qso WHERE call=? AND band=?",(call.upper(),band)).fetchone()
         return r[0]>0 or self.worked_list.worked(call,band)
-    def tx_audio(self,wav,label,slot_align=False):
+    def tx_audio(self,wav,label,slot_align=False,reserved=None):
         """Key PTT (VOX=audio trips SignaLink), play on USB codec at tx_level,
         log send-side diagnostics to Operate + Logs/Diag. Returns ok."""
         self.resolve_audio()
@@ -1881,17 +1965,25 @@ class Engine:
         self.note(diag,operate=True); self.last_tx=diag
         if slot_align and self.radio.mode in ("FT8","FT4"):
             period=7.5 if self.radio.mode=="FT4" else 15.0
-            wait=period-(time.time()%period)
+            now=time.time()
+            target=reserved if reserved and reserved>now-0.3 else math.ceil((now+0.05)/period)*period
+            if target-now<=0.3 and not (reserved and reserved>now-0.3):
+                target=math.floor(now/period)*period  # already in slot: TX now
+            # Reserve BEFORE waiting so RX capture skips/aborts this slot.
+            self._reserve_tx_slot(target)
+            wait=target-time.time()
             if wait>0.3:
-                self.note(f"TX waiting {wait:.1f}s for next {self.radio.mode} slot",operate=True)
+                self.note(f"TX waiting {wait:.1f}s for next {self.radio.mode} slot {int(target)%86400}",operate=True)
                 time.sleep(wait)
         with self._tx_lock:
+            self._tx_started_at=time.time()
+            self._tx_active_until=self._tx_started_at+wav_seconds(wav)+1
             try:
                 self.radio.ptt(True)
                 if self.radio.ptt_method!="vox": time.sleep(0.2)
                 ok,detail=play_wav(wav,self.audio_out,level_pct=level)
             finally:
-                self.radio.ptt(False)
+                self.radio.ptt(False); self._tx_active_until=time.time()
         msg=f"TX {'sent' if ok else 'FAILED'}: {label} — {detail}"
         self.note(msg,operate=True); self.last_tx=msg
         if not ok:
@@ -1913,11 +2005,17 @@ class Engine:
                 if m and m.group(1)!=self.settings.get("call") and not self.worked(m.group(1),self.band):
                     self.start_qso(m.group(1)); break
     def _tx_msg(self,msg):
+        # Reserve TX slot at decision time (before ft8code encode) so an
+        # in-flight RX capture for that slot aborts immediately.
+        reserved=None
+        if self.radio.mode in ("FT8","FT4"):
+            period=7.5 if self.radio.mode=="FT4" else 15.0
+            reserved=self._reserve_tx_slot(math.ceil((time.time()+0.05)/period)*period)
         def tx():
             try:
                 if self.radio.mode in ("FT8","FT4"):
                     tones=ft8_tones(msg,self.radio.mode)
-                    self.tx_audio(ft8_wav(tones,self.df,self.radio.mode),msg,slot_align=True)
+                    self.tx_audio(ft8_wav(tones,self.df,self.radio.mode),msg,slot_align=True,reserved=reserved)
                 else:
                     self.tx_audio(tone_wav(self.df,2),msg)
             except Exception as e:
@@ -2312,7 +2410,7 @@ def make_handler(engine):
                     except Exception: pass
                 return self._send(200,{"points":pts,"home":grid_to_latlon(engine.settings.get("grid","EM69"))})
             if u.path=="/api/state": return self._send(200, engine.state())
-            if u.path=="/api/spec": return self._send(200, {"row":engine.spec_row,"rows":engine.spec_rows[-110:],"df":engine.df,"at":engine.spec_at})
+            if u.path=="/api/spec": return self._send(200, {"row":engine.spec_row,"rows":engine.spec_rows[-220:],"df":engine.df,"at":engine.spec_at})
             if u.path=="/log.adi": return self._send(200, engine.adif(0), "text/plain")
             if u.path=="/archive.adi": return self._send(200, engine.adif(), "text/plain")
             if u.path=="/api/log":
@@ -2938,10 +3036,16 @@ function wfColor(v){const s=[[0,0,0],[10,20,110],[20,150,190],[240,220,60],[255,
  return `rgb(${s[i].map((c,k)=>Math.round(c+(s[i+1][k]-c)*f)).join(',')})`}
 async function drawSpec(){let r=await (await fetch('/api/spec')).json();let c=$('wf'),x=c.getContext('2d');
  x.fillStyle='#000';x.fillRect(0,0,c.width,c.height);
- let rows=((r.rows&&r.rows.length)?r.rows:[r.row]).slice().reverse(),rh=c.height/110;
+ let rows=((r.rows&&r.rows.length)?r.rows:[r.row]).slice().reverse();
+ // Fill canvas height with available history (fixed /110 left a single
+ // thin row at top when history was short); cap row height at 110 rows.
+ let rh=c.height/Math.max(20,Math.min(110,rows.length));
  rows.forEach((row,j)=>{let w=c.width/row.length;row.forEach((v,i)=>{
   x.fillStyle=wfColor(v);x.fillRect(i*w,j*rh,w+1,rh+1)})});
- // TX marker: red bar at top, signal width (50 Hz FT8 / 83 Hz FT4), like RigDeck
+ x.strokeStyle='rgba(255,255,255,.18)';x.fillStyle='rgba(255,255,255,.75)';x.font='11px monospace';
+ [0,500,1000,1500,2000,2500,3000].forEach(hz=>{let px=hz/3000*c.width;
+  x.beginPath();x.moveTo(px,0);x.lineTo(px,c.height);x.stroke();
+  x.fillText(hz,Math.min(px+2,c.width-34),c.height-4)});
  let bw=(S&&S.mode=='FT4'?83:50)/3000*c.width;
  x.fillStyle='#ff5b5b';x.fillRect(r.df/3000*c.width,0,Math.max(2,bw),4)}
 $('wf').onclick=e=>{let r=e.target.getBoundingClientRect();
@@ -3046,6 +3150,33 @@ def selftest():
     assert wf_normalize([1.0]*256)==[round(4/70,3)]*256  # floor = near black
     _sil=spectrum_rows_from_wav(samples_wav([0.0]*48000)); assert max(max(r) for r in _sil)==0.0
     assert "wfColor" in HTML and "3000 Hz" in HTML and "reverse()" in HTML
+    assert "Math.max(20,Math.min(110,rows.length))" in HTML  # waterfall fills height, no thin row
+    # TX-slot capture skip/abort (Auto CQ phase-lock regression): capture
+    # must never record the TX slot; RX slot after it is captured instead.
+    _orig_capture=capture_wav; _skipped=[]
+    globals()["capture_wav"]=lambda secs,dev,_started=None,_abort=None: (
+        _started.update(t=time.time()) if _started is not None else None,
+        samples_wav([0.1]*12000*13))[1]
+    try:
+        _calls=[0]
+        def _skip_first(b):
+            _calls[0]+=1; return _calls[0]==1
+        _wav,_bnd,_err=capture_wav_aligned("FT8","plughw:0,0",lead=20,
+                                           skip=_skip_first,on_skip=_skipped.append)
+        assert len(_skipped)==1 and _bnd==_skipped[0]+15,_skipped
+        # abort propagates when slot becomes TX during capture
+        def _abort_capture(secs,dev,_started=None,_abort=None):
+            assert _abort is not None and _abort(); raise CaptureAborted("test")
+        globals()["capture_wav"]=_abort_capture
+        _ac=[0]
+        def _skip_after_wait(b):
+            _ac[0]+=1; return _ac[0]>1  # RX at wait-check, TX by capture time
+        try:
+            capture_wav_aligned("FT8","plughw:0,0",lead=20,skip=_skip_after_wait)
+            raise AssertionError("CaptureAborted not raised")
+        except CaptureAborted: pass
+    finally:
+        globals()["capture_wav"]=_orig_capture
     # fake radios over pty: kenwood + yaesu + civ
     import pty
     def fake(handler):
@@ -3525,6 +3656,15 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
                    "000000 -10 0.1 1000 ~ AC9HP N8IE RR73"])
     e.pskreporter.add_decodes(["000000 -10 0.1 1000 ~ CQ N8IE EN91"],"FT8",7074000,1700000100)
     assert e.log.count()==_logn, "decode/PSK spot created a logbook QSO"
+    # TX slot reservation + waterfall history (no black-row flooding)
+    _slot=int(time.time()//15*15)+30; e._reserve_tx_slot(_slot)
+    assert e._is_tx_slot(_slot) and not e._is_tx_slot(_slot+15)
+    e.spec_rows=[]; e._add_spec_rows([[0.0]*256,[0.5]*256,[0.0]*256])
+    assert len(e.spec_rows)==1 and e.spec_row[0]==0.5,e.spec_rows
+    e._add_spec_rows([[0.4]*256]*300); assert len(e.spec_rows)==220
+    import inspect as _insp
+    assert "FT8" in _insp.getsource(Engine._worker) and "_decode_attempted_boundary" in _insp.getsource(Engine._worker)
+    assert "process" in _insp.getsource(Engine.decode_cycle) and "_is_tx_slot" in _insp.getsource(Engine.decode_cycle)
     e.tx_enabled=True; e.auto="autocq"; e.qso=None; _tx=[]
     e._tx_msg=lambda m:_tx.append(m)
     e.auto_step(["000000 -10 0.1 1000 ~ CQ W1AW FN31"])
