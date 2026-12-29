@@ -303,7 +303,7 @@ def gui(args):
             except Exception: pass
             for k,e in fields.items(): fresh[k]=e.get()
             settings.update(fresh)
-            tmp=settings_path+".tmp"
+            tmp=f"{settings_path}.tmp{os.getpid()}"  # unique: shared .tmp corrupted concurrent web saves
             with open(tmp,"w") as f:
                 json.dump(fresh,f,indent=1); f.flush(); os.fsync(f.fileno())
             os.replace(tmp,settings_path)

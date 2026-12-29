@@ -1413,12 +1413,26 @@ class Engine:
         self.settings_path=args.settings
         self.started_at=time.time()
         claim_audio_owner()
-        self.settings=dict(DEFAULT_SETTINGS)
-        try: self.settings.update(json.load(open(self.settings_path)))
-        except Exception: pass
+        self.settings=dict(DEFAULT_SETTINGS); self._settings_note=""
+        try:
+            with open(self.settings_path) as f: _saved=json.load(f)
+            self.settings.update(_saved)
+            self._settings_note=(f"Settings loaded from {self.settings_path}: "
+                f"ptt={self.settings.get('ptt_method')} radio={self.settings.get('radio')}")
+        except FileNotFoundError:
+            self._settings_note=f"No settings file yet ({self.settings_path}); defaults ptt=cat"
+        except Exception as ex:
+            # Corrupt file must not silently reset ptt=vox->cat (and startup
+            # persist must not overwrite it with defaults): keep a backup.
+            try: os.replace(self.settings_path,self.settings_path+".corrupt")
+            except Exception: pass
+            self._settings_note=(f"WARNING settings file unreadable ({ex}); backed up to "
+                f"{self.settings_path}.corrupt, defaults in use ptt=cat — re-set PTT")
         self._grid_migrated=migrate_grid(self.settings)
         if self.settings.get("ptt_method") not in ("cat","vox","rts","dtr"):
+            self._settings_note+=f"; invalid ptt {self.settings.get('ptt_method')!r} reset to cat (source=startup-validation)"
             self.settings["ptt_method"]="cat"
+        self._save_lock=threading.Lock()
         if args.call: self.settings["call"]=args.call
         if args.grid: self.settings["grid"]=args.grid
         self.log=Log(args.log); self.log_path=args.log
@@ -1463,6 +1477,7 @@ class Engine:
             f"Audio in {self.audio_in or 'NONE'} ({self.audio_in_label}); out {self.audio_out or 'default'} ({self.audio_out_label})"]
         self.activity += [f"CAT {d}" for d in self.radio.diag]
         self.activity.append(self._restore_note)
+        if self._settings_note: self.activity.append(self._settings_note)
         if getattr(self,"_grid_migrated",False):
             self.activity.append("Grid migrated EM78 -> EM69 (old wrong default); CQ/PSK Reporter now EM69")
         self.output=[]  # Operate feed ONLY: decodes + QSO lines, newest first in UI.
@@ -1525,19 +1540,33 @@ class Engine:
         for c,typ in (("name","TEXT"),("archived","INTEGER DEFAULT 0"),("operator","TEXT"),("my_sig_info","TEXT")):
             if c not in cols: self.log.db.execute(f"ALTER TABLE qso ADD COLUMN {c} {typ}")
         self.log.db.commit()
+    def set_ptt(self,method,source):
+        """Only way PTT changes. Logs old->new + who asked, so a revert to
+        CAT is traceable (stale page, radio connect, GUI, reboot...)."""
+        if method not in ("cat","vox","rts","dtr"): return False
+        old=self.settings.get("ptt_method")
+        self.settings["ptt_method"]=method
+        if getattr(self,"radio",None) is not None: self.radio.ptt_method=method
+        if old!=method:
+            self.note(f"PTT {old} -> {method} (source={source})")
+        return True
     def save_settings(self):
-        # fsync file+dir: PTT VOX etc must survive reboot/power pull, not just
-        # sit in page cache (settings reverting to ptt=cat after reboot).
-        d=os.path.dirname(os.path.abspath(self.settings_path)); os.makedirs(d,exist_ok=True)
-        tmp=self.settings_path+".tmp"
-        with open(tmp,"w") as f:
-            json.dump(self.settings,f,indent=1); f.flush(); os.fsync(f.fileno())
-        os.replace(tmp,self.settings_path)
-        try:
-            fd=os.open(d,os.O_RDONLY)
-            try: os.fsync(fd)
-            finally: os.close(fd)
-        except Exception: pass
+        # fsync file+dir: PTT VOX etc must survive reboot/power pull.
+        # Lock + pid/thread-unique tmp: persist_state (worker thread), the
+        # settings handler, and the GUI process all write this file; a
+        # shared .tmp let concurrent writers interleave/corrupt it, and a
+        # corrupt file loaded as defaults = ptt back to cat.
+        with self._save_lock:
+            d=os.path.dirname(os.path.abspath(self.settings_path)); os.makedirs(d,exist_ok=True)
+            tmp=f"{self.settings_path}.tmp{os.getpid()}.{threading.get_ident()}"
+            with open(tmp,"w") as f:
+                json.dump(self.settings,f,indent=1); f.flush(); os.fsync(f.fileno())
+            os.replace(tmp,self.settings_path)
+            try:
+                fd=os.open(d,os.O_RDONLY)
+                try: os.fsync(fd)
+                finally: os.close(fd)
+            except Exception: pass
     def persist_state(self,force=False):
         """Save band/freq/mode/df so a reboot returns to the same place.
         Throttled for knob tuning (poll); forced on band/mode/freq buttons."""
@@ -2226,9 +2255,10 @@ def make_handler(engine):
             if path=="/api/settings":
                 if b.get("web_password"): e.settings["web_password_hash"]=pw_hash(b["web_password"])
                 for k,v in b.items():
-                    if k in DEFAULT_SETTINGS and k!="web_password_hash": e.settings[k]=v
-                if b.get("ptt_method") in ("cat","vox","rts","dtr"):
-                    e.settings["ptt_method"]=b["ptt_method"]; e.radio.ptt_method=b["ptt_method"]
+                    if k in DEFAULT_SETTINGS and k not in ("web_password_hash","ptt_method"):
+                        e.settings[k]=v
+                if "ptt_method" in b:
+                    e.set_ptt(b.get("ptt_method"),b.get("source") or "settings-ui")
                 e.save_settings(); e.resolve_audio(note=True)
                 e.note(f"Settings saved (ptt={e.settings.get('ptt_method')})")
                 if "pskreporter" in b: e.pskreporter.on_toggle()
@@ -2240,7 +2270,15 @@ def make_handler(engine):
                 e.settings["radio"]=b.get("radio","auto"); e.settings["port"]=b.get("port","")
                 # blank baud = radio default (clears stale explicit baud)
                 e.settings["baud"]=int(b["baud"]) if str(b.get("baud","")).strip() else 0
-                if b.get("ptt_method") in ("cat","vox","rts","dtr"): e.settings["ptt_method"]=b["ptt_method"]
+                # PTT only changes on explicit selector change. A Connect
+                # from a stale/cached page carries its old selector value
+                # (cat) and must not overwrite a saved VOX.
+                if b.get("ptt_explicit"):
+                    e.set_ptt(b.get("ptt_method"),"radio-connect-explicit")
+                elif b.get("ptt_method") in ("cat","vox","rts","dtr") \
+                        and b["ptt_method"]!=e.settings.get("ptt_method"):
+                    e.note(f"PTT kept {e.settings.get('ptt_method')}: radio-connect sent "
+                           f"{b['ptt_method']} without explicit change (stale page?) — ignored")
                 for k in ("audio_in","audio_out"):
                     if k in b: e.settings[k]=b[k] or ""
                 e.save_settings(); e.resolve_audio(note=True)
@@ -2473,7 +2511,7 @@ table{border-collapse:collapse} td,th{border:1px solid #3a5a7a;padding:4px 8px}
 <select id=rsel onchange="radioDirty=1"></select>
 <label>Port <select id=rport onchange="radioDirty=1"></select></label>
 <label>Baud <input id=rbaud onchange="radioDirty=1" placeholder="blank=default (TS-2000: 9600)" size=22></label>
-<label>PTT <select id=rptt onchange="radioDirty=1;post('/api/settings',{ptt_method:this.value})"><option value=cat>CAT</option><option value=vox>VOX (SignaLink)</option>
+<label>PTT <select id=rptt onchange="pttDirty=1;post('/api/settings',{ptt_method:this.value,source:'ptt-selector'}).then(()=>{pttDirty=0;refresh()})"><option value=cat>CAT</option><option value=vox>VOX (SignaLink)</option>
 <option value=rts>RTS</option><option value=dtr>DTR</option></select></label><br>
 <label>Audio In <select id=rain onchange="radioDirty=1"></select></label>
 <label>Audio Out <select id=raout onchange="radioDirty=1"></select></label>
@@ -2517,7 +2555,7 @@ PSK Reporter spotting (FT8/FT4 decodes uploaded as receiver call/grid above)</la
 <button onclick="doPower('shutdown')">Shutdown Pi</button><span id=powermsg></span><h3>Space weather</h3><button onclick="fetch('/api/spacewx').then(r=>r.text()).then(t=>wx.textContent=t)">Fetch</button><pre id=wx></pre>
 </div>
 <script>
-let S=null,selCall="",radioDirty=0;
+let S=null,selCall="",radioDirty=0,pttDirty=0;
 const $=id=>document.getElementById(id);
 async function copyText(t,btn){try{await navigator.clipboard.writeText(t)}
  catch(e){let ta=document.createElement('textarea');ta.value=t;document.body.appendChild(ta);
@@ -2580,7 +2618,7 @@ function render(s){S=s;
  fill('rport',[['','Auto-detect port']].concat(s.ports.map(p=>[p,p])),radioDirty?undefined:(s.settings.port||''));
  fill('rain',[['','Auto (USB codec)']].concat((s.audio?.capture||[]).map(d=>[d.device,d.device+' '+d.name])),radioDirty?undefined:(s.settings.audio_in||''));
  fill('raout',[['','Auto (USB codec)']].concat((s.audio?.playback||[]).map(d=>[d.device,d.device+' '+d.name])),radioDirty?undefined:(s.settings.audio_out||''));
- if(!radioDirty)$('rptt').value=s.settings.ptt_method||'cat';
+ if(!pttDirty)$('rptt').value=s.settings.ptt_method||'cat';
  $('rdiag').textContent='Audio in: '+(s.audio?.in||'NONE')+' '+(s.audio?.in_label||'')+
    '\nAudio out: '+(s.audio?.out||'default')+' '+(s.audio?.out_label||'')+
    '\n'+(s.radio_diag||[]).join('\n');
@@ -2610,8 +2648,8 @@ async function loadLog(){let rows=await (await fetch('/api/log')).json();
  rows.map(r=>`<tr><td>${r.call}</td><td>${r.band}</td><td>${r.mode}</td><td>${(r.freq_hz/1e6).toFixed(6)}</td><td>${r.qso_date} ${r.time_on}</td>
  <td><button onclick="post('/api/log_delete',{id:${r.id}}).then(loadLog)">Delete</button></td></tr>`).join('')+'</table>'}
 async function connectRadio(){let r=await post('/api/radio_connect',{radio:rsel.value,port:rport.value,
- baud:rbaud.value,ptt_method:rptt.value,audio_in:rain.value,audio_out:raout.value});
- radioDirty=0;$('rstat').textContent=r.status;$('rdiag').textContent=(r.diag||[]).join('\n');refresh()}
+ baud:rbaud.value,ptt_method:rptt.value,ptt_explicit:pttDirty?1:0,audio_in:rain.value,audio_out:raout.value});
+ radioDirty=0;pttDirty=0;$('rstat').textContent=r.status;$('rdiag').textContent=(r.diag||[]).join('\n');refresh()}
 function setFreq(){let v=parseFloat(freqin.value);cmd('freq',{mhz:v>1000?v/1000:v})}
 function stepFreq(d){cmd('freq',{mhz:(S.freq+d)/1e6})}
 async function saveSettings(){let b={};document.querySelectorAll('[id^=set_]').forEach(i=>{let k=i.id.slice(4);
@@ -2889,6 +2927,18 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
     assert r["settings"]["ptt_method"]=="vox" and e.radio.ptt_method=="vox"
     assert json.load(open(a.settings))["ptt_method"]=="vox"
     st=json.load(get("/api/state")); assert st["ptt_method"]=="vox" and "bound_ports" in st
+    assert any("PTT cat -> vox (source=settings-ui)" in l for l in e.activity), e.activity[-5:]
+    # stale-page Connect (ptt=cat, not explicit) must NOT overwrite VOX
+    post("/api/radio_connect",{"radio":"ts2000","port":"","baud":"","ptt_method":"cat",
+                               "audio_in":"","audio_out":""})
+    assert e.settings["ptt_method"]=="vox" and e.radio.ptt_method=="vox"
+    assert json.load(open(a.settings))["ptt_method"]=="vox"
+    assert any("PTT kept vox" in l for l in e.activity)
+    # explicit change via connect does apply, and is logged with source
+    post("/api/radio_connect",{"radio":"ts2000","port":"","baud":"","ptt_method":"vox",
+                               "ptt_explicit":1,"audio_in":"","audio_out":""})
+    assert e.settings["ptt_method"]=="vox"
+    assert "ptt_explicit" in html and "pttDirty" in html
     # update install deferred (sudo blocked) is not failure when port 80 active
     assert "port 80 already active" in open(__file__).read()
     _unit=open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
