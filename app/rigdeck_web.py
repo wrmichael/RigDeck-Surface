@@ -2570,13 +2570,11 @@ table{border-collapse:collapse} td,th{border:1px solid #3a5a7a;padding:4px 8px}
 <option>4800</option><option>9600</option><option>19200</option><option>38400</option><option>57600</option><option>115200</option></select></label>
 <label>PTT <select id=rptt onchange="pttDirty=1;post('/api/settings',{ptt_method:this.value,source:'ptt-selector'}).then(()=>{pttDirty=0;refresh()})"><option value=cat>CAT</option><option value=vox>VOX (SignaLink)</option>
 <option value=rts>RTS</option><option value=dtr>DTR</option></select></label><br>
-<label>Audio In <select id=rain onchange="radioDirty=1"></select></label>
-<label>Audio Out <select id=raout onchange="radioDirty=1"></select></label>
 <button onclick="connectRadio()">Connect</button><span id=rstat></span>
 <pre id=rdiag style="white-space:pre-wrap;background:#0c141c;padding:6px"></pre>
 <div><input id=freqin placeholder="14.250 or 14250"><button onclick="setFreq()">Set freq</button>
 <button onclick="stepFreq(-1000)">-1k</button><button onclick="stepFreq(1000)">+1k</button></div>
-<div id=radionote></div><button onclick="alcAuto()">ALC auto-level</button></div>
+<div id=radioextra></div><div id=radionote></div><button onclick="alcAuto()">ALC auto-level</button></div>
 <div class=tab id=tab-map><h3>APRS / contacts map</h3>
 <canvas id=map width=1200 height=500 style="height:500px"></canvas>
 <button onclick="loadMap()">Refresh map</button><span>Online tiles if available; dots/grid work offline. Gold = home.</span>
@@ -2602,10 +2600,13 @@ scp pi@rigdeck.local:/home/pi/rigdeck-log.db .
 scp pi@rigdeck.local:/home/pi/.rigdeck-web.json .
 ssh pi@rigdeck.local journalctl -u rigdeck-web -n 500 --no-pager</pre></div>
 <div class=tab id=tab-settings><h3>Settings</h3><div class=row id=setsub></div><div id=setform></div>
-<div><label><input type=checkbox id=pskrep onchange="post('/api/settings',{pskreporter:this.checked?1:0}).then(()=>refresh())">
-PSK Reporter spotting (FT8/FT4 decodes uploaded as receiver call/grid above)</label>
+<div data-setgroup="audio"><label>Audio In <select id=rain onchange="radioDirty=1"></select></label>
+<label>Audio Out <select id=raout onchange="radioDirty=1"></select></label>
+<p>Auto picks the USB codec (SignaLink/QMX). Connect in Settings&gt;Radio applies audio changes.</p></div>
+<div data-setgroup="ft8"><label><input type=checkbox id=pskrep onchange="post('/api/settings',{pskreporter:this.checked?1:0}).then(()=>refresh())">
+PSK Reporter spotting (FT8/FT4 decodes uploaded as receiver call/grid)</label>
 <span id=pskrepstat></span></div>
-<h3>Worked-before sync (multi-station)</h3>
+<div data-setgroup="network"><h3>Worked-before sync (multi-station)</h3>
 <div><label>Role <select id=wlrole onchange="wlDirty=1">
 <option value=standalone>Standalone (local list only)</option>
 <option value=master>Master (other RigDecks copy from this Pi)</option>
@@ -2613,12 +2614,14 @@ PSK Reporter spotting (FT8/FT4 decodes uploaded as receiver call/grid above)</la
 <label>Master IP <input id=wlmaster size=18 placeholder="e.g. 192.168.68.94" oninput="wlDirty=1"></label>
 <button onclick="saveWl()">Save worked-before</button>
 <button onclick="syncWl()">Sync now</button><span id=wlmsg></span></div>
-<div id=wlstat></div>
-<div id=timesync></div><button onclick="saveSettings()">Save settings</button>
-<button onclick="doUpdate()">Update RigDeck</button><span id=setmsg></span>
-<button onclick="gpsClock()">Set Pi clock from GPS</button>
+<div id=wlstat></div><div id=timesync></div>
+<button onclick="gpsClock()">Set Pi clock from GPS</button></div>
+<div data-setgroup="logbook"><h3>SSB/CW macros</h3><div id=macroform></div></div>
+<div><button onclick="saveSettings()">Save settings</button><span id=setmsg></span></div>
+<div data-setgroup="power"><h3>Update</h3><button onclick="doUpdate()">Update RigDeck</button>
 <h3>Power</h3><button onclick="doPower('reboot')">Reboot Pi</button>
-<button onclick="doPower('shutdown')">Shutdown Pi</button><span id=powermsg></span><h3>Space weather</h3><button onclick="fetch('/api/spacewx').then(r=>r.text()).then(t=>wx.textContent=t)">Fetch</button><pre id=wx></pre>
+<button onclick="doPower('shutdown')">Shutdown Pi</button><span id=powermsg></span>
+<h3>Space weather</h3><button onclick="fetch('/api/spacewx').then(r=>r.text()).then(t=>wx.textContent=t)">Fetch</button><pre id=wx></pre></div>
 </div>
 <script>
 let S=null,selCall="",radioDirty=0,pttDirty=0,wlDirty=0;
@@ -2638,7 +2641,7 @@ async function doUpdate(){if(!confirm('Download latest RigDeck-Surface from GitH
  $('updstat').textContent='Updating…';let r=await post('/api/update',{});$('updstat').textContent=r.message;
  if(r.ok)setTimeout(()=>location.reload(),6000)}
 const TABS=[['operate','Operate'],['logger','SSB/CW Log'],['logbook','Logbook'],['psk','PSK31'],['aprs','Packet/APRS'],['trainer','CW Trainer'],['map','Map'],['bbs','BBS/Packet'],['settings','Settings']];
-const SETSUB=[['general','General'],['radio','Radio'],['logs','Logs/Diag'],['power','Power']];
+const SETSUB=[['general','General'],['radio','Radio'],['audio','Audio'],['tx','TX'],['ft8','FT8'],['logbook','Logbook'],['network','Network/Multi'],['logs','Logs/Diag'],['power','Power']];
 $('tabs').innerHTML=TABS.map(t=>`<button id="tabbtn-${t[0]}" class="${t[0]=='operate'?'on':''}" onclick="showTab('${t[0]}')">${t[1]}</button>`).join('');
 $('setsub').innerHTML=SETSUB.map(t=>`<button id="setbtn-${t[0]}" onclick="showSettings('${t[0]}')">${t[1]}</button>`).join('');
 function showTab(t){if(t=='radio'||t=='logs'){showSettings(t);return}
@@ -2651,7 +2654,7 @@ function showSettings(sub){document.querySelectorAll('.tab').forEach(x=>x.classL
  if(sub=='radio'){$('tab-radio').classList.add('on')}
  else if(sub=='logs'){$('tab-logs').classList.add('on');loadLogs()}
  else{$('tab-settings').classList.add('on');
-  if(sub=='power')document.querySelector('#tab-settings h3').scrollIntoView()}}
+  document.querySelectorAll('[data-setgroup]').forEach(el=>el.style.display=el.dataset.setgroup==sub?'':'none')}}
 async function copyAllLogs(btn){let t=await (await fetch('/logs/all.txt')).text();
  $('logview').textContent=t;copyText(t,btn)}
 function render(s){S=s;
@@ -2687,15 +2690,31 @@ function render(s){S=s;
    ftcw_wpm:[10,15,20,25,30,35,40,45,50],key_wpm:[5,10,15,20,25,30,35,40],
    aprs_freq:[[144390000,'144.390 (NA)'],[144800000,'144.800 (EU)'],[145175000,'145.175'],[144660000,'144.660'],[144930000,'144.930']],
    log_proto:[['udp-adif','UDP ADIF'],['tcp-adif','TCP ADIF']],
+   log_port:[2237,2333,12060,52001],kiss_port:[[0,'0 (off)'],8001,8100,52001],
    gps_port:[['','(none)']].concat((s.ports||[]).map(p=>[p,p])),
    alc_target:[60,80,100,120,140,160,180,200],
-   last_band:s.bands,last_mode:s.modes};
+   civ_addr:[[-1,'Auto (radio default)'],[0x94,'0x94 IC-7300'],[0x98,'0x98 IC-7610'],[0xa2,'0xA2 IC-9700'],[0xa4,'0xA4 IC-705'],[0x88,'0x88 IC-7100']],
+   audio_device:[['','Auto (USB codec)']].concat([...(s.audio?.capture||[]),...(s.audio?.playback||[])].map(d=>[d.device,d.device+' '+d.name])),
+   capture_offset_s:[-2,-1.5,-1,-0.5,0,0.5,1,1.5,2],last_df:[500,800,1000,1298,1500,1800,2000,2400],
+   last_band:[['','(from radio)']].concat(s.bands),last_mode:[['','(from radio)']].concat(s.modes)};
+  const LABEL={call:'Callsign',grid:'Grid',operator:'Operator',rig_name:'Rig name (multi)',lat:'Latitude (0=from grid)',lon:'Longitude (0=from grid)',aprs_comment:'APRS comment',aprs_freq:'APRS frequency',my_sig:'My SIG (POTA etc)',my_sig_info:'My SIG info',civ_addr:'Icom CI-V address',audio_device:'Audio device (legacy/shared)',capture_offset_s:'FT8 capture offset (s)',tx_level:'TX level %',watchdog_min:'TX watchdog (min)',alc_target:'ALC target',key_wpm:'CW key WPM',ftcw_wpm:'FT-CW WPM',directed_cq:'Directed CQ',decoder_cmd:'Decoder command (blank=jt9)',last_band:'Band (saved/restored)',last_mode:'Mode (saved/restored)',last_freq:'Frequency Hz (saved/restored)',last_df:'TX df Hz (saved/restored)',log_host:'Network log host',log_port:'Network log port',log_proto:'Network log protocol',qrz_user:'QRZ user',qrz_pass:'QRZ password',kiss_port:'KISS TNC TCP port',gps_port:'GPS serial port',web_password:'Web password (blank=keep)'};
   const optHtml=(k,cur)=>{let opts=SETOPTS[k].map(o=>Array.isArray(o)?o:[o,o]);
    if(!opts.some(o=>String(o[0])==String(cur)))opts.push([cur,cur+' (current)']);
    return `<select id=set_${k}>`+opts.map(o=>`<option value="${o[0]}"${String(o[0])==String(cur)?' selected':''}>${o[1]}</option>`).join('')+'</select>'};
-  $('setform').innerHTML=['call','grid','operator','rig_name','my_sig','my_sig_info','directed_cq','watchdog_min','tx_level','ftcw_wpm','key_wpm','aprs_freq','log_host','log_port','log_proto','decoder_cmd','gps_port','kiss_port','qrz_user','qrz_pass','alc_target','capture_offset_s','last_band','last_mode','web_password']
-   .map(k=>`<label>${k} ${SETOPTS[k]?optHtml(k,s.settings[k]??''):
-     `<input id=set_${k} value="${(s.settings[k]??'').toString().replace(/"/g,'&quot;')}">`}</label>`).join('<br>');}
+  const field=k=>`<label>${LABEL[k]||k} ${SETOPTS[k]?optHtml(k,s.settings[k]??''):
+     `<input id=set_${k} ${k=='qrz_pass'||k=='web_password'?'type=password':''} value="${(s.settings[k]??'').toString().replace(/"/g,'&quot;')}">`}</label>`;
+  const GROUPS={general:['call','grid','operator','lat','lon','aprs_comment','aprs_freq','my_sig','my_sig_info'],
+   audio:['audio_device','capture_offset_s'],tx:['tx_level','watchdog_min','alc_target','key_wpm','ftcw_wpm'],
+   ft8:['directed_cq','decoder_cmd','last_band','last_mode','last_freq','last_df'],
+   logbook:['log_host','log_port','log_proto','qrz_user','qrz_pass'],
+   network:['rig_name','kiss_port','gps_port','web_password']};
+  $('setform').innerHTML=Object.entries(GROUPS).map(([g,ks])=>
+   `<div data-setgroup="${g}">${ks.map(field).join('<br>')}</div>`).join('');
+  $('radioextra').innerHTML=['civ_addr'].map(field).join('<br>');
+  $('macroform').innerHTML=(s.settings.macros||[]).map((m,i)=>
+   `<label>Macro ${i+1} <input id=macro_name_${i} value="${(m[0]||'').replace(/"/g,'&quot;')}"></label>
+    <input id=macro_text_${i} size=40 value="${(m[1]||'').replace(/"/g,'&quot;')}">`).join('<br>');
+  showSettings('general')}
  $('rstat').textContent=s.radio_status;
  let fill=(id,opts,val)=>{let el=$(id),cur=el.value;
    el.innerHTML=opts.map(o=>`<option value="${o[0]}">${o[1]}</option>`).join('');
@@ -2742,7 +2761,9 @@ async function saveWl(){let r=await post('/api/settings',{wl_role:wlrole.value,w
 async function syncWl(){await saveWl();let r=await post('/api/wl_sync',{});
  $('wlmsg').textContent=r.result;refresh()}
 async function saveSettings(){let b={};document.querySelectorAll('[id^=set_]').forEach(i=>{let k=i.id.slice(4);
- b[k]=isNaN(i.value)||i.value===''||/[A-Za-z]/.test(i.value)?i.value:Number(i.value)});
+ b[k]=i.value!==''&&/^-?\d+(\.\d+)?$/.test(i.value)?Number(i.value):i.value});
+ b.macros=[...document.querySelectorAll('[id^=macro_name_]')].map((n,i)=>[n.value,$('macro_text_'+i).value]);
+ if(!b.web_password)delete b.web_password;
  await post('/api/settings',b);$('setmsg').textContent='Saved';refresh()}
 // CW trainer (browser audio)
 const MORSE={A:'.-',B:'-...',C:'-.-.',D:'-..',E:'.',F:'..-.',G:'--.',H:'....',I:'..',J:'.---',K:'-.-',L:'.-..',M:'--',N:'-.',O:'---',P:'.--.',Q:'--.-',R:'.-.',S:'...',T:'-',U:'..-',V:'...-',W:'.--',X:'-..-',Y:'-.--',Z:'--..',0:'-----',1:'.----',2:'..---',3:'...--',4:'....-',5:'.....',6:'-....',7:'--...',8:'---..',9:'----.'};
@@ -3154,7 +3175,7 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
     assert 'id=wlrole' in html and 'value=standalone' in html and 'value=master' in html and 'value=copy' in html
     assert 'id=wlmaster' in html and 'Worked-before sync' in html and 'id=wlstat' in html
     assert '<select id=rbaud' in html and 'SETOPTS' in html and "log_proto:[['udp-adif'" in html
-    assert 'last_band:s.bands' in html and 'last_mode:s.modes' in html and 'gps_port:' in html
+    assert 'last_band:' in html and 'last_mode:' in html and 'gps_port:' in html
     assert wl_role_norm("off")=="standalone" and wl_role_norm("bogus")=="standalone"
     _srv2=ThreadingHTTPServer(("127.0.0.1",0),make_handler(e))
     threading.Thread(target=_srv2.serve_forever,daemon=True).start()
@@ -3169,6 +3190,13 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
     # TX path: mock aplay, level scaling, auto CQ on real-decode path, logs bundle, settings submenus
     assert "Copy All Logs" in html and "Download All Logs" in html and "/logs/all.txt?download=1" in html
     assert "SETSUB" in html and "['radio','Radio']" in html and "['logs','Logs/Diag']" in html
+    for _g in ("general","audio","tx","ft8","logbook","network","power"):
+        assert f"['{_g}'" in html, _g
+    # every setting exposed in menu system (web_password_hash via web_password field)
+    for _k in DEFAULT_SETTINGS:
+        if _k=="web_password_hash": assert "web_password" in html
+        else: assert _k in html, f"setting not in UI: {_k}"
+    assert "macro_name_" in html and "civ_addr" in html and "audio_device" in html
     assert "['radio','Radio']" not in html.split("const TABS=")[1].split(";")[0]
     assert "logbook" not in LOG_NAMES
     _all=get("/logs/all.txt").read().decode()
