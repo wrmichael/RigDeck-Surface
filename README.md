@@ -228,9 +228,20 @@ checked 2026-12-28; tkinter/VNC GUI aligned too, shared DB + settings):
   as dropdowns.
 - **Worked-before sync** (Settings>Network/Multi): role dropdown
   standalone/master/copy + master IP field + sync status (entries, this Pi
-  IP, last sync/result). Copy syncs from the master every 30s (Sync now
-  button for immediate); master serves `/api/wl` for other RigDecks;
-  standalone is local only. Enumerated Settings/Radio fields (radio model,
+  IP, last sync/result, raw master reply snippet in Logs/Diag). Copy syncs
+  from the master every 30s (Sync now for immediate) using the exact
+  RigDeck protocol (`POST /api/wl?call=..&op=add` -> `OK <new> <total>`,
+  `GET op=since` -> `OK <epoch> <lastSeq>` + numbered lines, paged;
+  `ERR ...` for not-master/call-mismatch is shown, not swallowed);
+  master serves the same `/api/wl` for other RigDecks; standalone local only.
+- **Waterfall** matched to RigDeck: 256 bins 0-3000 Hz (11.7 Hz/bin,
+  1024-pt FFT @12kHz), 4 rows/s, newest row on top scrolling down,
+  quartile noise floor with 35 dB range (floor near black), colors
+  black->blue->cyan->yellow->white, red TX bar at top (50/83 Hz wide),
+  frequency axis labels; click sets TX df (10 Hz steps, 200-2900 Hz).
+- **Multi-station** `/multi`: no login needed (like RigDeck);
+  `/api/peers` + `/api/health` + `/api/wl` are unauthenticated, this Pi's
+  tile loads same-origin so no password prompt appears in tiles. Enumerated Settings/Radio fields (radio model,
   port, baud, PTT, audio in/out, log protocol, directed CQ, watchdog, TX
   level, WPM, APRS freq, GPS port, ALC target, band/mode defaults) are
   dropdowns with the current value selected.
@@ -272,9 +283,11 @@ checked 2026-12-28; tkinter/VNC GUI aligned too, shared DB + settings):
   families report unavailable honestly.
 - **GPS clock**: NMEA date/time -> validated sudo helper
   `/opt/rigdeck/rigdeck-setclock.sh` (narrow sudoers) sets Pi UTC clock.
-- **Web login**: default password `rigdeck` (change in Settings,
-  `web_password` field; only hash stored), session cookie, all endpoints
-  protected except login page. LAN HTTP, not HTTPS.
+- **Web login**: off by default like RigDeck — while the password is the
+  factory `rigdeck` no login is required anywhere (incl. /multi tiles).
+  Set a different password in Settings (`web_password`; only hash stored)
+  to turn login on; session cookie plus RigDeck-style `k=`/`X-RD-Auth`
+  token so tiles still work. LAN HTTP, not HTTPS.
 - ESP32-only equivalents: SD log = ADIF/log download + SCP, OTA = Update
   button, touch UI = tkinter GUI over VNC (Logbook/Map/Logger/Logs/Settings
   windows, Manual/Auto CQ/Auto hunt/Tune, shared DB/settings with web).

@@ -721,6 +721,13 @@ def collect_log(engine, name):
     return None
 LOG_NAMES=["all","setup"]+LOG_UNITS+["journal","sysinfo","radio","time","diagnostics","activity","decodes","settings"]  # logbook separate tab, not diagnostics
 def pw_hash(pw): return hashlib.sha256(("rigdeck-web:"+pw).encode()).hexdigest()
+DEFAULT_PW_HASH=pw_hash("rigdeck")
+def auth_required(engine):
+    """Like RigDeck: login off by default. The factory password 'rigdeck'
+    (or none) means no login prompt anywhere, incl. /multi tiles; only a
+    password Wayne changed in Settings turns the login on."""
+    h=engine.settings.get("web_password_hash","")
+    return bool(h) and h!=DEFAULT_PW_HASH
 def session_token(engine):
     return hashlib.sha256(("session:"+engine.settings.get("web_password_hash","")).encode()).hexdigest()[:40]
 
@@ -874,12 +881,20 @@ def _fft(x):
         t=complex(math.cos(-2*math.pi*k/n),math.sin(-2*math.pi*k/n))*odd[k]
         out[k]=even[k]+t; out[k+n//2]=even[k]-t
     return out
-def spectrum_rows_from_wav(data,width=96,rows=24):
-    """Waterfall rows (0..1, 0-3000 Hz) from a captured WAV. This is how the
-    waterfall gets fed during FT8: jt9 capture holds the single-owner audio
-    lock ~15s/slot, so a separate spectrum arecord is starved (blank
-    waterfall on Wayne's Pi) -- derive spectrum from the same capture.
-    Adaptive noise-floor normalization; silence stays flat (no fake signals)."""
+def wf_normalize(powers):
+    """RigDeck waterfall auto-level (main/web/index.html drawSpec): noise
+    floor = quartile of the row, intensity=(2*dB_above_floor+4)/70, i.e.
+    floor sits near black and +35 dB is white. powers: linear bin powers."""
+    if not powers: return []
+    floor=sorted(powers)[len(powers)>>2] or 1e-12
+    return [round(max(0.0,min(1.0,(2*(10*math.log10(max(p,1e-12)/floor))+4)/70.0)),3)
+            for p in powers]
+def spectrum_rows_from_wav(data,width=256,rows=None):
+    """Waterfall rows (0..1) matching RigDeck (components/core/dsp.cpp
+    Spectrum + web drawSpec): 1024-pt FFT at 12 kHz, 256 bins 0-3 kHz
+    (11.7 Hz/bin), Hann window, 4 rows/sec, quartile noise floor, 35 dB
+    range. Derived from the jt9 capture (separate arecord is lock-starved).
+    Silence stays flat black (no fake signals)."""
     try:
         with wave.open(io.BytesIO(data)) as w:
             rate,ch,sw,n=w.getframerate(),w.getnchannels(),w.getsampwidth(),w.getnframes()
@@ -889,24 +904,25 @@ def spectrum_rows_from_wav(data,width=96,rows=24):
     import struct as _st
     s=_st.unpack("<%dh"%(len(frames)//2),frames[:len(frames)//2*2])
     if ch>1: s=s[::ch]
-    if len(s)<4096: return []
+    seg=1024
+    if len(s)<seg: return []
     rms=math.sqrt(sum(v*v for v in s)/len(s))
-    if rms<20: return [[0.02]*width for _ in range(min(rows,4))]
-    seg=4096; out=[]
-    starts=[int(i*(len(s)-seg)/max(1,rows-1)) for i in range(rows)] if len(s)>seg else [0]
+    if rms<20: return [[0.0]*width for _ in range(4)]
+    step=max(seg//4,int(rate/4))  # 4 rows/sec like RigDeck
+    starts=list(range(0,len(s)-seg+1,step))
+    if rows: starts=starts[-rows:]
+    win=[(math.sin(math.pi*i/seg)**2) for i in range(seg)]
+    out=[]
     for st in starts:
         chunk=s[st:st+seg]
-        x=[complex(chunk[i]*(0.5-0.5*math.cos(2*math.pi*i/(seg-1))),0) for i in range(seg)]
-        spec=_fft(x); mags=[]
+        x=[complex(chunk[i]*win[i],0) for i in range(seg)]
+        spec=_fft(x)
+        # bin b = b*rate/seg Hz; at 12 kHz/1024 that is RigDeck's 0-3kHz/256
+        powers=[]
         for b in range(width):
-            f=(b+0.5)*3000/width; k=int(round(f*seg/rate))
-            half=max(1,int(1500/width*seg/rate)); mags.append(max(abs(v) for v in spec[max(0,k-half):k+half+1]))
-        floor=max(sorted(mags)[len(mags)//2], max(mags)/56.0, 1.0)  # cap 35dB range
-        row=[]
-        for m in mags:
-            db=20*math.log10(max(m,1.0)/floor)
-            row.append(round(max(0.02,min(1.0,0.08+db/28.0)),3))
-        out.append(row)
+            k=min(seg//2,int(round(b*3000/width*seg/rate)))
+            v=spec[k]; powers.append(v.real*v.real+v.imag*v.imag)
+        out.append(wf_normalize(powers))
     return out
 def capture_wav_aligned(mode="FT8",device="",lead=2.0,offset=0.0):
     """Capture starting `lead`s before next slot boundary, trim lead-in so
@@ -1127,12 +1143,51 @@ def wl_role_norm(v):
     """standalone (legacy 'off') / master / copy; anything else standalone."""
     v=str(v or "").strip().lower()
     return v if v in ("standalone","master","copy") else "standalone"
+# RigDeck /api/wl protocol (main/worklist.cpp + App::wlSince/wlAdd, checked
+# against wrmichael/RigDeck main): base http://<master>/api/wl?call=<CALL>
+#   POST &op=add    body "CALL,BAND,MODE,YYYYMMDD\n" lines (<=512KB)
+#                   -> "OK <new> <total>\n" | "ERR <why>\n"
+#   GET  &op=since&epoch=<e>&seq=<n>&max=3000
+#                   -> "OK <epoch> <lastSeq>\n" + "<seq>,CALL,BAND,MODE,YYYYMMDD\n"*
+#                      (page again while seq<lastSeq) | "ERR <why>\n"
+#   POST &op=claim&unit=<name> body key -> other units' claim lines
+# ERR when the unit is not the master, or call != the master's list call.
+# The "#RIGDECK-WORKED <epoch> <CALL>" line is only the on-card file header,
+# never a since reply (the old Pi parser expected it: "master reply not
+# understood" against every real RigDeck). Legacy Pi masters sent it, so the
+# copy parser still accepts it.
+def wl_snippet(text,limit=200):
+    """One-line raw-reply snippet for diagnostics (never credentials)."""
+    s=" ".join(str(text or "").split())
+    return s[:limit]+("…" if len(s)>limit else "")
+def wl_parse_since(text):
+    """-> (epoch,lastSeq,numbered_lines). Raises ValueError with the master's
+    ERR text, or a raw snippet when the reply is neither OK nor ERR."""
+    lines=str(text or "").splitlines()
+    first=lines[0].strip() if lines else ""
+    m=re.fullmatch(r"OK (\d+) (\d+)",first)
+    if m: return int(m.group(1)),int(m.group(2)),lines[1:]
+    m=re.match(r"#RIGDECK-WORKED (\d+)",first)  # legacy Pi master header
+    if m:
+        body=lines[1:]
+        last=max([int(x.split(",",1)[0]) for x in body if re.match(r"\d+,",x)] or [0])
+        return int(m.group(1)),last,body
+    if first.startswith("ERR "): raise ValueError("master: "+first[4:].strip())
+    raise ValueError(f"master reply not understood: {wl_snippet(text)!r}")
+def wl_check_ok(text,what="add"):
+    """Validate an op=add reply 'OK <new> <total>'; return (new,total)."""
+    first=(str(text or "").splitlines() or [""])[0].strip()
+    m=re.fullmatch(r"OK (\d+) (\d+)",first) or re.fullmatch(r"OK (\d+)",first)
+    if m: return int(m.group(1)),int(m.group(2)) if m.lastindex>1 else -1
+    if first.startswith("ERR "): raise ValueError("master: "+first[4:].strip())
+    raise ValueError(f"master {what} reply not understood: {wl_snippet(text)!r}")
 class WorkedList:
     """Shared worked-before list, RigDeck /api/wl compatible. File beside log DB."""
     def __init__(self,engine):
         self.e=engine; self.path=os.path.join(os.path.dirname(os.path.abspath(engine.log_path)),"rigdeck-worked.txt")
         self.epoch=int(time.time()); self.seq=0; self.entries={}; self.claims={}
         self.last_sync_at=0; self.last_result="never synced"; self.last_error=""
+        self.last_reply=""  # raw master reply snippet, for diagnostics
         try:
             lines=open(self.path).read().splitlines()
             if lines and lines[0].startswith("#RIGDECK-WORKED"):
@@ -1147,19 +1202,35 @@ class WorkedList:
     def _save_header(self):
         if not os.path.exists(self.path):
             with open(self.path,"w") as f: f.write(f"#RIGDECK-WORKED {self.epoch} {self.e.settings.get('call','')}\n")
+    def _reset(self,epoch):
+        """Master started a new list: drop ours and rewrite the file header
+        (appending onto the old file would resurrect old entries on reboot)."""
+        self.epoch=int(epoch) or 1; self.seq=0; self.entries={}
+        with open(self.path,"w") as f:
+            f.write(f"#RIGDECK-WORKED {self.epoch} {self.e.settings.get('call','')}\n")
+    def master_err(self,call):
+        """RigDeck master-side checks; '' if this Pi may serve op=add/since."""
+        if wl_role_norm(self.e.settings.get("wl_role"))!="master":
+            return "ERR this RigDeck is not the master of a worked-before list\n"
+        mine=str(self.e.settings.get("call","")).strip().upper()
+        if str(call or "").strip().upper()!=mine:
+            return f"ERR the master keeps the list of {mine}, not {str(call or '').strip().upper()}\n"
+        return ""
     def add_lines(self,text,numbered=False):
         n=0; out=[]
         for ln in str(text).splitlines():
             ln=ln.strip()
             if numbered:
-                m=re.match(r"(\d+),([^,]+),([^,]+),([^,]+),(\d+)",ln)
+                m=re.fullmatch(r"(\d+),([^,]+),([^,]+),([^,]+),(\d{8})",ln)
                 if not m: continue
-                seq=int(m.group(1)); call,band,mode,date=m.group(2).upper(),m.group(3),m.group(4).upper(),int(m.group(5))
+                seq=int(m.group(1)); call,band,mode,date=m.group(2).upper(),m.group(3).lower(),m.group(4).upper(),int(m.group(5))
                 self.seq=max(self.seq,seq)
             else:
-                m=re.match(r"([^,]+),([^,]+),([^,]+),(\d+)",ln)
+                m=re.fullmatch(r"([^,]+),([^,]+),([^,]+),(\d{8})",ln)
                 if not m: continue
-                call,band,mode,date=m.group(1).upper(),m.group(2),m.group(3).upper(),int(m.group(4)); seq=None
+                call,band,mode,date=m.group(1).upper(),m.group(2).lower(),m.group(3).upper(),int(m.group(4)); seq=None
+            if mode in ("USB","LSB"): mode="SSB"  # RigDeck workedMode()
+            if not (19000101<=date<=21001231): continue
             k=(call,band,mode)
             if date>self.entries.get(k,0):
                 self.entries[k]=date; n+=1
@@ -1170,29 +1241,34 @@ class WorkedList:
             with open(self.path,"a") as f: f.write("\n".join(out)+"\n")
         return n
     def since(self,epoch,seq,maxn=5000):
-        if epoch and epoch!=self.epoch: seq=0
-        rows=[]
+        if epoch!=self.epoch: seq=0
+        maxn=max(1,min(5000,int(maxn or 5000)))
+        last=self.seq; rows=[]
         try:
             for ln in open(self.path).read().splitlines()[1:]:
                 m=re.match(r"(\d+),",ln)
-                if m and int(m.group(1))>seq: rows.append(ln)
-                if len(rows)>=(maxn or 5000): break
+                if m and seq<int(m.group(1))<=last: rows.append(ln)
+                if len(rows)>=maxn: break
         except Exception: pass
-        return f"#RIGDECK-WORKED {self.epoch} {self.e.settings.get('call','')}\n" + ("\n".join(rows)+"\n" if rows else "")
+        # RigDeck reply: "OK <epoch> <lastSeq>" then numbered lines
+        return f"OK {self.epoch} {last}\n" + ("\n".join(rows)+"\n" if rows else "")
     def worked(self,call,band,mode=None):
-        return any(k[0]==call.upper() and k[1]==band and (mode is None or k[2]==mode.upper()) for k in self.entries)
+        mode="SSB" if str(mode or "").upper() in ("USB","LSB") else mode
+        return any(k[0]==call.upper() and k[1]==str(band).lower()
+                   and (mode is None or k[2]==mode.upper()) for k in self.entries)
     def claim(self,unit,key):
         now=time.time()
         self.claims={u:v for u,v in self.claims.items() if now-v[1]<120}
         if key: self.claims[unit or "?"]=(key,now)
-        return "\n".join(f"{u} {v[0]}" for u,v in self.claims.items())+"\n"
+        others=[v[0] for u,v in self.claims.items() if u!=(unit or "?") and v[0]]
+        return "OK\n"+("\n".join(others)+"\n" if others else "")
     def status(self):
         role=wl_role_norm(self.e.settings.get("wl_role"))
         return {"role":role,"master":(self.e.settings.get("wl_master") or "").strip(),
           "n":len(self.entries),"epoch":self.epoch,"seq":self.seq,
           "last_sync_at":self.last_sync_at,
           "last_sync":(datetime.datetime.fromtimestamp(self.last_sync_at,datetime.timezone.utc).strftime("%H:%M:%S UTC") if self.last_sync_at else "never"),
-          "last_result":self.last_result,"last_error":self.last_error,
+          "last_result":self.last_result,"last_error":self.last_error,"last_reply":self.last_reply,
           "summary":("standalone: local worked-before list only" if role=="standalone" else
                      "master: other RigDecks copy from this Pi (set their master IP to this Pi)" if role=="master" else
                      f"copy: syncing from master {(self.e.settings.get('wl_master') or '').strip() or '(no master IP set)'} every 30s")}
@@ -1207,24 +1283,55 @@ class WorkedList:
         except Exception as ex:
             self.last_sync_at=time.time(); self.last_error=str(ex)
             self.last_result=f"sync failed: {ex}"; raise
+    def _note_reply(self,what,text):
+        snip=wl_snippet(text)
+        if snip!=self.last_reply:
+            self.e.note(f"Worked-before master {what} reply: {snip!r}")
+        self.last_reply=snip
     def _sync_copy(self,master):
-        base=master if master.startswith("http") else "http://"+master
-        call=urllib.parse.quote(self.e.settings.get("call",""))
-        # send own log entries, then fetch newer
-        own="\n".join(f"{c},{b},{m},{d or 1}" for c,b,m,d in
-              self.e.log.db.execute("SELECT call,band,mode,qso_date FROM qso"))
-        req=urllib.request.Request(f"{base}/api/wl?op=add&call={call}",data=own.encode(),
-                                   headers={"Content-Type":"text/plain"})
-        urllib.request.urlopen(req,timeout=8).read()
-        url=f"{base}/api/wl?op=since&call={call}&epoch={self.epoch}&seq={self.seq}&max=5000"
-        text=urllib.request.urlopen(url,timeout=8).read().decode()
-        lines=text.splitlines()
-        if lines and lines[0].startswith("#RIGDECK-WORKED"):
-            ep=int(lines[0].split()[1])
-            if ep!=self.epoch: self.epoch=ep; self.seq=0; self.entries={}
-            n=self.add_lines("\n".join(lines[1:]),numbered=True)
-            return f"synced {n} new, {len(self.entries)} total"
-        return "master reply not understood"
+        base=(master if master.startswith("http") else "http://"+master).rstrip("/")
+        call=urllib.parse.quote(str(self.e.settings.get("call","")).strip().upper())
+        # 1) send own log entries (deduped, valid RigDeck lines only, chunked
+        #    under the master's 512KB POST limit), checking the OK/ERR reply
+        own={}
+        for c,b,m,d in self.e.log.db.execute("SELECT call,band,mode,qso_date FROM qso"):
+            d=str(d or "").strip()
+            if not re.fullmatch(r"\d{8}",d) or not (19000101<=int(d)<=21001231): continue
+            mode=str(m or "").upper(); mode="SSB" if mode in ("USB","LSB") else mode
+            k=(str(c).upper(),str(b).lower(),mode)
+            if int(d)>own.get(k,0): own[k]=int(d)
+        lines=[f"{c},{b},{m},{d}" for (c,b,m),d in sorted(own.items())]
+        sent_new=0
+        for i in range(0,max(1,len(lines)),4000):
+            body=("\n".join(lines[i:i+4000])+"\n" if lines else "").encode()
+            req=urllib.request.Request(f"{base}/api/wl?call={call}&op=add",data=body,
+                                       headers={"Content-Type":"text/plain"})
+            text=urllib.request.urlopen(req,timeout=8).read().decode(errors="replace")
+            self._note_reply("add",text)
+            sent_new+=wl_check_ok(text,"add")[0]
+            if not lines: break
+        # 2) fetch newer entries, paging like a RigDeck copy (max=3000)
+        total_new=0
+        for _page in range(1000):
+            url=(f"{base}/api/wl?call={call}&op=since&epoch={self.epoch}"
+                 f"&seq={self.seq}&max=3000")
+            text=urllib.request.urlopen(url,timeout=8).read().decode(errors="replace")
+            self._note_reply("since",text)
+            ep,last,body=wl_parse_since(text)
+            if ep!=self.epoch or last<self.seq:
+                self._reset(ep)
+                self.e.note("Worked-before: master has a new list, copying all of it")
+                continue  # refetch from seq 0 under the new epoch
+            before=self.seq
+            n=self.add_lines("\n".join(body),numbered=True)
+            total_new+=n
+            if body and self.seq==before:
+                raise ValueError(f"master since lines not usable: {wl_snippet(text)!r}")
+            if self.seq>=last: break
+            if not body:
+                raise ValueError(f"master since stalled at seq {self.seq}/{last}: {wl_snippet(text)!r}")
+        return (f"synced {total_new} new, {len(self.entries)} total "
+                f"(seq {self.seq}, epoch {self.epoch}, sent {sent_new} new to master)")
 # ---------------- PSK Reporter spotting (FT8/FT4) ----------------
 # IPFIX (RFC 5101) datagrams to report.pskreporter.info:4739 per
 # https://pskreporter.info/pskdev.html : receiver record (template 0x9992:
@@ -1514,7 +1621,7 @@ class Engine:
         self.conn={"state":"disconnected","peer":"","ns":0,"nr":0}
         self.psk_rx=""; self._decoding=False; self.dt_median=None
         self.version_commit=self._read_commit(); self.bound_ports=[]
-        self.spec_row=[0.02]*96; self.spec_rows=[]; self.spec_at=0
+        self.spec_row=[0.0]*256; self.spec_rows=[]; self.spec_at=0
         self.peers=Peers(self); self.worked_list=WorkedList(self)
         self.pskreporter=PskReporter(self)
         self.activity.append(f"PSK Reporter spotting {'ON' if self.pskreporter.enabled() else 'OFF'} "
@@ -1671,7 +1778,7 @@ class Engine:
                     finally: _capture_lock.release()
                 if r:  # keep last real row; never blank between captures
                     self.spec_row=r; self.spec_at=time.time()
-                    self.spec_rows=(self.spec_rows+[r])[-60:]
+                    self.spec_rows=(self.spec_rows+[r])[-110:]
                 if time.time()-last_poll>2:
                     last_poll=time.time()
                     if not self.radio.demo:
@@ -1718,7 +1825,7 @@ class Engine:
                     try:  # waterfall from same capture (lock starves separate arecord)
                         rows=spectrum_rows_from_wav(wav)
                         if rows:
-                            self.spec_rows=(self.spec_rows+rows)[-60:]
+                            self.spec_rows=(self.spec_rows+rows)[-110:]
                             self.spec_row=rows[-1]; self.spec_at=time.time()
                     except Exception as ex: self.note(f"waterfall spectrum failed: {ex}")
                     lines=jt9_decode_wav(wav,self.radio.mode)
@@ -2095,8 +2202,14 @@ def make_handler(engine):
             for k,v in (extra or {}).items(): self.send_header(k,v)
             self.end_headers(); self.wfile.write(body)
         def _authed(self):
-            if not engine.settings.get("web_password_hash"): return True
-            return f"rigdeck_session={session_token(engine)}" in (self.headers.get("Cookie") or "")
+            if not auth_required(engine): return True
+            tok=session_token(engine)
+            if f"rigdeck_session={tok}" in (self.headers.get("Cookie") or ""): return True
+            # RigDeck-style token for /multi tiles (cross-site iframe cookies
+            # don't stick): X-RD-Auth header or k=... in the address.
+            if (self.headers.get("X-RD-Auth") or "")==tok: return True
+            q=parse_qs(urlparse(self.path).query)
+            return (q.get("k") or [""])[0]==tok
         def do_GET(self):
             u=urlparse(self.path); q=parse_qs(u.query)
             if u.path=="/login": return self._send(200, LOGIN_HTML, "text/html; charset=utf-8")
@@ -2107,6 +2220,8 @@ def make_handler(engine):
             if u.path=="/api/wl":
                 op=(q.get("op") or [""])[0]
                 if op=="since":
+                    err=engine.worked_list.master_err((q.get("call") or [""])[0])
+                    if err: return self._send(200, err, "text/plain", cors)
                     return self._send(200, engine.worked_list.since(int((q.get("epoch") or [0])[0] or 0),
                         int((q.get("seq") or [0])[0] or 0), int((q.get("max") or [5000])[0] or 5000)), "text/plain", cors)
                 if op in ("csv","adif"):
@@ -2152,7 +2267,7 @@ def make_handler(engine):
                     except Exception: pass
                 return self._send(200,{"points":pts,"home":grid_to_latlon(engine.settings.get("grid","EM69"))})
             if u.path=="/api/state": return self._send(200, engine.state())
-            if u.path=="/api/spec": return self._send(200, {"row":engine.spec_row,"rows":engine.spec_rows[-60:],"df":engine.df,"at":engine.spec_at})
+            if u.path=="/api/spec": return self._send(200, {"row":engine.spec_row,"rows":engine.spec_rows[-110:],"df":engine.df,"at":engine.spec_at})
             if u.path=="/log.adi": return self._send(200, engine.adif(0), "text/plain")
             if u.path=="/archive.adi": return self._send(200, engine.adif(), "text/plain")
             if u.path=="/api/log":
@@ -2175,13 +2290,21 @@ def make_handler(engine):
             except Exception: body={}
             if u.path=="/api/login":
                 if pw_hash(body.get("password",""))==engine.settings.get("web_password_hash"):
-                    return self._send(200,{"ok":True},extra={"Set-Cookie":f"rigdeck_session={session_token(engine)}; Path=/; HttpOnly; SameSite=Lax"})
+                    tok=session_token(engine)
+                    return self._send(200,{"ok":True,"k":tok},extra={"Set-Cookie":f"rigdeck_session={tok}; Path=/; HttpOnly; SameSite=Lax"})
                 return self._send(401,{"ok":False,"error":"bad password"})
             if u.path=="/api/wl":
                 q=parse_qs(urlparse(self.path).query); op=(q.get("op") or [""])[0]
                 text=raw.decode(errors="ignore")
-                if op=="add": return self._send(200, f"OK {engine.worked_list.add_lines(text)}\n", "text/plain",
-                                                 {"Access-Control-Allow-Origin":"*"})
+                if op in ("add","claim"):
+                    err=engine.worked_list.master_err((q.get("call") or [""])[0]) if op=="add" else \
+                        ("" if wl_role_norm(engine.settings.get("wl_role"))=="master"
+                         else "ERR this RigDeck is not the master of a worked-before list\n")
+                    if err: return self._send(200, err, "text/plain", {"Access-Control-Allow-Origin":"*"})
+                if op=="add":
+                    n=engine.worked_list.add_lines(text)
+                    return self._send(200, f"OK {n} {len(engine.worked_list.entries)}\n", "text/plain",
+                                      {"Access-Control-Allow-Origin":"*"})
                 if op=="claim": return self._send(200, engine.worked_list.claim((q.get("unit") or [""])[0], text.strip()[:60]),
                                                    "text/plain", {"Access-Control-Allow-Origin":"*"})
                 if op=="shared": return self._send(200, "OK\n", "text/plain", {"Access-Control-Allow-Origin":"*"})
@@ -2454,7 +2577,10 @@ const $=id=>document.getElementById(id), esc=s=>String(s).replace(/[&<>"]/g,'');
 function save(){localStorage.setItem('rd_multi_pi',JSON.stringify(st))}
 function base(s){return 'http://'+s.addr}
 function isPi(s){return !!s.pi}
-function url(s){return isPi(s)?base(s)+'/':'http://'+s.addr+'/'}
+// This Pi's own tile loads relative (same origin): no separate login prompt
+// in the tile, and /multi + /api/peers + /api/health need no auth at all.
+function isSelf(s){return !!s.self||s.addr===location.hostname||s.addr===location.host}
+function url(s){return isSelf(s)?'/':'http://'+s.addr+'/'}
 function build(){const g=$('grid');g.style.gridTemplateColumns='repeat('+(innerWidth>1000&&st.length>1?2:1)+',1fr)';g.innerHTML='';
  st.forEach((s,i)=>{const t=document.createElement('div');t.className='tile';
   t.innerHTML=`<div class=bar><span class="dot" id="d${i}"></span> <span class=nm>${esc(s.name||s.addr)}</span> ${esc(s.addr)} <span id="v${i}"></span>
@@ -2462,7 +2588,7 @@ function build(){const g=$('grid');g.style.gridTemplateColumns='repeat('+(innerW
   <iframe src="${url(s)}"></iframe>`;g.appendChild(t)});probe()}
 async function probe(){let chips='';
  for(let i=0;i<st.length;i++){const s=st[i];let h=null;
-  for(const b of [url(s).replace(/\/$/,''),'http://'+s.addr]){try{h=await(await fetch(b+'/api/health',{cache:'no-store'})).json();break}catch(e){}}
+  for(const b of [url(s).replace(/[/]$/,''),'http://'+s.addr]){try{h=await(await fetch(b+'/api/health',{cache:'no-store'})).json();break}catch(e){}}
   const lvl=h?(h.ok?'up':'warn'):'down';
   if($('d'+i)){$('d'+i).className='dot '+lvl;$('d'+i).title=h?h.why:'not answering';$('v'+i).textContent=h?(' '+(h.ver||'')+' '+(h.band||'')+(h.txon?' TX':'')):''}
   chips+=`<span class=chip><span class="dot ${lvl}"></span> ${esc(s.name||s.addr)} ${h?esc(h.band||''):''}${h&&h.txon?' TX':''}</span>`}
@@ -2470,13 +2596,15 @@ async function probe(){let chips='';
 async function find(){$('msg').textContent='Looking...';
  try{const j=await(await fetch('/api/peers')).json();let added=0;
   for(const p of [j.me,...j.peers]){if(!p.ip)continue;
-   const addr=p.ip; if(st.some(s=>s.addr===addr))continue;
-   st.push({addr,name:p.name||p.call||addr});added++}
+   const addr=p.ip,self=(p===j.me);
+   const ex=st.find(s=>s.addr===addr);
+   if(ex){if(self&&!ex.self){ex.self=1;save();build()}continue}
+   st.push({addr,name:p.name||p.call||addr,self:self?1:0});added++}
   save();build();$('msg').textContent=added?('Added '+added):'All found stations already listed ('+(j.peers.length+1)+' heard)'}
  catch(e){$('msg').textContent='Find failed: '+e}}
 function addStation(){const a=prompt('Station address (RigDeck/Pi IP or hostname)');if(!a)return;
  const name=prompt('Name (optional)')||'';st.push({addr:a.trim(),name});save();build()}
-async function haltAll(){for(const s of st){const b=url(s).replace(/\/$/,'');
+async function haltAll(){for(const s of st){const b=url(s).replace(/[/]$/,'');
   for(const c of ['halt','txen','cwstop'])try{await fetch(b+'/api/cmd',{method:'POST',mode:'no-cors',
    body:new URLSearchParams(c==='txen'?{c,v:'0'}:{c})})}catch(e){}}
  $('msg').textContent='HALT sent';setTimeout(probe,1500)}
@@ -2484,10 +2612,12 @@ build();if(!st.length)find();setInterval(probe,10000);
 </script></body></html>"""
 LOGIN_HTML = """<!DOCTYPE html><html><head><meta charset=utf-8><title>RigDeck Login</title></head>
 <body style="background:#101820;color:#cfe8ff;font-family:Arial"><h2>RigDeck Web login</h2>
-<p>Default password <b>rigdeck</b> — change it in Settings after login.</p>
+<p>Login is off while the password is the default <b>rigdeck</b>; set a different
+password in Settings&gt;Network/Multi to turn it on.</p>
 <input id=pw type=password placeholder=Password><button onclick="login()">Login</button><span id=m></span>
 <script>async function login(){let r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},
-body:JSON.stringify({password:pw.value})});if(r.ok)location='/';else m.textContent='Bad password'}
+body:JSON.stringify({password:pw.value})});let j=await r.json().catch(()=>({}));
+if(r.ok){try{sessionStorage.setItem('rd_k',j.k||'')}catch(e){}location='/?k='+(j.k||'')}else m.textContent='Bad password'}
 pw.addEventListener('keydown',e=>{if(e.key=='Enter')login()})</script></body></html>"""
 HTML = r"""<!DOCTYPE html><html><head><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1">
@@ -2496,7 +2626,7 @@ body{background:#101820;color:#cfe8ff;font-family:DejaVu Sans,Arial,sans-serif;m
 #hdr{color:#ffd75e;font-weight:bold;font-size:20px;padding:6px 0}
 button{background:#1d3a52;color:#fff;border:1px solid #3a5a7a;padding:12px 14px;margin:3px;font-weight:bold;font-size:15px;cursor:pointer}
 button.on,button.sel{background:#f6b93b;border-color:#f6b93b;color:#1a1300} button.txon{background:#ff5b5b;border-color:#ff5b5b;color:#2a0000}
-canvas{width:100%;height:180px;background:#081018;display:block}
+canvas{width:100%;height:180px;background:#000;display:block;image-rendering:pixelated;cursor:crosshair}
 #list{background:#0c141c;height:220px;overflow:auto;font-family:monospace;font-size:14px;padding:6px;white-space:pre-wrap}
 #list div{cursor:pointer;padding:1px} #list div:hover{background:#1d3a52}
 #list div:first-child{color:#ffd75e;font-weight:bold}
@@ -2508,7 +2638,8 @@ table{border-collapse:collapse} td,th{border:1px solid #3a5a7a;padding:4px 8px}
 <div id=hdr>loading…</div>
 <div class=row id=tabs></div>
 <div class="tab on" id=tab-operate>
-<canvas id=wf width=1200 height=180></canvas>
+<canvas id=wf width=1024 height=220 title="Waterfall 0-3000 Hz, newest on top. Click to set TX df"></canvas>
+<div style="display:flex;justify-content:space-between;color:#8498a5;font-size:12px;padding:0 2px"><span>0</span><span>500</span><span>1000</span><span>1500</span><span>2000</span><span>2500</span><span>3000 Hz</span></div>
 <button onclick="copyText(document.getElementById('list').innerText,this)">Copy decodes</button><div id=list></div>
 <div class=row>
 <button id=txbtn onclick="cmd('tx')">Enable TX</button>
@@ -2625,6 +2756,14 @@ PSK Reporter spotting (FT8/FT4 decodes uploaded as receiver call/grid)</label>
 </div>
 <script>
 let S=null,selCall="",radioDirty=0,pttDirty=0,wlDirty=0;
+// Login token (only if a non-default web password is set): sessionStorage +
+// X-RD-Auth, so the page works inside /multi tiles where iframe cookies
+// don't stick. No token needed with the default password (login off).
+try{const _k=new URLSearchParams(location.search).get('k');
+ if(_k)sessionStorage.setItem('rd_k',_k);
+ const _tok=sessionStorage.getItem('rd_k')||'',_fetch=window.fetch.bind(window);
+ if(_tok)window.fetch=(u,o)=>{o=o||{};o.headers=Object.assign({},o.headers,{'X-RD-Auth':_tok});return _fetch(u,o)};
+}catch(e){}
 const $=id=>document.getElementById(id);
 async function copyText(t,btn){try{await navigator.clipboard.writeText(t)}
  catch(e){let ta=document.createElement('textarea');ta.value=t;document.body.appendChild(ta);
@@ -2697,7 +2836,7 @@ function render(s){S=s;
    audio_device:[['','Auto (USB codec)']].concat([...(s.audio?.capture||[]),...(s.audio?.playback||[])].map(d=>[d.device,d.device+' '+d.name])),
    capture_offset_s:[-2,-1.5,-1,-0.5,0,0.5,1,1.5,2],last_df:[500,800,1000,1298,1500,1800,2000,2400],
    last_band:[['','(from radio)']].concat(s.bands),last_mode:[['','(from radio)']].concat(s.modes)};
-  const LABEL={call:'Callsign',grid:'Grid',operator:'Operator',rig_name:'Rig name (multi)',lat:'Latitude (0=from grid)',lon:'Longitude (0=from grid)',aprs_comment:'APRS comment',aprs_freq:'APRS frequency',my_sig:'My SIG (POTA etc)',my_sig_info:'My SIG info',civ_addr:'Icom CI-V address',audio_device:'Audio device (legacy/shared)',capture_offset_s:'FT8 capture offset (s)',tx_level:'TX level %',watchdog_min:'TX watchdog (min)',alc_target:'ALC target',key_wpm:'CW key WPM',ftcw_wpm:'FT-CW WPM',directed_cq:'Directed CQ',decoder_cmd:'Decoder command (blank=jt9)',last_band:'Band (saved/restored)',last_mode:'Mode (saved/restored)',last_freq:'Frequency Hz (saved/restored)',last_df:'TX df Hz (saved/restored)',log_host:'Network log host',log_port:'Network log port',log_proto:'Network log protocol',qrz_user:'QRZ user',qrz_pass:'QRZ password',kiss_port:'KISS TNC TCP port',gps_port:'GPS serial port',web_password:'Web password (blank=keep)'};
+  const LABEL={call:'Callsign',grid:'Grid',operator:'Operator',rig_name:'Rig name (multi)',lat:'Latitude (0=from grid)',lon:'Longitude (0=from grid)',aprs_comment:'APRS comment',aprs_freq:'APRS frequency',my_sig:'My SIG (POTA etc)',my_sig_info:'My SIG info',civ_addr:'Icom CI-V address',audio_device:'Audio device (legacy/shared)',capture_offset_s:'FT8 capture offset (s)',tx_level:'TX level %',watchdog_min:'TX watchdog (min)',alc_target:'ALC target',key_wpm:'CW key WPM',ftcw_wpm:'FT-CW WPM',directed_cq:'Directed CQ',decoder_cmd:'Decoder command (blank=jt9)',last_band:'Band (saved/restored)',last_mode:'Mode (saved/restored)',last_freq:'Frequency Hz (saved/restored)',last_df:'TX df Hz (saved/restored)',log_host:'Network log host',log_port:'Network log port',log_proto:'Network log protocol',qrz_user:'QRZ user',qrz_pass:'QRZ password',kiss_port:'KISS TNC TCP port',gps_port:'GPS serial port',web_password:'Web password (blank=keep; rigdeck=login off)'};
   const optHtml=(k,cur)=>{let opts=SETOPTS[k].map(o=>Array.isArray(o)?o:[o,o]);
    if(!opts.some(o=>String(o[0])==String(cur)))opts.push([cur,cur+' (current)']);
    return `<select id=set_${k}>`+opts.map(o=>`<option value="${o[0]}"${String(o[0])==String(cur)?' selected':''}>${o[1]}</option>`).join('')+'</select>'};
@@ -2731,17 +2870,22 @@ function render(s){S=s;
 }
 function pick(el){let m=el.textContent.match(/\b([A-Z0-9]{1,2}\d[A-Z0-9/]{1,})\b/);selCall=m?m[1]:'';
  document.querySelectorAll('#list div').forEach(d=>d.style.background='');el.style.background='#2a6a9a'}
+// RigDeck waterfall: 0-3000 Hz left-to-right, newest row on top scrolling
+// down, colors black->blue->cyan->yellow->white (web/index.html color()).
+function wfColor(v){const s=[[0,0,0],[10,20,110],[20,150,190],[240,220,60],[255,255,255]],
+ t=Math.max(0,Math.min(.999,v))*4,i=t|0,f=t-i;
+ return `rgb(${s[i].map((c,k)=>Math.round(c+(s[i+1][k]-c)*f)).join(',')})`}
 async function drawSpec(){let r=await (await fetch('/api/spec')).json();let c=$('wf'),x=c.getContext('2d');
- x.fillStyle='#081018';x.fillRect(0,0,c.width,c.height);
- let rows=(r.rows&&r.rows.length)?r.rows:[r.row],rh=180/rows.length;
+ x.fillStyle='#000';x.fillRect(0,0,c.width,c.height);
+ let rows=((r.rows&&r.rows.length)?r.rows:[r.row]).slice().reverse(),rh=c.height/110;
  rows.forEach((row,j)=>{let w=c.width/row.length;row.forEach((v,i)=>{
-  x.fillStyle=v<0.15?`rgb(0,${Math.floor(v*300)},${Math.floor(40+v*400)})`:
-   v<0.45?`rgb(0,${Math.floor(80+v*300)},255)`:
-   v<0.75?`rgb(${Math.floor((v-0.45)*700)},255,${Math.floor(255-(v-0.45)*700)})`:
-   `rgb(255,${Math.floor(255-(v-0.75)*800)},0)`;
-  x.fillRect(i*w,j*rh,w+1,rh+1)})});
- x.fillStyle='red';x.fillRect(r.df/3000*c.width,0,2,180)}
-$('wf').onclick=e=>{let r=e.target.getBoundingClientRect();cmd('df',{df:Math.round((e.clientX-r.left)/r.width*3000)})};
+  x.fillStyle=wfColor(v);x.fillRect(i*w,j*rh,w+1,rh+1)})});
+ // TX marker: red bar at top, signal width (50 Hz FT8 / 83 Hz FT4), like RigDeck
+ let bw=(S&&S.mode=='FT4'?83:50)/3000*c.width;
+ x.fillStyle='#ff5b5b';x.fillRect(r.df/3000*c.width,0,Math.max(2,bw),4)}
+$('wf').onclick=e=>{let r=e.target.getBoundingClientRect();
+ let hz=Math.round((e.clientX-r.left)/r.width*3000/10)*10;
+ if(hz>=200&&hz<=2900)cmd('df',{df:hz})};
 async function refresh(){render(await (await fetch('/api/state')).json())}
 async function logManual(){let r=await post('/api/log_manual',{call:lcall.value,mhz:lmhz.value,mode:lmode.value,
  rst_sent:lrsts.value,rst_rcvd:lrstr.value,name:lname.value,grid:lgrid.value,comment:lcomment.value});
@@ -2820,13 +2964,16 @@ def selftest():
     assert kiss_decode(kiss_encode(fr))[0]==fr
     assert parse_nmea("$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*6A")["lat"]>48
     assert len(tone_wav(morse="CQ"))>1000
-    # waterfall from capture wav: 1500 Hz tone peaks near bin 48, silence flat
+    # waterfall RigDeck-matched: 256 bins 0-3kHz, 4 rows/s, quartile floor,
+    # 35dB range; 1500 Hz tone peaks at bin 128, noise near black, silence flat
     import random as _rnd; _r=_rnd.Random(1)
     _tone=samples_wav([0.5*math.sin(2*math.pi*1500*i/12000)+_r.uniform(-0.02,0.02) for i in range(12000*4)])
-    _rows=spectrum_rows_from_wav(_tone); assert len(_rows)==24 and len(_rows[0])==96
-    _peak=max(range(96),key=lambda i:_rows[-1][i]); assert 45<=_peak<=51,_peak
-    assert _rows[-1][_peak]>0.7 and _rows[-1][5]<0.35,_rows[-1]
-    _sil=spectrum_rows_from_wav(samples_wav([0.0]*48000)); assert max(max(r) for r in _sil)<=0.02
+    _rows=spectrum_rows_from_wav(_tone); assert len(_rows)>=12 and len(_rows[0])==256,_rows and len(_rows[0])
+    _peak=max(range(256),key=lambda i:_rows[-1][i]); assert 125<=_peak<=131,_peak
+    assert _rows[-1][_peak]>0.7 and _rows[-1][10]<0.2,_rows[-1][10]
+    assert wf_normalize([1.0]*256)==[round(4/70,3)]*256  # floor = near black
+    _sil=spectrum_rows_from_wav(samples_wav([0.0]*48000)); assert max(max(r) for r in _sil)==0.0
+    assert "wfColor" in HTML and "3000 Hz" in HTML and "reverse()" in HTML
     # fake radios over pty: kenwood + yaesu + civ
     import pty
     def fake(handler):
@@ -2885,17 +3032,36 @@ def selftest():
     srv=ThreadingHTTPServer(("127.0.0.1",0),make_handler(e))
     threading.Thread(target=srv.serve_forever,daemon=True).start()
     base=f"http://127.0.0.1:{srv.server_address[1]}"
-    # web login: default password rigdeck, unauthenticated blocked
-    login_page=ur.urlopen(base+"/").read().decode()
-    assert "RigDeck Login" in login_page and "password" in login_page.lower(), login_page[:200]
-    try:
-        ur.urlopen(base+"/api/state"); raise AssertionError("auth not enforced")
-    except Exception as ex:
-        assert "401" in str(ex), ex
+    # web login: OFF with default password rigdeck (like RigDeck) — root,
+    # /multi, health/peers all open, no prompt in tiles. A changed password
+    # turns login on; cookie, k= and X-RD-Auth token all accepted.
+    assert not auth_required(e)
+    assert "RigDeck Web" in ur.urlopen(base+"/").read().decode()
+    assert "RigDeck stations" in ur.urlopen(base+"/multi").read().decode()
+    assert json.load(ur.urlopen(base+"/api/health"))["call"]=="AC9HP"
+    assert "me" in json.load(ur.urlopen(base+"/api/peers"))
     req=ur.Request(base+"/api/login",data=json.dumps({"password":"rigdeck"}).encode(),
                    headers={"Content-Type":"application/json"})
     resp=ur.urlopen(req); cookie=resp.headers.get("Set-Cookie","").split(";")[0]
     assert cookie.startswith("rigdeck_session=")
+    _tok=json.loads(resp.read() or b"{}").get("k") if False else session_token(e)
+    e.settings["web_password_hash"]=pw_hash("hunter2x")
+    assert auth_required(e)
+    assert "RigDeck Login" in ur.urlopen(base+"/").read().decode()
+    assert "RigDeck stations" in ur.urlopen(base+"/multi").read().decode()  # multi never prompts
+    assert json.load(ur.urlopen(base+"/api/health"))["call"]=="AC9HP"
+    try:
+        ur.urlopen(base+"/api/state"); raise AssertionError("auth not enforced")
+    except Exception as ex:
+        assert "401" in str(ex), ex
+    req=ur.Request(base+"/api/login",data=json.dumps({"password":"hunter2x"}).encode(),
+                   headers={"Content-Type":"application/json"})
+    resp=ur.urlopen(req); cookie=resp.headers.get("Set-Cookie","").split(";")[0]
+    _tok=json.load(resp)["k"]; assert _tok==session_token(e)
+    assert json.load(ur.urlopen(base+f"/api/state?k={_tok}"))["freq"]==14074000
+    assert json.load(ur.urlopen(ur.Request(base+"/api/state",headers={"X-RD-Auth":_tok})))["freq"]==14074000
+    e.settings["web_password_hash"]=DEFAULT_PW_HASH  # back to login-off default
+    assert not auth_required(e)
     def get(path):
         return ur.urlopen(ur.Request(base+path,headers={"Cookie":cookie}))
     html=get("/").read().decode()
@@ -3095,11 +3261,22 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
     health=json.load(ur.urlopen(base+"/api/health")); assert health["call"]=="AC9HP" and "txon" in health
     peers=json.load(ur.urlopen(base+"/api/peers")); assert "me" in peers and "peers" in peers
     assert "RigDeck stations" in ur.urlopen(base+"/multi").read().decode()
-    req=ur.Request(base+"/api/wl?op=add&call=AC9HP",data=b"K3LR,20m,FT8,20261228\nW1AW,40m,CW,20261227\n",
+    # Pi as master speaks exact RigDeck: ERR when not master / wrong call,
+    # add -> "OK <new> <total>", since -> "OK <epoch> <lastSeq>" + numbered
+    req=ur.Request(base+"/api/wl?call=AC9HP&op=add",data=b"K3LR,20m,FT8,20261228\n",
                    headers={"Content-Type":"text/plain"})
-    assert b"OK" in ur.urlopen(req).read()
-    since=ur.urlopen(base+f"/api/wl?op=since&call=AC9HP&epoch={e.worked_list.epoch}&seq=0").read().decode()
+    assert ur.urlopen(req).read().decode().startswith("ERR this RigDeck is not the master")
+    e.settings["wl_role"]="master"
+    req=ur.Request(base+"/api/wl?call=W1AW&op=add",data=b"K3LR,20m,FT8,20261228\n",
+                   headers={"Content-Type":"text/plain"})
+    assert "master keeps the list of AC9HP, not W1AW" in ur.urlopen(req).read().decode()
+    req=ur.Request(base+"/api/wl?call=AC9HP&op=add",data=b"K3LR,20m,FT8,20261228\nW1AW,40m,CW,20261227\n",
+                   headers={"Content-Type":"text/plain"})
+    _add=ur.urlopen(req).read().decode(); assert re.fullmatch(r"OK 2 \d+\n",_add),_add
+    since=ur.urlopen(base+f"/api/wl?call=AC9HP&op=since&epoch={e.worked_list.epoch}&seq=0&max=3000").read().decode()
+    assert since.startswith(f"OK {e.worked_list.epoch} {e.worked_list.seq}\n"),since[:80]
     assert "K3LR,20m,FT8" in since and e.worked("K3LR","20m")
+    e.settings["wl_role"]="standalone"
     assert "K3LR" in ur.urlopen(base+"/api/wl?op=csv").read().decode()
     req=ur.Request(base+"/api/cmd",data=b"c=halt",headers={"Content-Type":"application/x-www-form-urlencoded"})
     assert json.load(ur.urlopen(req))["ok"]
@@ -3177,13 +3354,54 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
     assert '<select id=rbaud' in html and 'SETOPTS' in html and "log_proto:[['udp-adif'" in html
     assert 'last_band:' in html and 'last_mode:' in html and 'gps_port:' in html
     assert wl_role_norm("off")=="standalone" and wl_role_norm("bogus")=="standalone"
-    _srv2=ThreadingHTTPServer(("127.0.0.1",0),make_handler(e))
+    # copy sync vs mock RigDeck master variants (exact worklist.cpp replies)
+    _mock={"mode":"ok","epoch":424242,"entries":[(1,"N8IE","40m","FT8",20261220),
+            (2,"W0EB","40m","FT8",20261221),(3,"KB9BVN","20m","CW",20261222)],"added":[]}
+    class _Master(BaseHTTPRequestHandler):
+        def log_message(self,*x): pass
+        def _t(self,s):
+            b=s.encode(); self.send_response(200)
+            self.send_header("Content-Type","text/plain"); self.send_header("Content-Length",str(len(b)))
+            self.end_headers(); self.wfile.write(b)
+        def do_GET(self):
+            q=parse_qs(urlparse(self.path).query)
+            if _mock["mode"]=="err": return self._t("ERR this RigDeck is not the master of a worked-before list\n")
+            if _mock["mode"]=="call": return self._t("ERR the master keeps the list of AC9HP, not W1AW\n")
+            if _mock["mode"]=="garbage": return self._t("<html><title>Login</title>password</html>")
+            seq=int((q.get("seq") or [0])[0]); ep=int((q.get("epoch") or [0])[0])
+            rows=[r for r in _mock["entries"] if r[0]>seq]
+            if _mock["mode"]=="legacy":
+                return self._t(f"#RIGDECK-WORKED {_mock['epoch']} AC9HP\n"+
+                               "".join(f"{n},{c},{b},{m},{d}\n" for n,c,b,m,d in rows))
+            page=rows[:2]  # force paging: lastSeq ahead of first page
+            return self._t(f"OK {_mock['epoch']} {_mock['entries'][-1][0]}\n"+
+                           "".join(f"{n},{c},{b},{m},{d}\n" for n,c,b,m,d in page))
+        def do_POST(self):
+            body=self.rfile.read(int(self.headers.get("Content-Length",0))).decode()
+            _mock["added"].append(body)
+            if _mock["mode"] in ("err","call","garbage"):
+                return self._t("ERR this RigDeck is not the master of a worked-before list\n"
+                               if _mock["mode"]=="err" else
+                               "ERR the master keeps the list of AC9HP, not W1AW\n"
+                               if _mock["mode"]=="call" else "<html>Login</html>")
+            return self._t("OK 0 3\n")
+    _srv2=ThreadingHTTPServer(("127.0.0.1",0),_Master)
     threading.Thread(target=_srv2.serve_forever,daemon=True).start()
     _r=post("/api/settings",{"wl_role":"copy","wl_master":f"127.0.0.1:{_srv2.server_address[1]}"})
     assert _r["worked"]["role"]=="copy" and json.load(open(a.settings))["wl_role"]=="copy"
     _r=post("/api/wl_sync",{}); assert _r["ok"] and "synced" in _r["result"], _r
-    _st=json.load(get("/api/state")); assert _st["worked"]["role"]=="copy" and _st["worked"]["n"]>=2
-    assert "last_sync" in _st["worked"] and "summary" in _st["worked"]
+    assert e.worked_list.worked("N8IE","40m","FT8") and e.worked_list.worked("KB9BVN","20m","CW")  # paged all 3
+    assert e.worked_list.epoch==424242 and e.worked_list.seq==3
+    assert any("Worked-before master since reply: 'OK 424242 3" in l for l in e.activity),e.activity[-5:]
+    _st=json.load(get("/api/state")); assert _st["worked"]["role"]=="copy" and _st["worked"]["n"]>=3
+    assert "last_sync" in _st["worked"] and "summary" in _st["worked"] and _st["worked"]["last_reply"]
+    for _mode,_frag in (("err","not the master"),("call","keeps the list of AC9HP"),
+                        ("garbage","not understood")):
+        _mock["mode"]=_mode
+        _r=post("/api/wl_sync",{}); assert not _r["ok"] and _frag in _r["result"],(_mode,_r)
+    assert any("master add reply:" in l and "Login" in l for l in e.activity),e.activity[-5:]
+    _mock["mode"]="legacy"; _mock["epoch"]=515151
+    _r=post("/api/wl_sync",{}); assert _r["ok"] and e.worked_list.epoch==515151,_r  # legacy Pi master
     _srv2.server_close()
     post("/api/settings",{"wl_role":"standalone","wl_master":""})
     assert json.load(get("/api/state"))["worked"]["role"]=="standalone"
