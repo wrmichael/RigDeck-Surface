@@ -125,7 +125,7 @@ class Serial:
     def __init__(self, port, baud):
         self.port, self.baud, self.fd = port, baud, None
         self.lock = threading.Lock()
-    def open(self, rts=False):
+    def open(self, rts=False, dtr=False):
         import termios
         self.fd = os.open(self.port, os.O_RDWR|os.O_NOCTTY|os.O_NONBLOCK)
         a = termios.tcgetattr(self.fd)
@@ -139,7 +139,7 @@ class Serial:
         termios.tcsetattr(self.fd, termios.TCSANOW, a)
         try: termios.tcflush(self.fd, termios.TCIOFLUSH)
         except Exception: pass
-        if rts: self.set_line("rts", True)
+        self.set_line("rts", bool(rts)); self.set_line("dtr", bool(dtr))
         return self
     def close(self):
         if self.fd is not None:
@@ -211,40 +211,46 @@ class Radio:
             if not found:
                 self.status = f"DEMO (no answer on {self.port})"; self.diag.append(self.status); return False
             self.family, self.baud, self.addr, self.name = found
-        # TS-2000 (and Kenwood generally): if default baud gets no answer, try the
-        # other menu bauds before giving up. Explicit user baud is tried first.
+        # TS-2000 (and Kenwood generally): if default baud gets no answer, try
+        # other menu bauds and RTS/DTR combos (CT-63 etc cables differ).
         bauds = [self.baud]
         if self.family in ("ts2000","kenwood") and not self.explicit_baud:
             bauds += [b for b in (9600,57600,38400,19200,4800) if b != self.baud]
+        combos = [(True,False),(True,True),(False,True),(False,False)] \
+            if self.family=="ts2000" else [(False,False)]
         for baud in bauds:
             self.baud = baud
-            try:
-                self.ser = Serial(self.port, baud).open(rts=(self.family=="ts2000"))
-            except Exception as e:
-                self.diag.append(f"{self.port} @{baud}: open failed {e}"); continue
-            self.demo = False
-            hz = self.query_freq()
-            self.diag.append(f"{self.port} @{baud} RTS={'on' if self.family=='ts2000' else 'off'} "
-                             f"FA; -> {hz if hz else 'no answer'}")
-            if hz:
-                self.freq = hz
-                self.status = f"{self.name} on {self.port} @{baud}"
-                return True
-            self.ser.close(); self.ser = None; self.demo = True
+            for rts,dtr in (combos if baud==bauds[0] else combos[:1]):
+                try:
+                    self.ser = Serial(self.port, baud).open(rts=rts,dtr=dtr)
+                except Exception as e:
+                    self.diag.append(f"{self.port} @{baud}: open failed {e}"); continue
+                self.demo = False
+                hz = self.query_freq()
+                self.diag.append(f"{self.port} @{baud} RTS={'on' if rts else 'off'} DTR={'on' if dtr else 'off'} "
+                                 f"FA;/IF; -> {hz if hz else 'no answer'}")
+                if hz:
+                    self.freq = hz
+                    self.status = f"{self.name} on {self.port} @{baud}"
+                    return True
+                self.ser.close(); self.ser = None; self.demo = True
         self.status = (f"DEMO (no answer on {self.port}; tried "
-                       f"{'/'.join(str(b) for b in bauds)}"
-                       f"{', RTS on' if self.family=='ts2000' else ''})")
-        self.diag.append(self.status + " — check CAT cable, radio menu baud, port selection")
+                       f"{'/'.join(str(b) for b in bauds)}, RTS/DTR combos)")
+        self.diag.append(self.status)
+        if self.family=="ts2000":
+            self.diag.append("TS-2000/CT-63 check: DB9 seated, menu 56 baud=9600 (power-cycle radio "
+                             "after changing), CAT cable is DB9 RS-232 (CT-63), not ACC2/audio lead")
         return False
     def probe(self, port):
         """Query-only probes: Kenwood/QMX FA;, Yaesu ID;, CI-V freq read.
         RTS asserted: TS-2000 will not answer CAT without RTS handshake."""
         for baud in (38400, 9600, 57600, 19200, 115200, 4800):
+         for rts,dtr in ([(True,False),(True,True),(False,True)] if baud==9600 else [(True,False)]):
             try:
-                s = Serial(port, baud).open(rts=True)
+                s = Serial(port, baud).open(rts=rts,dtr=dtr)
                 try:
                     s.write("ID;"); r = s.read_until(b";", 0.35).decode(errors="ignore")
-                    self.diag.append(f"probe {port} @{baud} ID; -> {r.strip()!r}")
+                    self.diag.append(f"probe {port} @{baud} RTS={int(rts)} DTR={int(dtr)} ID; -> {r.strip()!r}")
                     if r.startswith("ID019"): return ("ts2000", baud, None, "Kenwood TS-2000")
                     if re.match(r"ID\d{4};", r): return ("yaesu", baud, None, f"Yaesu (ID {r[2:6]})")
                     if r.startswith("ID017"): return ("kenwood", baud, None, "Elecraft")
@@ -357,6 +363,8 @@ class Radio:
                 if m: return int(m.group(1))
             else:
                 m = re.search(r"FA(\d{11})", self._ascii("FA"))
+                if m: return int(m.group(1))
+                m = re.search(r"IF(\d{11})", self._ascii("IF"))
                 if m: return int(m.group(1))
         except Exception: pass
         return None
@@ -784,6 +792,38 @@ def capture_wav(seconds=13,device=""):
         raise RuntimeError(f"arecord -D {dev} ({label}) failed: "+
                            p.stderr.decode(errors="ignore")[:300])
     return p.stdout
+def wav_trim(data, seconds):
+    """Drop first `seconds` of a WAV (capture lead-in before slot boundary)."""
+    if seconds<=0: return data
+    with wave.open(io.BytesIO(data)) as w:
+        rate,ch,sw=w.getframerate(),w.getnchannels(),w.getsampwidth()
+        frames=w.readframes(w.getnframes())
+    drop=int(rate*seconds)*ch*sw
+    buf=io.BytesIO()
+    with wave.open(buf,"wb") as w:
+        w.setnchannels(ch); w.setsampwidth(sw); w.setframerate(rate)
+        w.writeframes(frames[drop:])
+    return buf.getvalue()
+def capture_wav_aligned(mode="FT8",device="",lead=2.0,offset=0.0):
+    """Capture starting `lead`s before next slot boundary, trim lead-in so
+    sample 0 = boundary (corrects arecord startup latency / DT offset).
+    Returns (wav, boundary_epoch, start_error_s)."""
+    period=7.5 if mode=="FT4" else 15.0
+    dur=6.0 if mode=="FT4" else 13.0
+    boundary=math.ceil((time.time()+0.2)/period)*period
+    wait=(boundary-lead)-time.time()
+    if wait>0: time.sleep(wait)
+    t0=time.time()
+    wav=capture_wav(int(lead+dur),device)
+    start_err=t0-(boundary-lead)
+    return wav_trim(wav,lead-start_err+offset), boundary, start_err
+def dt_median(lines):
+    dts=[]
+    for l in lines:
+        m=re.match(r"\d{6}\s+[+-]?\d+\s+([+-]?[0-9.]+)\s",l.strip())
+        if m: dts.append(float(m.group(1)))
+    if not dts: return None
+    dts.sort(); return dts[len(dts)//2]
 def jt9_decode_wav(data,mode="FT8"):
     exe=shutil.which("jt9")
     if not exe: raise RuntimeError("jt9 not installed (firstboot installs wsjtx)")
@@ -897,7 +937,7 @@ DEFAULT_SETTINGS = {
  "watchdog_min":6,"tx_level":50,"directed_cq":"","ftcw_wpm":40,"key_wpm":20,
  "aprs_freq":144390000,"aprs_comment":"RigDeck Web","lat":0,"lon":0,
  "log_host":"","log_port":2237,"log_proto":"udp-adif","decoder_cmd":"",
- "gps_port":"","kiss_port":0,"rig_name":"RigDeck Pi","wl_role":"off","wl_master":"","qrz_user":"","qrz_pass":"","alc_target":120,"audio_device":"","audio_in":"","audio_out":"",
+ "gps_port":"","kiss_port":0,"rig_name":"RigDeck Pi","wl_role":"off","wl_master":"","qrz_user":"","qrz_pass":"","alc_target":120,"audio_device":"","audio_in":"","audio_out":"","capture_offset_s":0,
  "web_password_hash":"7b21ae9de782889c5bb23d46925f4cbe88e4cfee90601dfd9670b1d3bb2250f9",
  "macros":[["CQ","CQ {MYCALL} {GRID}"],["His call","{CALL} {MYCALL}"],["Report","{CALL} {RST} {RST}"],
            ["TU 73","TU 73 {MYCALL}"],["My call","{MYCALL}"],["AGN?","AGN? {MYCALL}"]],
@@ -1077,7 +1117,7 @@ class Engine:
         self.aprs_stations={}; self.packet_log=[]; self.gps=None; self.update_status=""
         self.bbs=BBS(os.path.join(os.path.dirname(os.path.abspath(args.log)),"rigdeck-bbs.json"))
         self.conn={"state":"disconnected","peer":"","ns":0,"nr":0}
-        self.psk_rx=""; self._decoding=False
+        self.psk_rx=""; self._decoding=False; self.dt_median=None
         self.version_commit=self._read_commit()
         self.spec_row=waterfall_row()
         self.peers=Peers(self); self.worked_list=WorkedList(self)
@@ -1152,24 +1192,32 @@ class Engine:
     def decode_cycle(self):
         # Real decode needs audio, not CAT: SignaLink + dead CAT still decodes.
         self.resolve_audio()
-        if (self.radio.mode in ("FT8","FT4") and self.audio_in
-                and shutil.which("jt9") and not self._decoding):
+        real=(self.radio.mode in ("FT8","FT4") and self.audio_in
+              and shutil.which("jt9"))
+        if real:
+            if self._decoding: return  # never interleave DEMO while jt9 busy
             self._decoding=True
             def run():
                 try:
-                    # Align capture to slot boundary (FT8 :00/:15/:30/:45 UTC,
-                    # FT4 every 7.5s); arbitrary start loses most decodes.
-                    delay=next_slot_delay(self.radio.mode)
                     ts=time_sync_status()
                     if not ts["synced"]:
                         self.note("WARNING: "+ts["warning"])
-                    time.sleep(delay)
-                    wav=capture_wav(13 if self.radio.mode=="FT8" else 6,self.audio_in)
+                    wav,boundary,start_err=capture_wav_aligned(
+                        self.radio.mode,self.audio_in,
+                        offset=float(self.settings.get("capture_offset_s",0) or 0))
                     lines=jt9_decode_wav(wav,self.radio.mode)
-                    with self.lock: self.decodes=(self.decodes+lines)[-200:]
-                    self.note(f"jt9 decoded {len(lines)} (slot-aligned, audio {self.audio_in}, "
+                    with self.lock:
+                        # first real decodes purge any DEMO lines
+                        self.decodes=[l for l in self.decodes if "[DEMO]" not in l]
+                        self.decodes=(self.decodes+lines)[-200:]
+                    dt=dt_median(lines)
+                    self.dt_median=dt
+                    self.note(f"jt9 decoded {len(lines)} (slot-aligned capture, audio {self.audio_in}, "
+                              f"DT median {dt if dt is None else round(dt,2)}, start err {start_err:.2f}s, "
                               f"clock {'synced' if ts['synced'] else 'NOT synced'}"
-                              f"{'' if ts['offset_s'] is None else f", offset {ts['offset_s']:.3f}s"})")
+                              f"{'' if ts['offset_s'] is None else f", NTP offset {ts['offset_s']:.3f}s"})")
+                    if dt is not None and abs(dt)>0.7:
+                        self.note(f"DT offset {dt:.1f}s: check NTP sync; adjust Settings capture_offset_s if clock is synced")
                 except Exception as e: self.note(f"jt9 decode failed: {e}")
                 finally: self._decoding=False
             threading.Thread(target=run,daemon=True).start(); return
@@ -1283,7 +1331,7 @@ class Engine:
           "settings":_redact(self.settings),"bbs":self.bbs.msgs[-50:],"conn":self.conn,"psk_rx":self.psk_rx,"radios":[{"id":r[0],"name":r[1],"family":r[2],"baud":r[3],"note":r[5]} for r in RADIOS],
           "ports":Radio.find_ports(),"bands":[b[0] for b in ALL_BANDS],"modes":ALL_MODES,
           "radio_diag":self.radio.diag,"ptt_method":self.radio.ptt_method,
-          "time_sync":time_sync_status(),
+          "time_sync":time_sync_status(),"dt_median":self.dt_median,
           "audio":{"in":self.audio_in,"in_label":self.audio_in_label,
                    "out":self.audio_out,"out_label":self.audio_out_label,
                    "capture":list_audio_devices("capture"),
@@ -1892,7 +1940,7 @@ function render(s){S=s;
  $('macros').innerHTML=(s.settings.macros||[]).map(m=>`<button onclick="sendMacro('${m[1].replace(/'/g,"")}')">${m[0]}</button>`).join('');
  if(!$('rsel').options.length){$('rsel').innerHTML=s.radios.map(r=>`<option value="${r.id}">${r.name} — ${r.note}</option>`).join('');
   $('rsel').value=s.settings.radio||'auto';
-  $('setform').innerHTML=['call','grid','operator','my_sig','my_sig_info','directed_cq','watchdog_min','tx_level','ftcw_wpm','key_wpm','aprs_freq','log_host','log_port','log_proto','decoder_cmd','gps_port','kiss_port','qrz_user','qrz_pass','alc_target','web_password']
+  $('setform').innerHTML=['call','grid','operator','my_sig','my_sig_info','directed_cq','watchdog_min','tx_level','ftcw_wpm','key_wpm','aprs_freq','log_host','log_port','log_proto','decoder_cmd','gps_port','kiss_port','qrz_user','qrz_pass','alc_target','capture_offset_s','web_password']
    .map(k=>`<label>${k} <input id=set_${k} value="${(s.settings[k]??'').toString().replace(/"/g,'&quot;')}"></label>`).join('<br>');}
  $('rstat').textContent=s.radio_status;
  let fill=(id,opts,val)=>{let el=$(id),cur=el.value;
@@ -2175,6 +2223,13 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
     assert "Copy decodes/activity" in html and "Copy log" in html and "copyText" in html
     assert "time_sync" in json.load(get("/api/state"))
     assert "time" in [l["name"] for l in json.load(get("/api/logs"))["logs"]]
+    # DT parse + wav trim + no-DEMO-interleave guard
+    assert dt_median(["012122 -18 -2.0 1970 ~ CQ DL7ABC EN61",
+                      "012122 -7 -1.9 1130 ~ CQ G4XYZ EM78"])==-1.9
+    assert dt_median(["no decodes"]) is None
+    trimmed=wav_trim(tone_wav(1000,3),1.0)
+    assert abs(len(trimmed)-len(tone_wav(1000,2)))<200
+    assert "capture_offset_s" in DEFAULT_SETTINGS
     # shared DB with tkinter Log schema
     assert Log(a.log).count()==2
     # update from mock source

@@ -216,6 +216,10 @@ checked 2026-12-28; tkinter/VNC GUI aligned too, shared DB + settings):
   `ssh pi@rigdeck.local journalctl -u rigdeck-web -n 500 --no-pager`.
 - **FT8/FT4 decode**: firstboot installs `wsjtx` (jt9/ft8code); with a real
   radio the web worker captures ALSA audio and runs `jt9 -8/-4`.
+- **Decode timing**: capture starts 2s before slot boundary and trims lead-in
+  (sample 0 = boundary), DT median logged; DEMO decodes suppressed/purged
+  once real audio decode is available. TS-2000 CAT tries RTS/DTR combos and
+  FA;/IF; (CT-63 check in diagnostics).
 - **Time sync**: systemd-timesyncd enabled in image/firstboot/Update install
   (pool.ntp.org), header/Settings/Logs show sync + offset, ⚠ warning if not
   synced. FT8/FT4 capture is aligned to slot boundaries (:00/:15/:30/:45).
