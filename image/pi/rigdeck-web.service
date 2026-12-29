@@ -7,7 +7,9 @@ Wants=network.target
 User=pi
 WorkingDirectory=/opt/rigdeck
 AmbientCapabilities=CAP_NET_BIND_SERVICE
-CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+# No CapabilityBoundingSet: restricting it to CAP_NET_BIND_SERVICE breaks sudo
+# (unable to change to root gid / audit plugin) used by Update/journal.
+NoNewPrivileges=no
 ExecStart=/usr/bin/python3 /opt/rigdeck/rigdeck_web.py --port 80 --fallback-port 8080 --log /home/pi/rigdeck-log.db --settings /home/pi/.rigdeck-web.json
 Restart=on-failure
 RestartSec=3

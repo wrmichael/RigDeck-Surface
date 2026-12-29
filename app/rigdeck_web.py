@@ -1113,7 +1113,7 @@ class Engine:
         self.bbs=BBS(os.path.join(os.path.dirname(os.path.abspath(args.log)),"rigdeck-bbs.json"))
         self.conn={"state":"disconnected","peer":"","ns":0,"nr":0}
         self.psk_rx=""; self._decoding=False; self.dt_median=None
-        self.version_commit=self._read_commit()
+        self.version_commit=self._read_commit(); self.bound_ports=[]
         self.spec_row=[0.02]*96
         self.peers=Peers(self); self.worked_list=WorkedList(self)
         threading.Thread(target=self._worker,daemon=True).start()
@@ -1331,7 +1331,7 @@ class Engine:
           "output":list(reversed(self.output[-120:])),"qso":self.qso,
           "settings":_redact(self.settings),"bbs":self.bbs.msgs[-50:],"conn":self.conn,"psk_rx":self.psk_rx,"radios":[{"id":r[0],"name":r[1],"family":r[2],"baud":r[3],"note":r[5]} for r in RADIOS],
           "ports":Radio.find_ports(),"bands":[b[0] for b in ALL_BANDS],"modes":ALL_MODES,
-          "radio_diag":self.radio.diag,"ptt_method":self.radio.ptt_method,
+          "radio_diag":self.radio.diag,"ptt_method":self.radio.ptt_method,"bound_ports":self.bound_ports,
           "time_sync":time_sync_status(),"dt_median":self.dt_median,
           "audio":{"in":self.audio_in,"in_label":self.audio_in_label,
                    "out":self.audio_out,"out_label":self.audio_out_label,
@@ -1398,23 +1398,44 @@ def do_update(engine, base=None, restart=True):
         # only sudo-allow rigdeck-setclock.sh, which delegates install-service;
         # new sudoers also allows the installer directly. Failure is non-fatal:
         # web still restarts on fallback :8080.
-        install_msg=""
+        install_msg=""; install_err=""
         for cmd in (["sudo","-n",os.path.join(appdir,"rigdeck-install-service.sh")],
                     ["sudo","-n",os.path.join(appdir,"rigdeck-setclock.sh"),"install-service"]):
             try:
                 pr=subprocess.run(cmd,capture_output=True,text=True,timeout=30)
                 if pr.returncode==0:
-                    install_msg="; service installed (port 80)"; break
-                install_msg=f"; service install failed ({(pr.stderr or pr.stdout).strip()[:200]}), :8080 fallback"
+                    install_msg="; service installed (port 80)"; install_err=""; break
+                install_err=(pr.stderr or pr.stdout).strip()[:300]
             except Exception as e:
-                install_msg=f"; service install failed ({e}), :8080 fallback"
+                install_err=str(e)[:300]
+        if install_err:
+            # Old unit's CapabilityBoundingSet=CAP_NET_BIND_SERVICE breaks sudo
+            # (unable to change to root gid / audit plugin). Staged unit is
+            # installed as root at next boot by rigdeck-wifi-setup. If port 80
+            # is already bound this is NOT a failure and not :8080-only.
+            if 80 in getattr(engine,"bound_ports",[]):
+                install_msg=(f"; service install deferred to next reboot "
+                             f"(sudo blocked: {install_err}); port 80 already active")
+            else:
+                install_msg=f"; service install deferred to next reboot ({install_err}), :8080 until then"
+            engine.note("Update service install deferred: "+install_err)
         msg = f"Updated {len(staged)} files from {base}" + (f" @ {commit}" if commit else "") + f"; backup {backup}" + install_msg
         engine.update_status = msg; engine.note(msg)
         if restart:
+            restarted=False
             for svc in ("rigdeck-web","rigdeck-gui"):
-                subprocess.Popen(["sudo","-n","systemctl","restart",svc],
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            msg += "; restarting rigdeck-web/gui (page will reload)"
+                try:
+                    pr=subprocess.run(["sudo","-n","systemctl","restart",svc],
+                                      capture_output=True,text=True,timeout=15)
+                    restarted = restarted or pr.returncode==0
+                except Exception: pass
+            if restarted:
+                msg += "; restarting rigdeck-web/gui (page will reload)"
+            else:
+                # sudo blocked by old unit bounding set: exit nonzero,
+                # systemd Restart=on-failure relaunches with new code.
+                msg += "; restarting via service restart-on-failure (page will reload)"
+                threading.Timer(2.0, lambda: os._exit(1)).start()
         return {"ok":True,"message":msg,"commit":commit,"files":[s[0] for s in staged]}
     except Exception as e:
         msg = f"Update failed, current version kept: {e}"
@@ -1638,7 +1659,10 @@ def make_handler(engine):
                 if b.get("web_password"): e.settings["web_password_hash"]=pw_hash(b["web_password"])
                 for k,v in b.items():
                     if k in DEFAULT_SETTINGS and k!="web_password_hash": e.settings[k]=v
-                e.save_settings(); e.resolve_audio(note=True); e.note("Settings saved")
+                if b.get("ptt_method") in ("cat","vox","rts","dtr"):
+                    e.settings["ptt_method"]=b["ptt_method"]; e.radio.ptt_method=b["ptt_method"]
+                e.save_settings(); e.resolve_audio(note=True)
+                e.note(f"Settings saved (ptt={e.settings.get('ptt_method')})")
                 return {"ok":True,"settings":e.settings}
             if path=="/api/radio_connect":
                 try:
@@ -1647,7 +1671,7 @@ def make_handler(engine):
                 e.settings["radio"]=b.get("radio","auto"); e.settings["port"]=b.get("port","")
                 # blank baud = radio default (clears stale explicit baud)
                 e.settings["baud"]=int(b["baud"]) if str(b.get("baud","")).strip() else 0
-                if b.get("ptt_method"): e.settings["ptt_method"]=b["ptt_method"]
+                if b.get("ptt_method") in ("cat","vox","rts","dtr"): e.settings["ptt_method"]=b["ptt_method"]
                 for k in ("audio_in","audio_out"):
                     if k in b: e.settings[k]=b[k] or ""
                 e.save_settings(); e.resolve_audio(note=True)
@@ -1659,7 +1683,7 @@ def make_handler(engine):
                 except Exception as ex: e.radio.status=f"NO RADIO (connect failed: {ex})"
                 e.decoder.demo=False
                 for d in e.radio.diag: e.note(f"CAT {d}")
-                e.note(f"Radio: {e.radio.status}; audio in {e.audio_in or 'NONE'} ({e.audio_in_label})")
+                e.note(f"Radio: {e.radio.status}; ptt={e.radio.ptt_method}; audio in {e.audio_in or 'NONE'} ({e.audio_in_label})")
                 return {"ok":ok,"status":e.radio.status,"diag":e.radio.diag,
                         "audio":{"in":e.audio_in,"in_label":e.audio_in_label,
                                  "out":e.audio_out,"out_label":e.audio_out_label}}
@@ -1871,13 +1895,13 @@ table{border-collapse:collapse} td,th{border:1px solid #3a5a7a;padding:4px 8px}
 <p>Played with browser audio. Send practice: type below, hear it back.</p>
 <input id=trsend placeholder="Text to hear"><button onclick="playMorse(trsend.value)">Play text</button></div>
 <div class=tab id=tab-radio><h3>Radio / control head</h3>
-<select id=rsel></select>
-<label>Port <select id=rport></select></label>
-<label>Baud <input id=rbaud placeholder="blank=default (TS-2000: 9600)" size=22></label>
-<label>PTT <select id=rptt><option value=cat>CAT</option><option value=vox>VOX (SignaLink)</option>
+<select id=rsel onchange="radioDirty=1"></select>
+<label>Port <select id=rport onchange="radioDirty=1"></select></label>
+<label>Baud <input id=rbaud onchange="radioDirty=1" placeholder="blank=default (TS-2000: 9600)" size=22></label>
+<label>PTT <select id=rptt onchange="radioDirty=1;post('/api/settings',{ptt_method:this.value})"><option value=cat>CAT</option><option value=vox>VOX (SignaLink)</option>
 <option value=rts>RTS</option><option value=dtr>DTR</option></select></label><br>
-<label>Audio In <select id=rain></select></label>
-<label>Audio Out <select id=raout></select></label>
+<label>Audio In <select id=rain onchange="radioDirty=1"></select></label>
+<label>Audio Out <select id=raout onchange="radioDirty=1"></select></label>
 <button onclick="connectRadio()">Connect</button><span id=rstat></span>
 <pre id=rdiag style="white-space:pre-wrap;background:#0c141c;padding:6px"></pre>
 <div><input id=freqin placeholder="14.250 or 14250"><button onclick="setFreq()">Set freq</button>
@@ -1910,7 +1934,7 @@ ssh pi@rigdeck.local journalctl -u rigdeck-web -n 500 --no-pager</pre></div>
 <button onclick="gpsClock()">Set Pi clock from GPS</button><h3>Space weather</h3><button onclick="fetch('/api/spacewx').then(r=>r.text()).then(t=>wx.textContent=t)">Fetch</button><pre id=wx></pre>
 </div>
 <script>
-let S=null,selCall="";
+let S=null,selCall="",radioDirty=0;
 const $=id=>document.getElementById(id);
 async function copyText(t,btn){try{await navigator.clipboard.writeText(t)}
  catch(e){let ta=document.createElement('textarea');ta.value=t;document.body.appendChild(ta);
@@ -1950,10 +1974,10 @@ function render(s){S=s;
  let fill=(id,opts,val)=>{let el=$(id),cur=el.value;
    el.innerHTML=opts.map(o=>`<option value="${o[0]}">${o[1]}</option>`).join('');
    el.value=[...el.options].some(o=>o.value==(val??cur))?(val??cur):el.options[0]?.value};
- fill('rport',[['','Auto-detect port']].concat(s.ports.map(p=>[p,p])),s.settings.port||'');
- fill('rain',[['','Auto (USB codec)']].concat((s.audio?.capture||[]).map(d=>[d.device,d.device+' '+d.name])),s.settings.audio_in||'');
- fill('raout',[['','Auto (USB codec)']].concat((s.audio?.playback||[]).map(d=>[d.device,d.device+' '+d.name])),s.settings.audio_out||'');
- $('rptt').value=s.settings.ptt_method||'cat';
+ fill('rport',[['','Auto-detect port']].concat(s.ports.map(p=>[p,p])),radioDirty?undefined:(s.settings.port||''));
+ fill('rain',[['','Auto (USB codec)']].concat((s.audio?.capture||[]).map(d=>[d.device,d.device+' '+d.name])),radioDirty?undefined:(s.settings.audio_in||''));
+ fill('raout',[['','Auto (USB codec)']].concat((s.audio?.playback||[]).map(d=>[d.device,d.device+' '+d.name])),radioDirty?undefined:(s.settings.audio_out||''));
+ if(!radioDirty)$('rptt').value=s.settings.ptt_method||'cat';
  $('rdiag').textContent='Audio in: '+(s.audio?.in||'NONE')+' '+(s.audio?.in_label||'')+
    '\nAudio out: '+(s.audio?.out||'default')+' '+(s.audio?.out_label||'')+
    '\n'+(s.radio_diag||[]).join('\n');
@@ -1979,7 +2003,7 @@ async function loadLog(){let rows=await (await fetch('/api/log')).json();
  <td><button onclick="post('/api/log_delete',{id:${r.id}}).then(loadLog)">Delete</button></td></tr>`).join('')+'</table>'}
 async function connectRadio(){let r=await post('/api/radio_connect',{radio:rsel.value,port:rport.value,
  baud:rbaud.value,ptt_method:rptt.value,audio_in:rain.value,audio_out:raout.value});
- $('rstat').textContent=r.status;$('rdiag').textContent=(r.diag||[]).join('\n');refresh()}
+ radioDirty=0;$('rstat').textContent=r.status;$('rdiag').textContent=(r.diag||[]).join('\n');refresh()}
 function setFreq(){let v=parseFloat(freqin.value);cmd('freq',{mhz:v>1000?v/1000:v})}
 function stepFreq(d){cmd('freq',{mhz:(S.freq+d)/1e6})}
 async function saveSettings(){let b={};document.querySelectorAll('[id^=set_]').forEach(i=>{let k=i.id.slice(4);
@@ -2237,6 +2261,17 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
     assert not any("DEBUG-ONLY-TEST" in l for l in st["output"]), st["output"][:5]
     assert any("DEBUG-ONLY-TEST" in l for l in st["diagnostics"])
     assert "DEBUG-ONLY-TEST" in collect_log(e,"diagnostics")
+    # PTT VOX persists/applies via settings without Connect; refresh must not clobber
+    assert "radioDirty" in html and "ptt_method:this.value" in html
+    r=post("/api/settings",{"ptt_method":"vox"})
+    assert r["settings"]["ptt_method"]=="vox" and e.radio.ptt_method=="vox"
+    assert json.load(open(a.settings))["ptt_method"]=="vox"
+    st=json.load(get("/api/state")); assert st["ptt_method"]=="vox" and "bound_ports" in st
+    # update install deferred (sudo blocked) is not failure when port 80 active
+    assert "port 80 already active" in open(__file__).read()
+    _unit=open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+        "../image/pi/rigdeck-web.service")).read()
+    assert not any(l.startswith("CapabilityBoundingSet=") for l in _unit.splitlines())
     assert "s.output" in html and "$('list').scrollTop=0" in html
     assert "time_sync" in json.load(get("/api/state"))
     assert "time" in [l["name"] for l in json.load(get("/api/logs"))["logs"]]
@@ -2298,6 +2333,7 @@ if __name__=="__main__":
     ea=Args(); ea.__dict__.update(a.__dict__); ea.port=a.port_serial
     engine=Engine(ea)
     bound=bind_servers(engine,a.bind,(a.port,a.fallback_port))
+    engine.bound_ports=[port for port,srv,err in bound if srv]
     for port,srv,err in bound:
         if srv:
             threading.Thread(target=srv.serve_forever,daemon=True).start()

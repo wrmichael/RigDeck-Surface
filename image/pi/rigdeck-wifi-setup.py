@@ -305,8 +305,38 @@ class Handler(BaseHTTPRequestHandler):
         if try_connect(ssid, password):
             threading.Thread(target=self.server.shutdown, daemon=True).start()
 
+def sync_service_files():
+    """Root boot-sync of staged web unit/sudoers (Update button stages them in
+    /opt/rigdeck). Needed because old unit CapabilityBoundingSet broke sudo,
+    so Update could not self-install; this service runs as root every boot,
+    before rigdeck-web (After=rigdeck-wifi-setup). Idempotent."""
+    import shutil
+    pairs=[("/opt/rigdeck/rigdeck-web.service","/etc/systemd/system/rigdeck-web.service",0o644),
+           ("/opt/rigdeck/rigdeck-sudoers","/etc/sudoers.d/rigdeck-update",0o440)]
+    changed=False
+    for src,dst,mode in pairs:
+        try:
+            data=open(src,"rb").read()
+            if dst.endswith(".service") and b"CAP_NET_BIND_SERVICE" not in data: continue
+            try: cur=open(dst,"rb").read()
+            except OSError: cur=b""
+            if data!=cur:
+                if dst.endswith("rigdeck-update"):
+                    rc,out=run("visudo","-cf",src,timeout=10)
+                    if rc!=0: log("sudoers staged invalid, not installing:",out.strip()[:200]); continue
+                tmp=dst+".new"
+                with open(tmp,"wb") as f: f.write(data)
+                os.chmod(tmp,mode); os.replace(tmp,dst); changed=True
+                log("installed staged",dst)
+        except Exception as e:
+            log("service sync",src,"failed:",e)
+    if changed:
+        run("systemctl","daemon-reload",timeout=20)
+        log("daemon-reload after service sync")
+
 def main():
     log("=== rigdeck-wifi-setup v3 starting ===")
+    sync_service_files()
     for i in range(60):
         rc, _out = nmcli("general", "status", timeout=10)
         if rc == 0:
