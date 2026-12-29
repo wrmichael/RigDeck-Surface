@@ -2514,7 +2514,8 @@ class Engine:
         if self._settings_note: self.activity.append(self._settings_note)
         if getattr(self,"_grid_migrated",False):
             self.activity.append("Grid migrated EM78 -> EM69 (old wrong default); CQ/PSK Reporter now EM69")
-        self.output=[]  # Operate feed ONLY: decodes + QSO lines, newest first in UI.
+        self.output=[]  # Operate feed ONLY: received decodes + sent messages, newest first.
+        # System/logging/debug lines go to activity (Logs/Diag); banner shows TX/QSO.
         self._output_at=0; self._decode_total=0; self._last_decode_at=0; self._last_decode_count=0
         # activity = diagnostics/debug (CAT, audio, jt9 stats, peers, errors);
         # shown in Logs/Diagnostics tab, never on Operate.
@@ -2579,7 +2580,7 @@ class Engine:
         r=self.radio; before=r.mode_warning
         ok=r.ensure_usb(reason,mode=mode or (self.qso or {}).get("mode"))
         if r.mode_warning and r.mode_warning!=before:
-            self.note(r.mode_warning,operate=True)
+            self.note(r.mode_warning)
         elif ok and before and not r.mode_warning:
             self.note(f"Radio mode verified USB (MD2) for {r.mode} ({reason})")
         return ok
@@ -2647,13 +2648,15 @@ class Engine:
         self.band=band_for_freq(self.radio.freq)
         self.persist_state(force=True)
         if note: self.note(f"Band/freq from CAT: {self.band} {self.radio.freq/1e6:.6f} MHz {self.radio.mode} (saved for reboot)")
-    def note(self,msg,operate=False):
-        """Diagnostics by default (Logs/Diagnostics tab). operate=True only for
-        QSO lines the operator needs on Operate (TX message, LOGGED, timeout)."""
+    def note(self,msg,operate=False,sent=False):
+        """System/logging/debug notes -> activity (Logs/Diagnostics) only.
+        Operate list shows received messages (add_decodes / JTTY RX) plus
+        sent=True message lines (actual TX at keying). operate= is legacy
+        call-site compat and deliberately does NOT put a line on Operate."""
         with self.lock:
             self.activity.append(msg); self.activity=self.activity[-200:]
-            if operate:
-                self.output.append(msg); self.output=self.output[-300:]
+            if sent:
+                self.output=(self.output+[msg])[-300:]
                 self._output_at=time.time()
     def add_decodes(self,lines):
         if not lines: return
@@ -2816,7 +2819,7 @@ class Engine:
                             self.persist_state(force=self.band!=_old_band)
                     wd=self.settings.get("watchdog_min",6)
                     if self.tx_enabled and wd and time.time()-self.last_present>wd*60:
-                        self.tx_enabled=False; self.auto="manual"; self.qso=None; self.cancel_queued_tx("watchdog"); self.radio.ptt(False); self.note("TX watchdog: TX off, Auto CQ/hunt off (operator absent; set watchdog 0 in Settings>TX to disable)",operate=True)
+                        self.tx_enabled=False; self.auto="manual"; self.qso=None; self.cancel_queued_tx("watchdog"); self.radio.ptt(False); self.note("TX watchdog: TX off, Auto CQ/hunt off (operator absent; set watchdog 0 in Settings>TX to disable)")
                 if self.radio.mode in FT_MODES:
                     # Slot-scheduled decode FIRST, before CAT poll/auto_tick
                     # can block the loop past the capture lead-in (a slow
@@ -3027,7 +3030,9 @@ class Engine:
                     text=jtty_message_text(frames)
                     stamp=utcnow().strftime("%H:%M:%S")
                     self.jtty_rx.append(f"{stamp} {frames[0]['freq']:.0f}Hz {text}")
-                    self.output.append(f"{stamp} JTTY {text}")
+                    with self.lock:
+                        self.output=(self.output+[f"{stamp} JTTY {text}"])[-300:]
+                        self._output_at=time.time()
                     self.note(f"JTTY RX: {text} ({len(frames)} frames)")
             except Exception as e:
                 self.note(f"JTTY RX failed: {e}")
@@ -3053,10 +3058,10 @@ class Engine:
         (Wayne: KF0VR TX after HALT/manual). A TX already on air
         finishes its slot."""
         self._tx_gen+=1; self._pending_tx_slot=None; self._pending_msg=None
-        if reason: self.note(f"Queued TX cancelled ({reason})",operate=True)
+        if reason: self.note(f"Queued TX cancelled ({reason})")
     def tx_audio(self,wav,label,slot_align=False,reserved=None,mode=None,_gen=None,_prescaled=False):
         """Key PTT (VOX=audio trips SignaLink), play on USB codec at tx_level,
-        log send-side diagnostics to Operate + Logs/Diag. Returns ok."""
+        log send-side diagnostics to Logs/Diag; sent message line to Operate. Returns ok."""
         self.resolve_audio()
         level=self.settings.get("tx_level",50)
         diag=(f"TX {label} ptt={self.radio.ptt_method} audio_out={self.audio_out or 'NONE'} "
@@ -3064,7 +3069,7 @@ class Engine:
               f"dur={wav_seconds(wav):.1f}s radio={self.radio.status} "
               f"hw_mode={self.radio.hw_mode_name or '?'}"
               f"{' MD'+self.radio.hw_mode_code if self.radio.hw_mode_code else ''}")
-        self.note(diag,operate=True); self.last_tx=diag
+        self.note(diag); self.last_tx=diag
         op_mode=mode or (self.qso or {}).get("mode") or self.radio.mode
         # CAT ensure BEFORE the slot wait: MD2+readback after the wait pushed
         # actual audio start late by its round-trip time.
@@ -3084,13 +3089,13 @@ class Engine:
             # there; loopback-verified for all three).
             wait=(target+(0.25 if op_mode=="FT2" else 0.5))-time.time()
             if wait>0.05:
-                self.note(f"TX waiting {wait:.1f}s for next {op_mode} slot {int(target)%86400}",operate=True)
+                self.note(f"TX waiting {wait:.1f}s for next {op_mode} slot {int(target)%86400}")
                 time.sleep(wait)
             if _gen is not None and _gen!=self._tx_gen:
-                self.note(f"TX superseded before slot {int(target)%86400}: {label} not sent",operate=True)
+                self.note(f"TX superseded before slot {int(target)%86400}: {label} not sent")
                 return False
         if self.radio.mode_warning:
-            self.note(self.radio.mode_warning,operate=True)
+            self.note(self.radio.mode_warning)
         with self._tx_lock:
             # Final gate inside the lock, right before keying: HALT/
             # Manual/timeout during the slot wait (or while encoding)
@@ -3098,21 +3103,23 @@ class Engine:
             if _gen is not None and (_gen!=self._tx_gen or not self.tx_enabled
                                      or not self.qso):
                 self.note(f"TX cancelled before keying: {label} not sent "
-                          f"(no active QSO/CQ or TX off)",operate=True)
+                          f"(no active QSO/CQ or TX off)")
                 return False
+            if not label.startswith(("TUNE ","AFSK1200")):
+                self.note(f"TX {label}",sent=True)  # sent message -> Operate
             self._tx_started_at=time.time()
             self._tx_active_until=self._tx_started_at+wav_seconds(wav)+1
             try:
-                self.note(self.radio.ptt(True),operate=True)
+                self.note(self.radio.ptt(True))
                 if self.radio.ptt_method!="vox": time.sleep(0.2)
                 ok,detail=play_wav(wav,self.audio_out)  # already scaled above
             finally:
                 self.note(self.radio.ptt(False)); self._tx_active_until=time.time()
         msg=f"TX {'sent' if ok else 'FAILED'}: {label} — {detail}"
-        self.note(msg,operate=True); self.last_tx=msg
+        self.note(msg); self.last_tx=msg
         if not ok:
             self.note("TX check: SignaLink PTT LED, TX knob/level, Audio Out = USB codec, "
-                      "PTT=VOX in Settings>Radio, radio mode USB (Kenwood MD2, not FSK/FSR), power/ALC",operate=True)
+                      "PTT=VOX in Settings>Radio, radio mode USB (Kenwood MD2, not FSK/FSR), power/ALC")
         return ok
     def set_auto(self,a):
         """Auto CQ/hunt button. Old code only set the flag: TX stayed
@@ -3126,8 +3133,7 @@ class Engine:
             if a=="manual" and prev=="manual" and self.qso:
                 # Manual re-click with a manual CQ/QSO running is a stop
                 # request: abandon + cancel queued TX (was: kept TXing).
-                self.note(f"Manual: abandoning {self.qso.get('call') or 'CQ'}",
-                          operate=True)
+                self.note(f"Manual: abandoning {self.qso.get('call') or 'CQ'}")
                 self.qso=None; self.cancel_queued_tx("manual")
             if a!=prev:
                 # Direct switch (Wayne: no HALT first): abandon the old
@@ -3137,18 +3143,18 @@ class Engine:
                 # A TX already on air finishes; slot parity is kept.
                 if self.qso:
                     self.note(f"Switching {prev} -> {a}: abandoning "
-                              f"{self.qso.get('call') or 'CQ'}",operate=True)
+                              f"{self.qso.get('call') or 'CQ'}")
                 self.qso=None; self.cancel_queued_tx(f"switch {prev}->{a}")
             self.auto=a
             if a=="manual":
-                self.note("Auto off (manual)",operate=True); return
+                self.note("Auto off (manual)"); return
             self.tx_enabled=True
             if a=="autocq":
-                self.note("Auto CQ ON: TX enabled, CQ next FT slot (no decode needed)",operate=True)
+                self.note("Auto CQ ON: TX enabled, CQ next FT slot (no decode needed)")
                 if not self.qso: self.start_qso(None)
-                else: self.note(f"Auto CQ ON: QSO with {self.qso.get('call') or 'CQ'} already in progress",operate=True)
+                else: self.note(f"Auto CQ ON: QSO with {self.qso.get('call') or 'CQ'} already in progress")
             else:
-                self.note("Auto hunt ON: TX enabled, waiting for a CQ decode to answer",operate=True)
+                self.note("Auto hunt ON: TX enabled, waiting for a CQ decode to answer")
     def auto_tick(self):
         """Decode-independent Auto CQ driver (worker, 1s). If decodes stop
         (capture/jt9/audio failure, black waterfall) Auto CQ still TXes and
@@ -3157,13 +3163,13 @@ class Engine:
         if not self.tx_enabled:
             if time.time()-self._auto_why_at>30:
                 self._auto_why_at=time.time()
-                self.note("Auto CQ not TX: TX disabled (Enable TX / tap Auto CQ again)",operate=True)
+                self.note("Auto CQ not TX: TX disabled (Enable TX / tap Auto CQ again)")
             return
         period=ft_period(self.radio.mode)
         if not self.qso:
             # grace after a TX slot so we don't restart inside our own TX
             if time.time()<self._tx_active_until: return
-            self.note("Auto CQ: starting CQ (no decode needed)",operate=True)
+            self.note("Auto CQ: starting CQ (no decode needed)")
             with self._auto_lock:
                 if self.auto=="autocq" and self.tx_enabled and not self.qso:
                     self.start_qso(None)
@@ -3178,7 +3184,7 @@ class Engine:
         # QSO in progress but no decode advance for >1.5 slots: repeat/timeout
         last=max(self._last_auto_step_at,self._tx_started_at)
         if last and time.time()-last>period*1.5 and time.time()>=self._tx_active_until:
-            self.note("Auto CQ: no decode advance; repeating on slot timing",operate=True)
+            self.note("Auto CQ: no decode advance; repeating on slot timing")
             with self._auto_lock:
                 if self.qso: self.advance_qso([])
             self._last_auto_step_at=time.time()
@@ -3187,7 +3193,7 @@ class Engine:
         if not self.tx_enabled:
             if self.auto in ("autocq","autohunt") and time.time()-self._auto_why_at>30:
                 self._auto_why_at=time.time()
-                self.note(f"{self.auto} not TX: TX disabled (Enable TX)",operate=True)
+                self.note(f"{self.auto} not TX: TX disabled (Enable TX)")
             return
         with self._auto_lock:
             if self.qso and self.qso.get("stage")=="sent_73" \
@@ -3225,18 +3231,26 @@ class Engine:
         # old code fell through to a 2.0s tone_wav (48044B) instead of the
         # 12.6s FT8 wav. FT8/FT4 msgs always encode as FT8/FT4.
         if not self.tx_enabled or not self.qso:
-            self.note(f"TX not queued: {msg} (no active QSO/CQ or TX off)",
-                      operate=True); return
+            self.note(f"TX not queued: {msg} (no active QSO/CQ or TX off)"); return
         op_mode=mode or (self.qso or {}).get("mode") or self.radio.mode
         if op_mode not in FT_MODES+("FT-CW",): op_mode="FT8"
-        # Same message already queued for a future slot: keep it. Tick +
-        # decode double-queueing the repeat bumped the generation and
-        # logged "TX superseded" every cycle (Wayne log).
-        if (msg==self._pending_msg and self._pending_tx_slot
-                and self._pending_tx_slot>time.time()):
+        # Same message already queued: keep it, whatever stage the TX
+        # thread is in. The slot used to be reserved inside the thread
+        # after encoding, so a decode advance + auto_tick advance a
+        # second apart both passed this check (pending slot still None),
+        # bumped the generation, and the first CQ logged "TX superseded"
+        # with the replacement waiting ~30s for the next slot -- every
+        # cycle (Wayne log, header 1c8ca40). Reserve synchronously here.
+        if msg==self._pending_msg and self._pending_gen==self._tx_gen:
             return
         self._tx_gen+=1; gen=self._tx_gen
         self._pending_msg=msg; self._pending_gen=gen
+        reserved=None
+        if op_mode in FT_MODES:
+            reserved=self._next_tx_slot(ft_period(op_mode))
+            self._pending_tx_slot=reserved
+            self._last_tx_slot=reserved
+            self._reserve_tx_slot(reserved)
         def tx():
             try:
                 if op_mode in FT_MODES:
@@ -3255,13 +3269,10 @@ class Engine:
                         if len(self._tx_wav_cache)>=8: self._tx_wav_cache.clear()
                         self._tx_wav_cache[key]=wav
                     if gen!=self._tx_gen:
-                        self.note(f"TX superseded while encoding: {msg} not sent",operate=True)
+                        self.note(f"TX superseded while encoding: {msg} not sent")
+                        if self._pending_tx_slot==reserved:
+                            self._pending_tx_slot=None
                         return
-                    period=ft_period(op_mode)
-                    reserved=self._next_tx_slot(period)
-                    self._pending_tx_slot=reserved
-                    self._last_tx_slot=reserved
-                    self._reserve_tx_slot(reserved)
                     try:
                         self.tx_audio(wav,msg,slot_align=True,reserved=reserved,
                                       mode=op_mode,_gen=gen,_prescaled=True)
@@ -3271,7 +3282,7 @@ class Engine:
                 else:
                     self.tx_audio(tone_wav(self.df,2),msg,mode=op_mode)
             except Exception as e:
-                self.note(f"TX encode FAILED: {e}",operate=True); self.last_tx=f"TX encode FAILED: {e}"
+                self.note(f"TX encode FAILED: {e}"); self.last_tx=f"TX encode FAILED: {e}"
             finally:
                 if self._pending_gen==gen: self._pending_msg=None
         threading.Thread(target=tx,daemon=True).start()
@@ -3293,9 +3304,9 @@ class Engine:
         if snr is not None: self.qso["rst_s"]=f"{max(-30,min(30,int(snr))):+03d}".replace("+0","+").replace("-0","-")
         msg=self.qso["msg"]
         if self.radio.mode=="FT-CW": msg+=f" {ftcw_check(msg)}"; self.qso["msg"]=msg
-        self.note(f"TX {msg} [df {self.df} Hz{' NO RADIO' if self.radio.demo else ''} ptt={self.radio.ptt_method}]",operate=True)
+        self.note(f"TX queued {msg} [df {self.df} Hz{' NO RADIO' if self.radio.demo else ''} ptt={self.radio.ptt_method}]")
         if self.tx_enabled: self._tx_msg(msg)
-        else: self.note("TX not sent: TX disabled (Enable TX)",operate=True)
+        else: self.note("TX not sent: TX disabled (Enable TX)")
     def work_line(self,line):
         """Manual tap-to-call: tapping a decode line starts calling that
         station at once (TX enabled, Manual mode), banner shows partner +
@@ -3304,14 +3315,14 @@ class Engine:
         t=parse_decode_target(line)
         if not t:
             self.note("Tap ignored: no callable station in that line "
-                      "(hashed <...> or not a decode)",operate=True); return False
+                      "(hashed <...> or not a decode)"); return False
         if base_call(t["call"])==base_call(self.settings.get("call")):
-            self.note(f"Tap ignored: {t['call']} is your own call",operate=True); return False
+            self.note(f"Tap ignored: {t['call']} is your own call"); return False
         with self._auto_lock:
             self.auto="manual"; self.tx_enabled=True
             self.cancel_queued_tx("manual tap-to-call")
             self.note(f"Manual call: {t['call']}{' '+t['grid'] if t['grid'] else ''} "
-                      f"-- TX enabled, calling next FT slot",operate=True)
+                      f"-- TX enabled, calling next FT slot")
             self.start_qso(t["call"],t["grid"],snr=t["snr"],rx_df=t["df"])
         return True
     def advance_qso(self,lines=None):
@@ -3353,20 +3364,20 @@ class Engine:
                 if (partner and self.qso.get("rx_df") is not None and _df is not None
                         and abs(_df-self.qso["rx_df"])<=40):
                     caller=partner; toks=[toks[0],partner]+toks[2:]
-                    self.note(f"Hashed caller <...> at {partner} df {_df}Hz -- treating as {partner}",operate=True)
+                    self.note(f"Hashed caller <...> at {partner} df {_df}Hz -- treating as {partner}")
                 else:
                     hashed_caller=True; continue
             if base_call(caller)==base_call(me): continue
             if partner and caller!=partner: continue
             if rest in ("RR73","73","RRR") and not completable:
                 self.note(f"Heard {caller} {rest} with no completed "
-                          f"exchange on this station -- not logged",operate=True)
+                          f"exchange on this station -- not logged")
                 continue  # keep scanning: a real caller may also be here
             if stage=="cq" and self.worked(caller,self.qso.get("band") or self.band):
                 # Note it, still answer: caller may need the confirmation.
                 # (Auto hunt is where worked-before selects: it skips dupes.)
                 self.note(f"Dupe caller {caller} on {self.qso.get('band') or self.band} "
-                          f"-- already worked, answering anyway",operate=True)
+                          f"-- already worked, answering anyway")
             reply=toks; reply_df=_df
             m=re.match(r"\d{6}\s+([+-]?\d+)\s",str(l).strip())
             reply_snr=m.group(1) if m else None
@@ -3375,7 +3386,7 @@ class Engine:
             partner=reply[1].strip("<>"); self.qso["call"]=partner
             if reply_df is not None: self.qso["rx_df"]=reply_df
             rest=reply[2] if len(reply)>2 else ""
-            self.note(f"RX reply from {partner}: {' '.join(reply)}",operate=True)
+            self.note(f"RX reply from {partner}: {' '.join(reply)}")
             if rest in ("RR73","73","RRR"):
                 # completable checked above: got_report + RR73/R-report sent
                 if not self.qso.get("logged"):
@@ -3386,7 +3397,7 @@ class Engine:
                                  self.qso["rst_s"],self.qso["rst_r"],
                                  self.qso.get("grid",""),
                                  when=self.qso.get("started_at"),df=self.qso.get("df"))
-                    self.note(f"LOGGED {partner}",operate=True)
+                    self.note(f"LOGGED {partner}")
                 if rest in ("RR73","RRR") and self.tx_enabled:
                     msg=f"{partner} {me} 73"
                     self.qso.update(stage="sent_73",msg=msg,repeats=0,last_rx=rest)
@@ -3428,7 +3439,7 @@ class Engine:
                 self.qso["repeats"]=self.qso.get("repeats",0)+1
                 if self.qso["repeats"]>=4:
                     self.note(f"QSO timeout: no progress with {partner} "
-                              f"(last RX {rest or '?'})",operate=True)
+                              f"(last RX {rest or '?'})")
                     self.qso=None; self.cancel_queued_tx("QSO timeout"); return
                 if self.tx_enabled and msg: self._tx_msg(msg)
                 return
@@ -3438,11 +3449,14 @@ class Engine:
             return
         if hashed_caller and not partner:
             self.note("Hashed caller <...> answering CQ (jt9 hash table "
-                      "not persistent); repeating CQ, not counting timeout",operate=True)
+                      "not persistent); repeating CQ, not counting timeout")
             if self.tx_enabled and self.qso.get("msg"): self._tx_msg(self.qso["msg"])
             return
-        if stage=="cq" and not partner:
+        if not partner:
             # CQ sentinel (call="") is not a partner: an unanswered CQ
+            # (stage normalized: a legacy/corrupt stage must not let the
+            # sentinel fall through to the partner timeout below)
+            self.qso["stage"]="cq"; stage="cq"
             # repeats cleanly until HALT / mode switch / TX watchdog.
             # Counting it toward the 4-cycle QSO timeout logged "QSO
             # timeout: no real reply from CQ", cancelled the queued CQ
@@ -3454,7 +3468,7 @@ class Engine:
             return
         self.qso["repeats"]=self.qso.get("repeats",0)+1
         if self.qso["repeats"]>=4:
-            self.note(f"QSO timeout: no real reply from {partner or 'CQ'}",operate=True)
+            self.note(f"QSO timeout: no real reply from {partner or 'CQ'}")
             self.qso=None; self.cancel_queued_tx("QSO timeout"); return
         if self.tx_enabled and self.qso.get("msg"):
             self._tx_msg(self.qso["msg"])
@@ -3936,8 +3950,8 @@ def make_handler(engine):
                     if not e.tx_enabled:
                         r.ptt(False); e.qso=None; e.auto="manual"
                         e.cancel_queued_tx("HALT TX")
-                        e.note("HALT TX: TX off, Auto CQ/hunt off",operate=True)
-                    else: e.note("TX enabled",operate=True)
+                        e.note("HALT TX: TX off, Auto CQ/hunt off")
+                    else: e.note("TX enabled")
                 elif action=="auto": e.set_auto(b.get("auto","manual"))
                 elif action=="cq":
                     e.tx_enabled=True; e.start_qso(None)
@@ -3946,22 +3960,22 @@ def make_handler(engine):
                     elif b.get("call"):
                         e.auto="manual"; e.tx_enabled=True
                         e.cancel_queued_tx("manual work")
-                        e.note(f"Manual call: {b['call']} -- TX enabled, calling next FT slot",operate=True)
+                        e.note(f"Manual call: {b['call']} -- TX enabled, calling next FT slot")
                         e.start_qso(b["call"],b.get("grid",""))
-                    else: e.note("Work: tap a decode line first",operate=True)
+                    else: e.note("Work: tap a decode line first")
                 elif action=="clear": e.decodes=[]; e.output=[]  # diagnostics kept in Logs
                 elif action=="tune":
                     e.tx_enabled=True
                     threading.Thread(target=lambda:e.tx_audio(tone_wav(e.df,5),
                         f"TUNE {e.df}Hz (watch SignaLink PTT LED + radio TX/power)"),daemon=True).start()
-                    e.note("Tune started 5s",operate=True)
+                    e.note("Tune started 5s")
                 elif action=="log_current":
                     if e.qso and e.qso.get("call"):
                         e.log_qso(e.qso["call"],e.qso.get("band") or e.band,
                                   e.qso.get("mode") or r.mode,e.qso.get("freq") or r.freq,
                                   e.qso["rst_s"],e.qso["rst_r"],e.qso.get("grid",""),
                                   when=e.qso.get("started_at"),df=e.qso.get("df"))
-                        e.note(f"LOGGED {e.qso['call']}",operate=True); e.qso=None; e.cancel_queued_tx("log current")
+                        e.note(f"LOGGED {e.qso['call']}"); e.qso=None; e.cancel_queued_tx("log current")
                 elif action=="decode_now": e.decode_cycle()
                 else: return {"ok":False,"error":f"unknown action {action}"}
                 return {"ok":True,"state":e.state()}
@@ -4095,7 +4109,7 @@ def make_handler(engine):
                 for d in e.radio.diag: e.note(f"CAT {d}")
                 e.ensure_radio_usb("radio connect")
                 e.note(f"Radio: {e.radio.status}; ptt={e.radio.ptt_method}; hw_mode={e.radio.hw_mode_name or '?'}; audio in {e.audio_in or 'NONE'} ({e.audio_in_label})")
-                if e.radio.mode_warning: e.note(e.radio.mode_warning,operate=True)
+                if e.radio.mode_warning: e.note(e.radio.mode_warning)
                 return {"ok":ok,"status":e.radio.status,"diag":e.radio.diag,
                         "audio":{"in":e.audio_in,"in_label":e.audio_in_label,
                                  "out":e.audio_out,"out_label":e.audio_out_label}}
@@ -4381,7 +4395,7 @@ frames; free text packs automatically. Log the QSO manually below.</p>
 <button onclick="packetConn('accept')">Accept (UA)</button>
 <input id=conntext placeholder="Text"><button onclick="packetConn('send')">Send I-frame</button>
 <button onclick="packetConn('disconnect')">Disconnect</button><span id=connstat></span></div>
-<div class=tab id=tab-logs data-settings-sub="logs"><h3>Logs / Diagnostics</h3><p>Debug/diagnostic messages (CAT, audio, jt9 stats, peers, errors) live here — Operate shows decodes/QSO only. Open <b>diagnostics</b> for the activity feed.</p><div><button onclick="copyAllLogs(this)">Copy All Logs</button>
+<div class=tab id=tab-logs data-settings-sub="logs"><h3>Logs / Diagnostics</h3><p>Debug/diagnostic messages (CAT, audio, jt9 stats, peers, errors) live here — Operate shows received + sent messages only; system/logging/debug lines are here. Open <b>diagnostics</b> for the activity feed.</p><div><button onclick="copyAllLogs(this)">Copy All Logs</button>
 <a href="/logs/all.txt?download=1"><button>Download All Logs</button></a>
 <button onclick="copyText(document.getElementById('logview').textContent,this)">Copy log</button></div>
 <div id=loglinks></div>
@@ -5360,14 +5374,16 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
     assert abs(next_slot_delay("FT8",1700000005.0)-5.0)<1e-6
     assert abs(next_slot_delay("FT4",1700000005.0)-5.0)<1e-6
     assert "Copy decodes</button>" in html and "Logs / Diagnostics" in html and "Copy log" in html and "copyText" in html
-    # Operate output: decodes/QSO only, newest first; debug -> diagnostics
+    # Operate output: received + sent messages ONLY, newest first; system/debug -> diagnostics
     e.note("DEBUG-ONLY-TEST jt9 decoded 99 CAT blah")
     e.add_decodes(["012200 -10 0.1 1000 ~ CQ NEWEST1 EM78"])
-    e.note("TX CQ AC9HP EM69 [df 1500 Hz]",operate=True)
+    e.note("TX CQ AC9HP EM69",sent=True)  # sent message stays on Operate
+    e.note("LOGGED NEWEST1",operate=True)  # logging/system -> diagnostics only
     st=json.load(get("/api/state"))
-    assert st["output"][0].startswith("TX CQ AC9HP"), st["output"][:3]
+    assert st["output"][0]=="TX CQ AC9HP EM69", st["output"][:3]
     assert st["output"][1].endswith("CQ NEWEST1 EM78"), st["output"][:3]
-    assert not any("DEBUG-ONLY-TEST" in l for l in st["output"]), st["output"][:5]
+    assert not any("LOGGED" in l or "DEBUG-ONLY-TEST" in l for l in st["output"]), st["output"][:5]
+    assert any("LOGGED NEWEST1" in l for l in st["diagnostics"])
     assert any("DEBUG-ONLY-TEST" in l for l in st["diagnostics"])
     assert "DEBUG-ONLY-TEST" in collect_log(e,"diagnostics")
     # PTT VOX persists/applies via settings without Connect; refresh must not clobber
@@ -5744,7 +5760,7 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
     # another AC9HP RigDeck): not logged, not adopted as partner
     e.auto_step(["000000 -10 0.1 1000 ~ AC9HP N8IE RR73"])
     assert e.log.count()==_logn and e.qso and not e.qso["call"], (e.log.count(),e.qso)
-    assert any("not logged" in l for l in e.output), e.output[-3:]
+    assert any("not logged" in l for l in e.activity) and not any("not logged" in l for l in e.output), e.activity[-3:]
     e.auto_step(["000000 -10 0.1 1000 ~ AC9HP W1AW FN31"])
     assert _tx[-1].startswith("W1AW AC9HP -"), _tx
     # Premature RR73 after grid only (no report exchange yet): still no log
@@ -5770,7 +5786,7 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
     e.auto="manual"; e.tx_enabled=False; e.qso=None; _tx.clear()
     e.set_auto("autocq")
     assert e.tx_enabled and e.qso and _tx and _tx[0].startswith("CQ AC9HP EM69"), (e.tx_enabled,e.qso,_tx)
-    assert any("Auto CQ ON" in l for l in e.output), e.output[-3:]
+    assert any("Auto CQ ON" in l for l in e.activity) and not any("Auto CQ ON" in l for l in e.output), e.activity[-3:]
     e.qso=None; _tx.clear(); e._tx_active_until=0; e.auto_tick()  # decode-independent restart
     assert e.qso and _tx and _tx[0].startswith("CQ AC9HP"), _tx
     post("/api/cmd",{"action":"tx","on":False})
@@ -5872,13 +5888,39 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
     # "QSO timeout: no real reply from CQ" + queued CQ cancelled +
     # auto_tick restart churn every ~4 cycles). Watchdog/HALT stops it.
     e.tx_enabled=True; e.auto="autocq"; e.start_qso(None); _tx.clear()
-    _outn=len(e.output)
+    _outn=len(e.activity)
     for _ in range(10): e.auto_step([])
     assert e.qso and e.qso["stage"]=="cq" and not e.qso["call"] \
         and e.qso["repeats"]==0,(e.qso,_tx)
     assert len(_tx)==10 and all(m.startswith("CQ AC9HP") for m in _tx),_tx
     assert not any("QSO timeout" in l or "Queued TX cancelled" in l
-                   for l in e.output[_outn:]),e.output[_outn:]
+                   for l in e.activity[_outn:]),e.activity[_outn:]
+    assert not any("QSO timeout" in l or "Queued TX" in l or "LOGGED" in l for l in e.output),e.output[-5:]
+    # Long Auto CQ with the REAL _tx_msg (Wayne 1c8ca40 log): decode
+    # advance + auto_tick advance re-queued the same CQ each cycle,
+    # superseding the pending one (waiting ~30s). Synchronous slot
+    # reservation + pending dedupe: 40 advances, one queued CQ, no
+    # timeout/superseded, generation/slot unchanged.
+    del e.__dict__["_tx_msg"]
+    e.tx_enabled=True; e.auto="autocq"; e.qso=None
+    e._pending_msg=None; e._pending_tx_slot=None
+    e.start_qso(None)
+    _gen,_slot=e._tx_gen,e._pending_tx_slot
+    assert e._pending_msg and e._pending_msg.startswith("CQ AC9HP") and _slot,_slot
+    _outn=len(e.activity)
+    for _ in range(40):
+        e.auto_step([]); e.auto_tick()
+    assert e.qso and e.qso["stage"]=="cq" and e.qso["repeats"]==0,e.qso
+    assert e._tx_gen==_gen and e._pending_tx_slot==_slot,(e._tx_gen,_gen)
+    assert not any("QSO timeout" in l or "superseded" in l
+                   for l in e.activity[_outn:]),e.activity[_outn:]
+    # Legacy/corrupt stage on the CQ sentinel still never times out
+    e.qso["stage"]="sent_report"; e.qso["repeats"]=3
+    e.auto_step([])
+    assert e.qso and e.qso["stage"]=="cq" and e.qso["repeats"]==0,e.qso
+    e.cancel_queued_tx("selftest"); e.qso=None; e.auto="manual"
+    e._tx_msg=lambda m:_tx.append(m)
+    e.tx_enabled=True; e.auto="autocq"; e.start_qso(None); _tx.clear()
     # ...and a late reply still adopts the partner and advances
     e.auto_step(["000000 -10 0.1 1000 ~ AC9HP W1AW FN31"])
     assert e.qso["call"]=="W1AW" and _tx[-1].startswith("W1AW AC9HP -"),_tx
