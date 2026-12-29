@@ -459,7 +459,7 @@ def parse_nmea(line):
     except Exception: return None
     return None
 def grid_to_latlon(grid):
-    g=(grid or "EM78").upper().ljust(4,"0")
+    g=(grid or "EM69").upper().ljust(4,"0")
     lon=(ord(g[0])-65)*20-180+(int(g[2])*2)+1
     lat=(ord(g[1])-65)*10-90+int(g[3])+0.5
     return lat, lon
@@ -961,7 +961,7 @@ def gps_datetime(gps):
 
 # ---------------- settings / engine ----------------
 DEFAULT_SETTINGS = {
- "call":"AC9HP","grid":"EM78","operator":"","my_sig":"","my_sig_info":"",
+ "call":"AC9HP","grid":"EM69","operator":"","my_sig":"","my_sig_info":"",
  "radio":"auto","port":"","baud":0,"civ_addr":-1,"ptt_method":"cat",
  "watchdog_min":6,"tx_level":50,"directed_cq":"","ftcw_wpm":40,"key_wpm":20,
  "aprs_freq":144390000,"aprs_comment":"RigDeck Web","lat":0,"lon":0,
@@ -971,6 +971,15 @@ DEFAULT_SETTINGS = {
  "macros":[["CQ","CQ {MYCALL} {GRID}"],["His call","{CALL} {MYCALL}"],["Report","{CALL} {RST} {RST}"],
            ["TU 73","TU 73 {MYCALL}"],["My call","{MYCALL}"],["AGN?","AGN? {MYCALL}"]],
 }
+
+def migrate_grid(settings):
+    """Wayne's grid is EM69; EM78 was the old wrong default. A saved EM78
+    (old default persisted in ~/.rigdeck-web.json) migrates to EM69 so CQ
+    text and PSK Reporter receiver locator are right without manual edit.
+    Returns True if changed. Any other saved grid is left alone."""
+    if str(settings.get("grid","")).upper()=="EM78":
+        settings["grid"]="EM69"; return True
+    return False
 
 # ---------------- RigDeck multi-station (peers / health / worked-before) ----------------
 # Compatible with RigDeck ESP32: UDP broadcast "RIGDECK1 <ip> <call> <ver> <name>" port 47731 every 30s,
@@ -1331,6 +1340,7 @@ class Engine:
         self.settings=dict(DEFAULT_SETTINGS)
         try: self.settings.update(json.load(open(self.settings_path)))
         except Exception: pass
+        self._grid_migrated=migrate_grid(self.settings)
         if self.settings.get("ptt_method") not in ("cat","vox","rts","dtr"):
             self.settings["ptt_method"]="cat"
         if args.call: self.settings["call"]=args.call
@@ -1377,6 +1387,8 @@ class Engine:
             f"Audio in {self.audio_in or 'NONE'} ({self.audio_in_label}); out {self.audio_out or 'default'} ({self.audio_out_label})"]
         self.activity += [f"CAT {d}" for d in self.radio.diag]
         self.activity.append(self._restore_note)
+        if getattr(self,"_grid_migrated",False):
+            self.activity.append("Grid migrated EM78 -> EM69 (old wrong default); CQ/PSK Reporter now EM69")
         self.output=[]  # Operate feed ONLY: decodes + QSO lines, newest first in UI.
         # activity = diagnostics/debug (CAT, audio, jt9 stats, peers, errors);
         # shown in Logs/Diagnostics tab, never on Operate.
@@ -1927,7 +1939,7 @@ def make_handler(engine):
                     try:
                         lat,lon=grid_to_latlon(grid); pts.append({"call":call,"lat":lat,"lon":lon,"grid":grid,"kind":"log"})
                     except Exception: pass
-                return self._send(200,{"points":pts,"home":grid_to_latlon(engine.settings.get("grid","EM78"))})
+                return self._send(200,{"points":pts,"home":grid_to_latlon(engine.settings.get("grid","EM69"))})
             if u.path=="/api/state": return self._send(200, engine.state())
             if u.path=="/api/spec": return self._send(200, {"row":engine.spec_row,"df":engine.df})
             if u.path=="/log.adi": return self._send(200, engine.adif(0), "text/plain")
@@ -2536,7 +2548,7 @@ def selftest():
     # engine + HTTP demo
     class A: pass
     a=A(); a.log=os.path.join(tmp,"log.db"); a.settings=os.path.join(tmp,"s.json")
-    a.call="AC9HP"; a.grid="EM78"; a.port=None; a.demo=True; a.decoder_cmd=None
+    a.call="AC9HP"; a.grid="EM69"; a.port=None; a.demo=True; a.decoder_cmd=None
     e=Engine(a)
     srv=ThreadingHTTPServer(("127.0.0.1",0),make_handler(e))
     threading.Thread(target=srv.serve_forever,daemon=True).start()
@@ -2568,7 +2580,7 @@ def selftest():
     assert post("/api/cmd",{"action":"mode","mode":"FT-CW"})["ok"]
     assert post("/api/log_manual",{"call":"W8PIG","mode":"CW","mhz":"7.030"})["ok"]
     assert "W8PIG" in get("/log.adi").read().decode()
-    assert post("/api/aprs_beacon",{})["ok"] and post("/api/macro",{"text":"CQ {MYCALL} {GRID}"})["text"]=="CQ AC9HP EM78"
+    assert post("/api/aprs_beacon",{})["ok"] and post("/api/macro",{"text":"CQ {MYCALL} {GRID}"})["text"]=="CQ AC9HP EM69"
     assert post("/api/import_adif",{"text":"<CALL:4>K3LR <BAND:3>20m <MODE:3>FT8 <FREQ:6>14.074 <EOR>"})["imported"]==1
     # logs endpoints
     logs=json.load(get("/api/logs")); assert any(l["name"]=="setup" for l in logs["logs"])
@@ -2618,7 +2630,7 @@ def selftest():
     os.chmod(os.path.join(bindir,"ft8code"),0o755)
     oldpath=os.environ.get("PATH",""); os.environ["PATH"]=bindir+":"+oldpath
     try:
-        tones=ft8_tones("CQ AC9HP EM78","FT8"); assert len(tones)==79
+        tones=ft8_tones("CQ AC9HP EM69","FT8"); assert len(tones)==79
         assert len(ft8_wav(tones,1500,"FT8"))>100000
     finally: os.environ["PATH"]=oldpath
     # USB audio auto-detect: mock arecord -l / /proc/asound/cards (SignaLink vs HDMI)
@@ -2680,7 +2692,7 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
     # Operate output: decodes/QSO only, newest first; debug -> diagnostics
     e.note("DEBUG-ONLY-TEST jt9 decoded 99 CAT blah")
     e.add_decodes(["012200 -10 0.1 1000 ~ CQ NEWEST1 EM78"])
-    e.note("TX CQ AC9HP EM78 [df 1500 Hz]",operate=True)
+    e.note("TX CQ AC9HP EM69 [df 1500 Hz]",operate=True)
     st=json.load(get("/api/state"))
     assert st["output"][0].startswith("TX CQ AC9HP"), st["output"][:3]
     assert st["output"][1].endswith("CQ NEWEST1 EM78"), st["output"][:3]
@@ -2753,6 +2765,9 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
     assert "#f6b93b" in HTML and "auto-autocq" in HTML and "txon" in HTML  # RigDeck amber active / red TX
     # PSK Reporter: decode parsing, packet encoding, mock UDP upload
     assert DEFAULT_SETTINGS["pskreporter"]==1 and e.pskreporter.enabled()
+    assert DEFAULT_SETTINGS["grid"]=="EM69" and e.settings["grid"]=="EM69"
+    _mig={"grid":"EM78"}; assert migrate_grid(_mig) and _mig["grid"]=="EM69"
+    _mig={"grid":"EN61"}; assert not migrate_grid(_mig) and _mig["grid"]=="EN61"
     assert ft_sender("CQ KJ5LDV EM13")==("KJ5LDV","EM13")
     assert ft_sender("CQ DX SP6JIU JO80")==("SP6JIU","JO80")
     assert ft_sender("HI8JCD KO4LRC RR73")==("KO4LRC","")
@@ -2761,12 +2776,12 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
     assert ft_sender("CQ W1AW/5MS")==("W1AW/5MS","")
     assert parse_ft_decode("000000 -10 0.1 1476 ~ CQ KJ5LDV EM13")["df"]==1476
     _spot={"call":"KJ5LDV","freq":7074000+1476,"snr":-10,"mode":"FT8","locator":"EM13","time":1700000000}
-    pkt=pskreporter_packet("AC9HP","EM78","RigDeck-Pi "+VERSION,[_spot],
+    pkt=pskreporter_packet("AC9HP","EM69","RigDeck-Pi "+VERSION,[_spot],
                            sequence=0,random_id=0x12345678,export_time=1700000300)
     assert pkt[:2]==b"\x00\x0a" and struct.unpack(">H",pkt[2:4])[0]==len(pkt), pkt[:16].hex()
     assert struct.unpack(">III",pkt[4:16])==(1700000300,0,0x12345678)
     assert _psk_rx_descriptor() in pkt and _psk_tx_descriptor() in pkt
-    for frag in (b"\x05AC9HP",b"\x04EM78",b"RigDeck-Pi",b"\x06KJ5LDV",b"\x03FT8",b"\x04EM13"):
+    for frag in (b"\x05AC9HP",b"\x04EM69",b"RigDeck-Pi",b"\x06KJ5LDV",b"\x03FT8",b"\x04EM13"):
         assert frag in pkt, frag
     assert struct.pack(">I",7075476) in pkt and struct.pack(">b",-10) in pkt
     assert struct.pack(">I",1700000000) in pkt and b"\x99\x92" in pkt and b"\x99\x93" in pkt
@@ -2782,7 +2797,7 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
     _pr._send=lambda data: _sent.append(data)
     _lines=["000000 -10 0.1 1476 ~ CQ KJ5LDV EM13",
             "000000 -12 0.1 1306 ~ CQ NP3XF FK68",
-            "000000 -9 0.1 1000 ~ CQ AC9HP EM78",
+            "000000 -9 0.1 1000 ~ CQ AC9HP EM69",
             "000000 -8 0.1 1476 ~ CQ KJ5LDV EM13"]
     assert _pr.add_decodes(_lines,"FT8",7074000,1700000000)==2
     assert _pr.status()["queued"]==2
@@ -2791,7 +2806,7 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
     assert b"AC9HP" in _data and b"KJ5LDV" in _data and b"NP3XF" in _data
     assert struct.unpack(">H",_data[2:4])[0]==len(_data)
     assert _pr.status()["sent"]==2 and _pr.status()["packets"]==1
-    assert any("PSK Reporter: sent 2 spots as AC9HP EM78" in l for l in e.activity)
+    assert any("PSK Reporter: sent 2 spots as AC9HP EM69" in l for l in e.activity)
     # reported callsign not re-queued within 5 min; toggle off drops queue
     assert _pr.add_decodes(_lines[:1],"FT8",7074000,1700000015)==0
     e.settings["pskreporter"]=0

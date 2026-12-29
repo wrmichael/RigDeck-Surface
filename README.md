@@ -98,7 +98,7 @@ git clone https://github.com/wrmichael/RigDeck-Surface.git
 cd RigDeck-Surface
 python3 app/rigdeck_surface.py --fullscreen
 ```
-Your call and grid for the CQ text: `--call AC9HP --grid EM78` (those are the defaults).
+Your call and grid for the CQ text: `--call AC9HP --grid EM69` (those are the defaults).
 Autostart on boot (desktop): add to `~/.config/autostart/rigdeck.desktop`:
 ```
 [Desktop Entry]
@@ -171,7 +171,7 @@ Compatibility with RigDeck / RigDeck-Surface:
 - Same SQLite log file as the tkinter GUI (`/home/pi/rigdeck-log.db` on Pi),
   same `qso` schema (web adds nullable columns the GUI ignores) — logs are
   interchangeable. Same ADIF fields/format, band/mode/frequency conventions,
-  call/grid defaults (AC9HP/EM78), demo decode line format labelled `[DEMO]`.
+  call/grid defaults (AC9HP/EM69), demo decode line format labelled `[DEMO]`.
 - CAT families from RigDeck's radio list: Icom CI-V (IC-7100/705/7300/7610/
   9700/905), Yaesu (FTX-1/FTDX10/FT-991A/FT-710/FTDX101), QRP Labs QMX/QMX+
   (Kenwood-style, MD6, TQ1/TQ0, KY macros), Kenwood/Elecraft (TS-2000 with RTS

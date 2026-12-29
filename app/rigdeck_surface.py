@@ -163,6 +163,7 @@ def gui(args):
     try: settings=json.load(open(settings_path))
     except Exception: pass
     if settings.get("call"): args.call=settings["call"]
+    if str(settings.get("grid","")).upper()=="EM78": settings["grid"]="EM69"  # old wrong default; Wayne is EM69
     if settings.get("grid"): args.grid=settings["grid"]
     ports=CAT.find_ports()
     # Web owns CAT+audiocapture when running; GUI is display/log only then.
@@ -327,7 +328,7 @@ def gui(args):
 
 if __name__=="__main__":
     ap=argparse.ArgumentParser(); ap.add_argument("--demo",action="store_true")
-    ap.add_argument("--port"); ap.add_argument("--call",default="AC9HP"); ap.add_argument("--grid",default="EM78"); ap.add_argument("--log",default=os.path.expanduser("~/rigdeck-log.db"))
+    ap.add_argument("--port"); ap.add_argument("--call",default="AC9HP"); ap.add_argument("--grid",default="EM69"); ap.add_argument("--log",default=os.path.expanduser("~/rigdeck-log.db"))
     ap.add_argument("--fullscreen",action="store_true"); ap.add_argument("--decoder-cmd")
     ap.add_argument("--screenshot"); ap.add_argument("--selftest",action="store_true")
     a=ap.parse_args()
