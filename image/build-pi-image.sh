@@ -135,6 +135,9 @@ sif /opt/rigdeck/rigdeck-sudoers mode 0100644
 rm /opt/rigdeck/rigdeck-setclock.sh
 write $HERE/pi/rigdeck-setclock.sh /opt/rigdeck/rigdeck-setclock.sh
 sif /opt/rigdeck/rigdeck-setclock.sh mode 0100755
+rm /opt/rigdeck/rigdeck-power.sh
+write $HERE/pi/rigdeck-power.sh /opt/rigdeck/rigdeck-power.sh
+sif /opt/rigdeck/rigdeck-power.sh mode 0100755
 rm /etc/sudoers.d/rigdeck-update
 write $HERE/pi/rigdeck-sudoers /etc/sudoers.d/rigdeck-update
 sif /etc/sudoers.d/rigdeck-update mode 0100440

@@ -1352,6 +1352,7 @@ UPDATE_FILES = [  # repo path -> local path relative to app dir's parent layout 
  ("image/pi/rigdeck-sudoers","rigdeck-sudoers"),
  ("image/pi/rigdeck-install-service.sh","rigdeck-install-service.sh"),
  ("image/pi/rigdeck-setclock.sh","rigdeck-setclock.sh"),
+ ("image/pi/rigdeck-power.sh","rigdeck-power.sh"),
 ]
 def do_update(engine, base=None, restart=True):
     """Fetch from GitHub main raw (or RIGDECK_UPDATE_BASE / file dir for tests).
@@ -1441,6 +1442,43 @@ def do_update(engine, base=None, restart=True):
         msg = f"Update failed, current version kept: {e}"
         engine.update_status = msg; engine.note(msg)
         return {"ok":False,"message":msg}
+
+def do_power(engine, action, confirm=False, runner=None, delay=2.0):
+    """Settings Reboot/Shutdown. Requires explicit confirm (UI confirm()
+    plus confirm:true in the POST). Halts TX, then runs the sudo power
+    helper after a short delay so the HTTP response reaches the browser.
+    Tries rigdeck-power.sh, then rigdeck-setclock.sh (the helper already
+    sudo-allowed on Pis flashed before rigdeck-power.sh existed; Update
+    replaces it with the delegating version), then systemctl directly."""
+    if action not in ("reboot","shutdown"):
+        return {"ok":False,"error":"unknown power action"}
+    if not confirm:
+        return {"ok":False,"error":"confirm required"}
+    engine.tx_enabled=False
+    try: engine.radio.ptt(False)
+    except Exception: pass
+    appdir=os.path.dirname(os.path.abspath(__file__))
+    verb="reboot" if action=="reboot" else "poweroff"
+    cmds=[["sudo","-n",os.path.join(appdir,"rigdeck-power.sh"),action],
+          ["sudo","-n",os.path.join(appdir,"rigdeck-setclock.sh"),action],
+          ["sudo","-n","systemctl",verb]]
+    def run():
+        errs=[]
+        for cmd in cmds:
+            try:
+                if runner is not None:
+                    rc=runner(cmd)
+                else:
+                    rc=subprocess.run(cmd,capture_output=True,text=True,timeout=15).returncode
+                if rc==0: return
+                errs.append(f"{cmd[-2]} {cmd[-1]} rc={rc}")
+            except Exception as ex:
+                errs.append(f"{cmd[-2]} {cmd[-1]}: {ex}")
+        engine.note(f"Power {action} failed: "+"; ".join(errs))
+    threading.Timer(delay,run).start()
+    msg=f"{action.capitalize()} in {delay:.0f}s — page will stop responding"+(" until the Pi is back (~1 min), then reload" if action=="reboot" else "; power-cycle to start again")
+    engine.note("Power: "+msg)
+    return {"ok":True,"message":msg}
 
 def bind_servers(engine, bind="0.0.0.0", ports=(80,8080)):
     """Bind primary+fallback HTTP ports. Returns [(port,server,error)] for
@@ -1687,6 +1725,8 @@ def make_handler(engine):
                 return {"ok":ok,"status":e.radio.status,"diag":e.radio.diag,
                         "audio":{"in":e.audio_in,"in_label":e.audio_in_label,
                                  "out":e.audio_out,"out_label":e.audio_out_label}}
+            if path=="/api/power":
+                return do_power(e, b.get("action",""), confirm=bool(b.get("confirm")))
             if path=="/api/update":
                 return do_update(e, restart=bool(b.get("restart",True)))
             if path=="/api/netlog_test":
@@ -1931,7 +1971,9 @@ ssh pi@rigdeck.local journalctl -u rigdeck-web -n 500 --no-pager</pre></div>
 <div class=tab id=tab-settings><h3>Settings</h3><div id=setform></div>
 <div id=timesync></div><button onclick="saveSettings()">Save settings</button>
 <button onclick="doUpdate()">Update RigDeck</button><span id=setmsg></span>
-<button onclick="gpsClock()">Set Pi clock from GPS</button><h3>Space weather</h3><button onclick="fetch('/api/spacewx').then(r=>r.text()).then(t=>wx.textContent=t)">Fetch</button><pre id=wx></pre>
+<button onclick="gpsClock()">Set Pi clock from GPS</button>
+<h3>Power</h3><button onclick="doPower('reboot')">Reboot Pi</button>
+<button onclick="doPower('shutdown')">Shutdown Pi</button><span id=powermsg></span><h3>Space weather</h3><button onclick="fetch('/api/spacewx').then(r=>r.text()).then(t=>wx.textContent=t)">Fetch</button><pre id=wx></pre>
 </div>
 <script>
 let S=null,selCall="",radioDirty=0;
@@ -1944,6 +1986,9 @@ async function post(p,b){let r=await fetch(p,{method:'POST',headers:{'Content-Ty
 async function cmd(a,extra){let r=await post('/api/cmd',Object.assign({action:a},extra||{}));if(r.state)render(r.state);else refresh()}
 function setAuto(a){cmd('auto',{auto:a})}
 function workSel(){if(selCall)cmd('work',{call:selCall});else alert('Tap a decode line first')}
+async function doPower(a){if(!confirm(a=='reboot'?'Reboot the Pi now?':'Shut down the Pi now?'))return;
+ $('powermsg').textContent='Sending '+a+'…';let r=await post('/api/power',{action:a,confirm:true});
+ $('powermsg').textContent=r.message||r.error||'';if(r.ok&&a=='reboot')setTimeout(()=>location.reload(),75000)}
 async function doUpdate(){if(!confirm('Download latest RigDeck-Surface from GitHub and restart?'))return;
  $('updstat').textContent='Updating…';let r=await post('/api/update',{});$('updstat').textContent=r.message;
  if(r.ok)setTimeout(()=>location.reload(),6000)}
@@ -2173,6 +2218,13 @@ def selftest():
     # map + ALC + GPS clock guard
     assert "points" in json.load(get("/api/map"))
     assert post("/api/alc",{})["note"]
+    # power buttons: confirm required, helper command issued (mock runner)
+    assert not post("/api/power",{"action":"reboot"})["ok"]
+    assert not do_power(e,"explode",confirm=True)["ok"]
+    ran=[]; pr=do_power(e,"reboot",confirm=True,runner=lambda c: ran.append(c) or 0,delay=0.01)
+    assert pr["ok"] and "Reboot" in pr["message"]
+    time.sleep(0.2); assert ran and ran[0][-1]=="reboot" and "rigdeck-power.sh" in ran[0][-2], ran
+    assert "Reboot Pi" in html and "Shutdown Pi" in html and "doPower" in html
     assert not post("/api/gps_clock",{})["ok"]
     # QRZ against local mock XML server (user-supplied creds only)
     class QH(BaseHTTPRequestHandler):
@@ -2314,7 +2366,7 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
     assert not bad["ok"] and "kept" in bad["message"]
     srv.server_close()
     assert "#f6b93b" in HTML and "auto-autocq" in HTML and "txon" in HTML  # RigDeck amber active / red TX
-    print("SELFTEST OK: codecs, radios pty, HTTP+login, logs, PSK31/AFSK RX roundtrip, BBS/connected, map/ALC/GPS guard, QRZ mock, FT8 tones mock-ft8code, shared DB, update failure-safe")
+    print("SELFTEST OK: codecs, radios pty, HTTP+login, logs, PSK31/AFSK RX roundtrip, BBS/connected, map/ALC/GPS guard, power buttons, QRZ mock, FT8 tones mock-ft8code, shared DB, update failure-safe")
     return 0
 
 if __name__=="__main__":
