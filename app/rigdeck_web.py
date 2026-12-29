@@ -4293,6 +4293,7 @@ canvas{width:100%;height:180px;background:#000;display:block;image-rendering:pix
 #list{background:#0c141c;height:220px;overflow:auto;font-family:monospace;font-size:14px;padding:6px;white-space:pre-wrap}
 #list div{cursor:pointer;padding:1px} #list div:hover{background:#1d3a52}
 #list div:first-child{color:#ffd75e;font-weight:bold}
+#list div.partner{background:#7a5200;color:#ffe9a8;font-weight:bold;border-left:4px solid #f6b93b}
 .row{display:flex;flex-wrap:wrap} .row button{flex:1}
 input,select,textarea{background:#0c141c;color:#cfe8ff;border:1px solid #3a5a7a;padding:8px;margin:3px;font-size:15px}
 .tab{display:none} .tab.on{display:block} h3{color:#ffd75e;margin:10px 0 4px}
@@ -4488,11 +4489,22 @@ async function copyAllLogs(btn){let t=await (await fetch('/logs/all.txt')).text(
  $('logview').textContent=t;copyText(t,btn)}
 async function jttySend(t){if(!t||!t.trim()){alert('Type a JTTY message first');return}
  let r=await post('/api/jtty_send',{text:t});if(!r.ok)alert('JTTY TX failed: '+(r.error||''));refresh()}
+function baseCall(c){let p=String(c||'').toUpperCase().replace(/[<>]/g,'').split('/').filter(Boolean);
+ let cand=p.filter(x=>/\d/.test(x)&&/[A-Z]/.test(x));
+ return cand.length?cand.sort((a,b)=>b.length-a.length)[0]:(p[0]||'')}
+function lineInvolves(l,partner){if(!partner)return false;
+ let msg=String(l),m=msg.match(/\s[~+]\s/);
+ if(m)msg=msg.slice(m.index+3);
+ else if(msg.startsWith('TX '))msg=msg.slice(3);
+ else return false;
+ let pb=baseCall(partner);
+ return msg.trim().split(/\s+/).some(t=>/[A-Z]/.test(t)&&/\d/.test(t)&&baseCall(t)===pb)}
 function render(s){S=s;
  {let lines=(s.output||[]).map(l=>String(l));
-  let sig=(s.output_at||0)+'|'+(s.decode_total||0)+'|'+lines.length+'|'+(lines[0]||'');
+  let partner=(s.qso_status&&s.qso_status.partner)||'';
+  let sig=(s.output_at||0)+'|'+(s.decode_total||0)+'|'+lines.length+'|'+(lines[0]||'')+'|'+partner;
   if(sig!==window._listSig){window._listSig=sig;
-   $('list').innerHTML=lines.length?lines.map(l=>`<div onclick="pick(this)">${l.replace(/</g,'&lt;')}</div>`).join(''):'<div>No decodes yet — waiting for RX slot</div>';
+   $('list').innerHTML=lines.length?lines.map(l=>`<div${lineInvolves(l,partner)?' class=partner':''} onclick="pick(this)">${l.replace(/</g,'&lt;')}</div>`).join(''):'<div>No decodes yet — waiting for RX slot</div>';
    $('list').scrollTop=0}}
  let jr=document.getElementById('jttyrx');
  if(jr)jr.textContent=(s.jtty_rx||[]).join('\n');
@@ -5954,6 +5966,14 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
     assert e.auto=="manual" and e.tx_enabled and e.qso["call"]=="KD4UWU" and e.qso["grid"]=="EL96"
     assert e.qso["rx_df"]==1000 and e.qso["rst_s"]=="-10" and _tx[-1]=="KD4UWU AC9HP EM69",(_tx,e.qso)
     _qs=e.qso_status(); assert _qs["headline"]=="QSO: KD4UWU EL96" and _qs["next_tx"]=="KD4UWU AC9HP EM69"
+    # Partner highlight (Wayne): every line involving the partner is
+    # classed in the list, partner is in the render signature so it
+    # persists across polls and clears when the QSO ends (partner='')
+    assert _qs["partner"]=="KD4UWU"
+    assert "div.partner" in html and "lineInvolves(l,partner)" in html
+    assert "'|'+partner" in html and "qso_status.partner" in html
+    e.qso=None; assert e.qso_status()["partner"]==""  # highlight clears
+    assert e.work_line("000000 -10 0.1 1000 ~ CQ KD4UWU EL96")
     assert not e.work_line("000000 -10 0.1 1000 ~ CQ AC9HP EM69")  # own call
     assert e.qso["call"]=="KD4UWU"  # unchanged
     assert e.work_line("000000 -13 1.4 783 ~ W5SNZ N4GPR EL96")
