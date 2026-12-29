@@ -222,6 +222,14 @@ checked 2026-12-28; tkinter/VNC GUI aligned too, shared DB + settings):
   seen via CAT poll) is saved; on reboot the saved state is restored and, if
   CAT answers, the radio's actual freq wins and band is derived from it —
   no reset to 20m.
+- **Worked-before sync** (Settings>General): role dropdown
+  standalone/master/copy + master IP field + sync status (entries, this Pi
+  IP, last sync/result). Copy syncs from the master every 30s (Sync now
+  button for immediate); master serves `/api/wl` for other RigDecks;
+  standalone is local only. Enumerated Settings/Radio fields (radio model,
+  port, baud, PTT, audio in/out, log protocol, directed CQ, watchdog, TX
+  level, WPM, APRS freq, GPS port, ALC target, band/mode defaults) are
+  dropdowns with the current value selected.
 - **PSK Reporter spotting** (default on, Settings checkbox): FT8/FT4 decodes
   uploaded as IPFIX UDP datagrams to report.pskreporter.info:4739, receiver =
   Settings call/grid, software `RigDeck-Pi`. First datagram ~20s after first

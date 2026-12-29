@@ -1042,7 +1042,7 @@ DEFAULT_SETTINGS = {
  "watchdog_min":6,"tx_level":50,"directed_cq":"","ftcw_wpm":40,"key_wpm":20,
  "aprs_freq":144390000,"aprs_comment":"RigDeck Web","lat":0,"lon":0,
  "log_host":"","log_port":2237,"log_proto":"udp-adif","decoder_cmd":"",
- "gps_port":"","kiss_port":0,"rig_name":"RigDeck Pi","wl_role":"off","wl_master":"","qrz_user":"","qrz_pass":"","alc_target":120,"audio_device":"","audio_in":"","audio_out":"","capture_offset_s":0,"pskreporter":1,"last_band":"","last_freq":0,"last_mode":"","last_df":1500,
+ "gps_port":"","kiss_port":0,"rig_name":"RigDeck Pi","wl_role":"standalone","wl_master":"","qrz_user":"","qrz_pass":"","alc_target":120,"audio_device":"","audio_in":"","audio_out":"","capture_offset_s":0,"pskreporter":1,"last_band":"","last_freq":0,"last_mode":"","last_df":1500,
  "web_password_hash":"7b21ae9de782889c5bb23d46925f4cbe88e4cfee90601dfd9670b1d3bb2250f9",
  "macros":[["CQ","CQ {MYCALL} {GRID}"],["His call","{CALL} {MYCALL}"],["Report","{CALL} {RST} {RST}"],
            ["TU 73","TU 73 {MYCALL}"],["My call","{MYCALL}"],["AGN?","AGN? {MYCALL}"]],
@@ -1123,11 +1123,16 @@ class Peers:
                     else: self.heard(peer_parse(line),addr[0])
             except Exception as ex:
                 self.e.note(f"Peers discovery paused: {ex}"); time.sleep(30)
+def wl_role_norm(v):
+    """standalone (legacy 'off') / master / copy; anything else standalone."""
+    v=str(v or "").strip().lower()
+    return v if v in ("standalone","master","copy") else "standalone"
 class WorkedList:
     """Shared worked-before list, RigDeck /api/wl compatible. File beside log DB."""
     def __init__(self,engine):
         self.e=engine; self.path=os.path.join(os.path.dirname(os.path.abspath(engine.log_path)),"rigdeck-worked.txt")
         self.epoch=int(time.time()); self.seq=0; self.entries={}; self.claims={}
+        self.last_sync_at=0; self.last_result="never synced"; self.last_error=""
         try:
             lines=open(self.path).read().splitlines()
             if lines and lines[0].startswith("#RIGDECK-WORKED"):
@@ -1181,9 +1186,28 @@ class WorkedList:
         self.claims={u:v for u,v in self.claims.items() if now-v[1]<120}
         if key: self.claims[unit or "?"]=(key,now)
         return "\n".join(f"{u} {v[0]}" for u,v in self.claims.items())+"\n"
+    def status(self):
+        role=wl_role_norm(self.e.settings.get("wl_role"))
+        return {"role":role,"master":(self.e.settings.get("wl_master") or "").strip(),
+          "n":len(self.entries),"epoch":self.epoch,"seq":self.seq,
+          "last_sync_at":self.last_sync_at,
+          "last_sync":(datetime.datetime.fromtimestamp(self.last_sync_at,datetime.timezone.utc).strftime("%H:%M:%S UTC") if self.last_sync_at else "never"),
+          "last_result":self.last_result,"last_error":self.last_error,
+          "summary":("standalone: local worked-before list only" if role=="standalone" else
+                     "master: other RigDecks copy from this Pi (set their master IP to this Pi)" if role=="master" else
+                     f"copy: syncing from master {(self.e.settings.get('wl_master') or '').strip() or '(no master IP set)'} every 30s")}
     def sync_copy(self):
         master=(self.e.settings.get("wl_master") or "").strip()
-        if self.e.settings.get("wl_role")!="copy" or not master: return "not a copy / no master"
+        if wl_role_norm(self.e.settings.get("wl_role"))!="copy" or not master:
+            self.last_result="not a copy / no master"; return self.last_result
+        try:
+            r=self._sync_copy(master)
+            self.last_sync_at=time.time(); self.last_result=r; self.last_error=""
+            return r
+        except Exception as ex:
+            self.last_sync_at=time.time(); self.last_error=str(ex)
+            self.last_result=f"sync failed: {ex}"; raise
+    def _sync_copy(self,master):
         base=master if master.startswith("http") else "http://"+master
         call=urllib.parse.quote(self.e.settings.get("call",""))
         # send own log entries, then fetch newer
@@ -1429,6 +1453,7 @@ class Engine:
             self._settings_note=(f"WARNING settings file unreadable ({ex}); backed up to "
                 f"{self.settings_path}.corrupt, defaults in use ptt=cat — re-set PTT")
         self._grid_migrated=migrate_grid(self.settings)
+        self.settings["wl_role"]=wl_role_norm(self.settings.get("wl_role"))
         if self.settings.get("ptt_method") not in ("cat","vox","rts","dtr"):
             self._settings_note+=f"; invalid ptt {self.settings.get('ptt_method')!r} reset to cat (source=startup-validation)"
             self.settings["ptt_method"]="cat"
@@ -1514,12 +1539,17 @@ class Engine:
             self.note(f"Audio in {ai or 'NONE'} ({ail}); out {ao or 'default'} ({aol})")
         return ai,ao
     def _wl_worker(self):
+        last=""
         while True:
             time.sleep(30)
+            if wl_role_norm(self.settings.get("wl_role"))!="copy": continue
             try:
                 r=self.worked_list.sync_copy()
                 if "synced" in r and " 0 new" not in r: self.note("Worked-before "+r)
-            except Exception as e: self.note(f"Worked-before sync failed: {e}")
+                last=""
+            except Exception as e:
+                if str(e)!=last: self.note(f"Worked-before sync failed: {e}")
+                last=str(e)
     def health(self):
         why=[]
         if self.radio.demo: why.append(self.radio.status)
@@ -1894,7 +1924,7 @@ class Engine:
                    "capture":list_audio_devices("capture"),
                    "playback":list_audio_devices("playback")},
           "aprs":list(self.aprs_stations.values())[-50:],"packet":self.packet_log[-50:],
-          "gps":self.gps,"peers":self.peers.peers(),"me":self.peers.me(),"worked":{"role":self.settings.get("wl_role"),"master":self.settings.get("wl_master"),"n":len(self.worked_list.entries)},"update_status":self.update_status,
+          "gps":self.gps,"peers":self.peers.peers(),"me":self.peers.me(),"worked":self.worked_list.status(),"update_status":self.update_status,
           "watchdog_left":max(0,int(self.settings.get("watchdog_min",6)*60-(time.time()-self.last_present))) if self.tx_enabled else None}
 
 # ---------------- update ----------------
@@ -2252,17 +2282,43 @@ def make_handler(engine):
                 frame=ax25_frame(e.settings["call"],b.get("to","CQ"),b.get("text",""))
                 e.packet_log.append(ax25_parse(frame))
                 return {"ok":True,"frame_hex":frame.hex(),"kiss_hex":kiss_encode(frame).hex()}
+            if path=="/api/wl_sync":
+                try: r=e.worked_list.sync_copy(); e.note("Worked-before "+r)
+                except Exception as ex: r=f"sync failed: {ex}"; e.note("Worked-before "+r)
+                return {"ok":"failed" not in r,"result":r,"worked":e.worked_list.status()}
             if path=="/api/settings":
                 if b.get("web_password"): e.settings["web_password_hash"]=pw_hash(b["web_password"])
                 for k,v in b.items():
                     if k in DEFAULT_SETTINGS and k not in ("web_password_hash","ptt_method"):
                         e.settings[k]=v
+                e.settings["wl_role"]=wl_role_norm(e.settings.get("wl_role"))
+                e.settings["wl_master"]=str(e.settings.get("wl_master") or "").strip()
+                if e.settings.get("log_proto") not in ("udp-adif","tcp-adif"):
+                    e.settings["log_proto"]="udp-adif"
                 if "ptt_method" in b:
                     e.set_ptt(b.get("ptt_method"),b.get("source") or "settings-ui")
+                # band/mode defaults dropdowns apply now (and persist)
+                if b.get("last_mode") in ALL_MODES and b["last_mode"]!=r.mode:
+                    r.set_mode(b["last_mode"])
+                if b.get("last_band") in dict(ALL_BANDS) and b["last_band"]!=e.band:
+                    e.band=b["last_band"]; freq=dict(ALL_BANDS)[e.band]
+                    if r.mode=="FT4": freq=FT4_FREQ.get(e.band,freq)
+                    elif r.mode=="FT-CW": freq=FTCW_FREQ.get(e.band,freq)
+                    elif r.mode=="PSK31": freq=PSK_FREQ.get(e.band,freq)
+                    elif r.mode in ("APRS","PKT"): freq=int(e.settings.get("aprs_freq",144390000))
+                    r.set_freq(freq)
+                if "last_band" in b or "last_mode" in b: e.persist_state(force=True)
                 e.save_settings(); e.resolve_audio(note=True)
-                e.note(f"Settings saved (ptt={e.settings.get('ptt_method')})")
+                e.note(f"Settings saved (ptt={e.settings.get('ptt_method')}, "
+                       f"wl_role={e.settings.get('wl_role')}, wl_master={e.settings.get('wl_master') or '-'})")
                 if "pskreporter" in b: e.pskreporter.on_toggle()
-                return {"ok":True,"settings":e.settings,"pskreporter":e.pskreporter.status()}
+                if ("wl_role" in b or "wl_master" in b) and e.settings["wl_role"]=="copy":
+                    def _sync():
+                        try: e.note("Worked-before "+e.worked_list.sync_copy())
+                        except Exception as ex: e.note(f"Worked-before sync failed: {ex}")
+                    threading.Thread(target=_sync,daemon=True).start()
+                return {"ok":True,"settings":e.settings,"pskreporter":e.pskreporter.status(),
+                        "worked":e.worked_list.status()}
             if path=="/api/radio_connect":
                 try:
                     if r.ser: r.ser.close()
@@ -2510,7 +2566,8 @@ table{border-collapse:collapse} td,th{border:1px solid #3a5a7a;padding:4px 8px}
 <div class=tab id=tab-radio data-settings-sub="radio"><h3>Radio / control head</h3>
 <select id=rsel onchange="radioDirty=1"></select>
 <label>Port <select id=rport onchange="radioDirty=1"></select></label>
-<label>Baud <input id=rbaud onchange="radioDirty=1" placeholder="blank=default (TS-2000: 9600)" size=22></label>
+<label>Baud <select id=rbaud onchange="radioDirty=1"><option value="">Default for radio (TS-2000: 9600)</option>
+<option>4800</option><option>9600</option><option>19200</option><option>38400</option><option>57600</option><option>115200</option></select></label>
 <label>PTT <select id=rptt onchange="pttDirty=1;post('/api/settings',{ptt_method:this.value,source:'ptt-selector'}).then(()=>{pttDirty=0;refresh()})"><option value=cat>CAT</option><option value=vox>VOX (SignaLink)</option>
 <option value=rts>RTS</option><option value=dtr>DTR</option></select></label><br>
 <label>Audio In <select id=rain onchange="radioDirty=1"></select></label>
@@ -2548,6 +2605,15 @@ ssh pi@rigdeck.local journalctl -u rigdeck-web -n 500 --no-pager</pre></div>
 <div><label><input type=checkbox id=pskrep onchange="post('/api/settings',{pskreporter:this.checked?1:0}).then(()=>refresh())">
 PSK Reporter spotting (FT8/FT4 decodes uploaded as receiver call/grid above)</label>
 <span id=pskrepstat></span></div>
+<h3>Worked-before sync (multi-station)</h3>
+<div><label>Role <select id=wlrole onchange="wlDirty=1">
+<option value=standalone>Standalone (local list only)</option>
+<option value=master>Master (other RigDecks copy from this Pi)</option>
+<option value=copy>Copy (sync from master)</option></select></label>
+<label>Master IP <input id=wlmaster size=18 placeholder="e.g. 192.168.68.94" oninput="wlDirty=1"></label>
+<button onclick="saveWl()">Save worked-before</button>
+<button onclick="syncWl()">Sync now</button><span id=wlmsg></span></div>
+<div id=wlstat></div>
 <div id=timesync></div><button onclick="saveSettings()">Save settings</button>
 <button onclick="doUpdate()">Update RigDeck</button><span id=setmsg></span>
 <button onclick="gpsClock()">Set Pi clock from GPS</button>
@@ -2555,7 +2621,7 @@ PSK Reporter spotting (FT8/FT4 decodes uploaded as receiver call/grid above)</la
 <button onclick="doPower('shutdown')">Shutdown Pi</button><span id=powermsg></span><h3>Space weather</h3><button onclick="fetch('/api/spacewx').then(r=>r.text()).then(t=>wx.textContent=t)">Fetch</button><pre id=wx></pre>
 </div>
 <script>
-let S=null,selCall="",radioDirty=0,pttDirty=0;
+let S=null,selCall="",radioDirty=0,pttDirty=0,wlDirty=0;
 const $=id=>document.getElementById(id);
 async function copyText(t,btn){try{await navigator.clipboard.writeText(t)}
  catch(e){let ta=document.createElement('textarea');ta.value=t;document.body.appendChild(ta);
@@ -2595,6 +2661,11 @@ function render(s){S=s;
  if($('pskrep')){$('pskrep').checked=!!s.pskreporter?.enabled;
   $('pskrepstat').textContent=s.pskreporter?(' queued '+s.pskreporter.queued+' sent '+s.pskreporter.sent+
    (s.pskreporter.last_error?' error: '+s.pskreporter.last_error:'')):''}
+ if($('wlstat')&&s.worked){if(!wlDirty){$('wlrole').value=s.worked.role||'standalone';
+   $('wlmaster').value=s.worked.master||''}
+  $('wlstat').textContent='Worked-before: '+s.worked.summary+' — '+s.worked.n+' entries'+
+   (s.me?.ip?' — this Pi IP '+s.me.ip:'')+' — last sync '+s.worked.last_sync+
+   ' ('+s.worked.last_result+')'+(s.worked.last_error?' error: '+s.worked.last_error:'')}
  if($('timesync'))$('timesync').textContent='Time sync: '+(s.time_sync?.synced?'NTP synced':'NOT synced')+
   ' offset='+(s.time_sync?.offset_s??'?')+'s server='+(s.time_sync?.server||'?')+' '+(s.time_sync?.warning||'');
  $('txbtn').textContent=s.tx_enabled?'HALT TX':'Enable TX';$('txbtn').className=s.tx_enabled?'txon':'';
@@ -2607,10 +2678,24 @@ function render(s){S=s;
  $('bands').innerHTML=s.bands.map(b=>`<button class="${b==s.band?'sel':''}" onclick="cmd('band',{band:'${b}'})">${b}</button>`).join('');
  $('modes').innerHTML=s.modes.map(m=>`<button class="${m==s.mode?'sel':''}" onclick="cmd('mode',{mode:'${m}'})">${m}</button>`).join('');
  $('macros').innerHTML=(s.settings.macros||[]).map(m=>`<button onclick="sendMacro('${m[1].replace(/'/g,"")}')">${m[0]}</button>`).join('');
- if(!$('rsel').options.length){$('rsel').innerHTML=s.radios.map(r=>`<option value="${r.id}">${r.name} — ${r.note}</option>`).join('');
-  $('rsel').value=s.settings.radio||'auto';
-  $('setform').innerHTML=['call','grid','operator','my_sig','my_sig_info','directed_cq','watchdog_min','tx_level','ftcw_wpm','key_wpm','aprs_freq','log_host','log_port','log_proto','decoder_cmd','gps_port','kiss_port','qrz_user','qrz_pass','alc_target','capture_offset_s','web_password']
-   .map(k=>`<label>${k} <input id=set_${k} value="${(s.settings[k]??'').toString().replace(/"/g,'&quot;')}"></label>`).join('<br>');}
+ if(!$('rsel').options.length){$('rsel').innerHTML=s.radios.map(r=>`<option value="${r.id}">${r.name} — ${r.note}</option>`).join('');}
+ if(!radioDirty){$('rsel').value=s.settings.radio||'auto';
+  $('rbaud').value=s.settings.baud?String(s.settings.baud):''}
+ if(!$('setform').innerHTML){
+  const SETOPTS={directed_cq:[['','(none)'],'DX','NA','SA','EU','AS','AF','OC','POTA','SOTA'],
+   watchdog_min:[[0,'0 (off)'],2,4,6,10,15,30],tx_level:[10,20,30,40,50,60,70,80,90,100],
+   ftcw_wpm:[10,15,20,25,30,35,40,45,50],key_wpm:[5,10,15,20,25,30,35,40],
+   aprs_freq:[[144390000,'144.390 (NA)'],[144800000,'144.800 (EU)'],[145175000,'145.175'],[144660000,'144.660'],[144930000,'144.930']],
+   log_proto:[['udp-adif','UDP ADIF'],['tcp-adif','TCP ADIF']],
+   gps_port:[['','(none)']].concat((s.ports||[]).map(p=>[p,p])),
+   alc_target:[60,80,100,120,140,160,180,200],
+   last_band:s.bands,last_mode:s.modes};
+  const optHtml=(k,cur)=>{let opts=SETOPTS[k].map(o=>Array.isArray(o)?o:[o,o]);
+   if(!opts.some(o=>String(o[0])==String(cur)))opts.push([cur,cur+' (current)']);
+   return `<select id=set_${k}>`+opts.map(o=>`<option value="${o[0]}"${String(o[0])==String(cur)?' selected':''}>${o[1]}</option>`).join('')+'</select>'};
+  $('setform').innerHTML=['call','grid','operator','rig_name','my_sig','my_sig_info','directed_cq','watchdog_min','tx_level','ftcw_wpm','key_wpm','aprs_freq','log_host','log_port','log_proto','decoder_cmd','gps_port','kiss_port','qrz_user','qrz_pass','alc_target','capture_offset_s','last_band','last_mode','web_password']
+   .map(k=>`<label>${k} ${SETOPTS[k]?optHtml(k,s.settings[k]??''):
+     `<input id=set_${k} value="${(s.settings[k]??'').toString().replace(/"/g,'&quot;')}">`}</label>`).join('<br>');}
  $('rstat').textContent=s.radio_status;
  let fill=(id,opts,val)=>{let el=$(id),cur=el.value;
    el.innerHTML=opts.map(o=>`<option value="${o[0]}">${o[1]}</option>`).join('');
@@ -2652,6 +2737,10 @@ async function connectRadio(){let r=await post('/api/radio_connect',{radio:rsel.
  radioDirty=0;pttDirty=0;$('rstat').textContent=r.status;$('rdiag').textContent=(r.diag||[]).join('\n');refresh()}
 function setFreq(){let v=parseFloat(freqin.value);cmd('freq',{mhz:v>1000?v/1000:v})}
 function stepFreq(d){cmd('freq',{mhz:(S.freq+d)/1e6})}
+async function saveWl(){let r=await post('/api/settings',{wl_role:wlrole.value,wl_master:wlmaster.value.trim()});
+ wlDirty=0;$('wlmsg').textContent='Saved: '+r.worked.role+(r.worked.master?' master '+r.worked.master:'');refresh()}
+async function syncWl(){await saveWl();let r=await post('/api/wl_sync',{});
+ $('wlmsg').textContent=r.result;refresh()}
 async function saveSettings(){let b={};document.querySelectorAll('[id^=set_]').forEach(i=>{let k=i.id.slice(4);
  b[k]=isNaN(i.value)||i.value===''||/[A-Za-z]/.test(i.value)?i.value:Number(i.value)});
  await post('/api/settings',b);$('setmsg').textContent='Saved';refresh()}
@@ -3061,6 +3150,22 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
     assert any("Restored 40m FT8 7.074000 MHz from saved settings" in l for l in _e2.activity), _e2.activity
     _e2.radio.freq=14074000; _e2.sync_from_cat()  # CAT says 20m: band follows CAT
     assert _e2.band=="20m" and json.load(open(a.settings))["last_band"]=="20m"
+    # worked-before UI + dropdown audit
+    assert 'id=wlrole' in html and 'value=standalone' in html and 'value=master' in html and 'value=copy' in html
+    assert 'id=wlmaster' in html and 'Worked-before sync' in html and 'id=wlstat' in html
+    assert '<select id=rbaud' in html and 'SETOPTS' in html and "log_proto:[['udp-adif'" in html
+    assert 'last_band:s.bands' in html and 'last_mode:s.modes' in html and 'gps_port:' in html
+    assert wl_role_norm("off")=="standalone" and wl_role_norm("bogus")=="standalone"
+    _srv2=ThreadingHTTPServer(("127.0.0.1",0),make_handler(e))
+    threading.Thread(target=_srv2.serve_forever,daemon=True).start()
+    _r=post("/api/settings",{"wl_role":"copy","wl_master":f"127.0.0.1:{_srv2.server_address[1]}"})
+    assert _r["worked"]["role"]=="copy" and json.load(open(a.settings))["wl_role"]=="copy"
+    _r=post("/api/wl_sync",{}); assert _r["ok"] and "synced" in _r["result"], _r
+    _st=json.load(get("/api/state")); assert _st["worked"]["role"]=="copy" and _st["worked"]["n"]>=2
+    assert "last_sync" in _st["worked"] and "summary" in _st["worked"]
+    _srv2.server_close()
+    post("/api/settings",{"wl_role":"standalone","wl_master":""})
+    assert json.load(get("/api/state"))["worked"]["role"]=="standalone"
     # TX path: mock aplay, level scaling, auto CQ on real-decode path, logs bundle, settings submenus
     assert "Copy All Logs" in html and "Download All Logs" in html and "/logs/all.txt?download=1" in html
     assert "SETSUB" in html and "['radio','Radio']" in html and "['logs','Logs/Diag']" in html
