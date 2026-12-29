@@ -192,6 +192,10 @@ class Radio:
         self.ser = None; self.demo = True; self.diag = []
         self.freq, self.mode, self.tx = 14074000, "FT8", False
         self.status = "NO RADIO (not connected)"; self.meter = {}
+        # Hardware mode read back via CAT (Kenwood MD;): hw_mode_code "2"=USB.
+        # TS-2000 MD9 is FSK-R (display "FSR"), NOT data: FT8 audio gets no
+        # power out. Digital modes must be MD2 (USB) on Kenwood.
+        self.hw_mode_code = ""; self.hw_mode_name = ""; self.mode_warning = ""
     @staticmethod
     def find_ports():
         return sorted(glob.glob("/dev/ttyACM*")+glob.glob("/dev/ttyUSB*")+glob.glob("/dev/serial/by-id/*"))
@@ -232,6 +236,7 @@ class Radio:
                 if hz:
                     self.freq = hz
                     self.status = f"{self.name} on {self.port} @{baud}"
+                    self.ensure_usb("connect")
                     return True
                 self.ser.close(); self.ser = None; self.demo = True
         self.status = (f"NO RADIO (CAT no answer on {self.port}; tried "
@@ -324,10 +329,72 @@ class Radio:
         elif self.family == "qmx":
             code = {"LSB":"1","USB":"2","SSB":"2","CW":"3","FT8":"6","FT4":"6","FT-CW":"6","PSK31":"6"}.get(m,"6")
             self._ascii("MD"+code)
-        else:  # kenwood/elecraft/ts2000/fx4cr
+        elif self.family == "fx4cr":
             code = {"LSB":"1","USB":"2","SSB":"2","CW":"3","FM":"4","AM":"5","RTTY":"6",
                     "FT8":"9","FT4":"9","FT-CW":"9","PSK31":"9","APRS":"4","PKT":"9","DV":"9"}.get(m,"2")
             self._ascii("MD"+code)
+        else:  # kenwood/elecraft/ts2000: MD1 LSB 2 USB 3 CW 4 FM 5 AM 6 FSK
+            # 7 CW-R 9 FSK-R. Digital audio modes are USB (MD2) -- MD9 put
+            # Wayne's TS-2000 in FSK-R ("FSR" display), no FT8 power out.
+            code = {"LSB":"1","USB":"2","SSB":"2","CW":"3","FM":"4","AM":"5","RTTY":"6",
+                    "FT8":"2","FT4":"2","FT-CW":"2","PSK31":"2","APRS":"4","PKT":"4","DV":"2"}.get(m,"2")
+            self._ascii("MD"+code)
+            if m in ("FT8","FT4","FT-CW","PSK31"):
+                self.ensure_usb(f"mode {m}")
+            else:
+                self.query_mode()
+    # Kenwood MD codes (TS-2000/480/590): 6=FSK 9=FSK-R, not data.
+    _KENWOOD_MD = {"1":"LSB","2":"USB","3":"CW","4":"FM","5":"AM","6":"FSK",
+                   "7":"CW-R","8":"TNC/PKT","9":"FSK-R"}
+    DIGITAL_USB_MODES = ("FT8","FT4","FT-CW","PSK31")
+    def query_mode(self, mode=None):
+        """Read hardware mode via CAT MD; -> code str or ''. Kenwood only
+        (other families: no readback, hw mode unknown, no warning)."""
+        if self.demo or self.family not in ("kenwood","ts2000") or not self.ser:
+            return ""
+        try:
+            m = re.search(r"MD(\d)", self._ascii("MD"))
+        except Exception:
+            m = None
+        if not m:
+            return ""
+        self.hw_mode_code = m.group(1)
+        self.hw_mode_name = self._KENWOOD_MD.get(m.group(1), f"MD{m.group(1)}")
+        self._update_mode_warning(mode)
+        return self.hw_mode_code
+    def _update_mode_warning(self, mode=None):
+        op_mode = mode or self.mode
+        if op_mode in self.DIGITAL_USB_MODES and self.hw_mode_code \
+                and self.hw_mode_code != "2":
+            self.mode_warning = (f"⚠ RADIO NOT USB: {self.name} is {self.hw_mode_name} "
+                f"(MD{self.hw_mode_code}) — {op_mode} needs USB (MD2); "
+                f"no power out in FSK/FSR")
+        elif op_mode in self.DIGITAL_USB_MODES and not self.hw_mode_code \
+                and not self.demo and self.family in ("kenwood","ts2000"):
+            self.mode_warning = (f"⚠ RADIO MODE UNVERIFIED: {self.name} did not answer "
+                f"MD; readback — {op_mode} needs USB (MD2)")
+        else:
+            self.mode_warning = ""
+        return self.mode_warning
+    def ensure_usb(self, reason="", mode=None):
+        """Digital modes on Kenwood: force USB (MD2), verify by MD; readback,
+        retry once. Returns True if verified USB (or not applicable).
+        mode = operating mode (FT8...) when radio.mode is a hardware mode
+        like USB the operator clicked while Auto CQ was running."""
+        if self.demo or self.family not in ("kenwood","ts2000"):
+            return True
+        if (mode or self.mode) not in self.DIGITAL_USB_MODES:
+            self.query_mode(); return True
+        for attempt in (1,2):
+            self._ascii("MD2")
+            code = self.query_mode(mode=mode)
+            self.diag.append(f"ensure USB ({reason or 'tx'}): MD2; readback "
+                             f"MD{code or '?'} {self.hw_mode_name or 'no answer'}")
+            if code == "2":
+                self.mode_warning = ""; return True
+        self._update_mode_warning(mode)
+        if self.mode_warning: self.diag.append(self.mode_warning)
+        return False
     def ptt(self, on):
         self.tx = bool(on)
         if self.ptt_method in ("rts","dtr") and self.ser:
@@ -371,6 +438,7 @@ class Radio:
     def poll(self):
         hz = self.query_freq()
         if hz: self.freq = hz
+        if self.family in ("kenwood","ts2000"): self.query_mode()
         return self.freq
 
 # ---------------- Morse / FT-CW / PSK31 varicode / AX.25 / APRS / KISS / NMEA ----------------
@@ -834,6 +902,9 @@ def ft8_tones(msg,mode="FT8"):
         if len(nums)>=want: return nums[:want]
     raise RuntimeError(f"ft8code did not return tones for {msg!r}: {last[:300]}")
 def ft8_wav(tones,df=1500,mode="FT8",rate=12000):
+    want=105 if mode=="FT4" else 79
+    if len(tones)!=want:
+        raise ValueError(f"{mode} needs {want} tones, got {len(tones)} — refusing short TX wav")
     dur=0.048 if mode=="FT4" else 0.16; spacing=20.833 if mode=="FT4" else 6.25
     phase=0.0; out=[]; n=int(rate*dur)
     for t in tones:
@@ -1713,9 +1784,20 @@ class Engine:
             except Exception as e:
                 if str(e)!=last: self.note(f"Worked-before sync failed: {e}")
                 last=str(e)
+    def ensure_radio_usb(self,reason="tx",mode=None):
+        """Force+verify USB (Kenwood MD2) for digital modes; warn loudly.
+        Called on connect, band/mode change, and before every TX."""
+        r=self.radio; before=r.mode_warning
+        ok=r.ensure_usb(reason,mode=mode or (self.qso or {}).get("mode"))
+        if r.mode_warning and r.mode_warning!=before:
+            self.note(r.mode_warning,operate=True)
+        elif ok and before and not r.mode_warning:
+            self.note(f"Radio mode verified USB (MD2) for {r.mode} ({reason})")
+        return ok
     def health(self):
         why=[]
         if self.radio.demo: why.append(self.radio.status)
+        if self.radio.mode_warning: why.append(self.radio.mode_warning)
         return {"ver":VERSION,"upd":"","name":self.settings.get("rig_name","RigDeck Pi"),
           "call":self.settings.get("call",""),"ok":not why,"why":", ".join(why),
           "ser":not self.radio.demo,"civ":not self.radio.demo,"aud":not self.radio.demo,
@@ -1829,6 +1911,7 @@ class Engine:
         self.activity += [f"CAT {d}" for d in radio.diag]
         if ok:
             self.note(f"CAT connected on retry: {radio.status} ptt={radio.ptt_method}")
+            self.ensure_radio_usb("CAT retry connect")
             self.sync_from_cat()
             self._cat_retry_delay=5
         else:
@@ -1954,17 +2037,20 @@ class Engine:
     def worked(self,call,band):
         r=self.log.db.execute("SELECT COUNT(*) FROM qso WHERE call=? AND band=?",(call.upper(),band)).fetchone()
         return r[0]>0 or self.worked_list.worked(call,band)
-    def tx_audio(self,wav,label,slot_align=False,reserved=None):
+    def tx_audio(self,wav,label,slot_align=False,reserved=None,mode=None):
         """Key PTT (VOX=audio trips SignaLink), play on USB codec at tx_level,
         log send-side diagnostics to Operate + Logs/Diag. Returns ok."""
         self.resolve_audio()
         level=self.settings.get("tx_level",50)
         diag=(f"TX {label} ptt={self.radio.ptt_method} audio_out={self.audio_out or 'NONE'} "
               f"({self.audio_out_label}) tx_level={level}% df={self.df}Hz "
-              f"dur={wav_seconds(wav):.1f}s radio={self.radio.status}")
+              f"dur={wav_seconds(wav):.1f}s radio={self.radio.status} "
+              f"hw_mode={self.radio.hw_mode_name or '?'}"
+              f"{' MD'+self.radio.hw_mode_code if self.radio.hw_mode_code else ''}")
         self.note(diag,operate=True); self.last_tx=diag
-        if slot_align and self.radio.mode in ("FT8","FT4"):
-            period=7.5 if self.radio.mode=="FT4" else 15.0
+        op_mode=mode or (self.qso or {}).get("mode") or self.radio.mode
+        if slot_align and op_mode in ("FT8","FT4"):
+            period=7.5 if op_mode=="FT4" else 15.0
             now=time.time()
             target=reserved if reserved and reserved>now-0.3 else math.ceil((now+0.05)/period)*period
             if target-now<=0.3 and not (reserved and reserved>now-0.3):
@@ -1973,8 +2059,11 @@ class Engine:
             self._reserve_tx_slot(target)
             wait=target-time.time()
             if wait>0.3:
-                self.note(f"TX waiting {wait:.1f}s for next {self.radio.mode} slot {int(target)%86400}",operate=True)
+                self.note(f"TX waiting {wait:.1f}s for next {op_mode} slot {int(target)%86400}",operate=True)
                 time.sleep(wait)
+        self.ensure_radio_usb("before TX",mode=op_mode)
+        if self.radio.mode_warning:
+            self.note(self.radio.mode_warning,operate=True)
         with self._tx_lock:
             self._tx_started_at=time.time()
             self._tx_active_until=self._tx_started_at+wav_seconds(wav)+1
@@ -1988,7 +2077,7 @@ class Engine:
         self.note(msg,operate=True); self.last_tx=msg
         if not ok:
             self.note("TX check: SignaLink PTT LED, TX knob/level, Audio Out = USB codec, "
-                      "PTT=VOX in Settings>Radio, radio mode USB-D/PKT, power/ALC",operate=True)
+                      "PTT=VOX in Settings>Radio, radio mode USB (Kenwood MD2, not FSK/FSR), power/ALC",operate=True)
         return ok
     def auto_step(self,lines):
         if not self.tx_enabled:
@@ -2004,20 +2093,28 @@ class Engine:
                 m=re.search(r"CQ (?:\w+ )?([A-Z0-9/]{3,})",l)
                 if m and m.group(1)!=self.settings.get("call") and not self.worked(m.group(1),self.band):
                     self.start_qso(m.group(1)); break
-    def _tx_msg(self,msg):
-        # Reserve TX slot at decision time (before ft8code encode) so an
-        # in-flight RX capture for that slot aborts immediately.
+    def _tx_msg(self,msg,mode=None):
+        # Operating mode captured at QSO start: if the operator clicked the
+        # USB hardware-mode button (radio.mode="USB") while Auto CQ ran, the
+        # old code fell through to a 2.0s tone_wav (48044B) instead of the
+        # 12.6s FT8 wav (303404B). FT8/FT4 msgs always encode as FT8/FT4.
+        op_mode=mode or (self.qso or {}).get("mode") or self.radio.mode
+        if op_mode not in ("FT8","FT4","FT-CW"): op_mode="FT8"
         reserved=None
-        if self.radio.mode in ("FT8","FT4"):
-            period=7.5 if self.radio.mode=="FT4" else 15.0
+        if op_mode in ("FT8","FT4"):
+            period=7.5 if op_mode=="FT4" else 15.0
             reserved=self._reserve_tx_slot(math.ceil((time.time()+0.05)/period)*period)
         def tx():
             try:
-                if self.radio.mode in ("FT8","FT4"):
-                    tones=ft8_tones(msg,self.radio.mode)
-                    self.tx_audio(ft8_wav(tones,self.df,self.radio.mode),msg,slot_align=True,reserved=reserved)
+                if op_mode in ("FT8","FT4"):
+                    tones=ft8_tones(msg,op_mode)
+                    wav=ft8_wav(tones,self.df,op_mode)
+                    expect=5.04 if op_mode=="FT4" else 12.64
+                    if abs(wav_seconds(wav)-expect)>0.2:
+                        raise RuntimeError(f"{op_mode} wav {wav_seconds(wav):.1f}s != {expect}s — TX aborted")
+                    self.tx_audio(wav,msg,slot_align=True,reserved=reserved,mode=op_mode)
                 else:
-                    self.tx_audio(tone_wav(self.df,2),msg)
+                    self.tx_audio(tone_wav(self.df,2),msg,mode=op_mode)
             except Exception as e:
                 self.note(f"TX encode FAILED: {e}",operate=True); self.last_tx=f"TX encode FAILED: {e}"
         threading.Thread(target=tx,daemon=True).start()
@@ -2027,7 +2124,8 @@ class Engine:
         # closing RR73/73 after that (see advance_qso): a station merely
         # heard (decode / PSK Reporter spot / RR73 to another AC9HP RigDeck)
         # must never create a logbook QSO.
-        self.qso={"call":call or "","step":0,"rst_s":"-10","rst_r":"-12","repeats":0,
+        _op=self.radio.mode if self.radio.mode in ("FT8","FT4","FT-CW") else "FT8"
+        self.qso={"call":call or "","step":0,"rst_s":"-10","rst_r":"-12","repeats":0,"mode":_op,
                   "stage":"hunt" if call else "cq","got_report":False,"grid":"",
                   "msg":(f"CQ {self.settings.get('directed_cq','')} {self.settings['call']} {self.settings['grid']}".replace("  "," ")
                          if not call else f"{call} {self.settings['call']} {self.settings['grid']}")}
@@ -2160,6 +2258,8 @@ class Engine:
           "freq_mhz":f"{self.radio.freq/1e6:.6f}","band":self.band,"mode":self.radio.mode,
           "utc":utcnow().strftime("%H:%M:%S"),"demo":False,"no_radio":self.radio.demo,"radio":self.radio.name,
           "radio_status":self.radio.status,"port":self.radio.port,"tx":self.radio.tx,
+          "radio_hw_mode":self.radio.hw_mode_name,"radio_hw_mode_code":self.radio.hw_mode_code,
+          "radio_mode_warning":self.radio.mode_warning,
           "tx_enabled":self.tx_enabled,"auto":self.auto,"df":self.df,"last_tx":self.last_tx,"log_count":self.log.count(),
           "decodes":self.decodes[-60:],"activity":self.activity[-60:],"diagnostics":self.activity[-60:],
           "output":list(reversed(self.output[-120:])),"qso":self.qso,
@@ -2475,9 +2575,9 @@ def make_handler(engine):
                     elif r.mode=="FT-CW": freq=FTCW_FREQ.get(e.band,freq)
                     elif r.mode=="PSK31": freq=PSK_FREQ.get(e.band,freq)
                     elif r.mode in ("APRS","PKT"): freq=int(e.settings.get("aprs_freq",144390000))
-                    r.set_freq(freq); e.persist_state(force=True)
-                elif action=="mode": r.set_mode(b["mode"]); e.persist_state(force=True)
-                elif action=="freq": r.set_freq(int(float(b["mhz"])*1e6)); e.band=band_for_freq(r.freq); e.persist_state(force=True)
+                    r.set_freq(freq); e.ensure_radio_usb(f"band {e.band}"); e.persist_state(force=True)
+                elif action=="mode": r.set_mode(b["mode"]); e.ensure_radio_usb(f"mode {b['mode']}"); e.persist_state(force=True)
+                elif action=="freq": r.set_freq(int(float(b["mhz"])*1e6)); e.band=band_for_freq(r.freq); e.ensure_radio_usb("freq change"); e.persist_state(force=True)
                 elif action=="df": e.df=max(0,min(3000,int(b["df"]))); e.persist_state(force=True)
                 elif action=="tx":
                     e.tx_enabled=bool(b.get("on", not e.tx_enabled))
@@ -2576,7 +2676,7 @@ def make_handler(engine):
                     elif r.mode=="FT-CW": freq=FTCW_FREQ.get(e.band,freq)
                     elif r.mode=="PSK31": freq=PSK_FREQ.get(e.band,freq)
                     elif r.mode in ("APRS","PKT"): freq=int(e.settings.get("aprs_freq",144390000))
-                    r.set_freq(freq)
+                    r.set_freq(freq); e.ensure_radio_usb("settings band/mode")
                 if "last_band" in b or "last_mode" in b: e.persist_state(force=True)
                 e.save_settings(); e.resolve_audio(note=True)
                 e.note(f"Settings saved (ptt={e.settings.get('ptt_method')}, "
@@ -2620,7 +2720,9 @@ def make_handler(engine):
                 else: e.band=band_for_freq(e.radio.freq); e.persist_state(force=True)
                 e.decoder.demo=False
                 for d in e.radio.diag: e.note(f"CAT {d}")
-                e.note(f"Radio: {e.radio.status}; ptt={e.radio.ptt_method}; audio in {e.audio_in or 'NONE'} ({e.audio_in_label})")
+                e.ensure_radio_usb("radio connect")
+                e.note(f"Radio: {e.radio.status}; ptt={e.radio.ptt_method}; hw_mode={e.radio.hw_mode_name or '?'}; audio in {e.audio_in or 'NONE'} ({e.audio_in_label})")
+                if e.radio.mode_warning: e.note(e.radio.mode_warning,operate=True)
                 return {"ok":ok,"status":e.radio.status,"diag":e.radio.diag,
                         "audio":{"in":e.audio_in,"in_label":e.audio_in_label,
                                  "out":e.audio_out,"out_label":e.audio_out_label}}
@@ -2957,6 +3059,7 @@ async function copyAllLogs(btn){let t=await (await fetch('/logs/all.txt')).text(
  $('logview').textContent=t;copyText(t,btn)}
 function render(s){S=s;
  $('hdr').textContent=`${s.freq_mhz} MHz  ${s.band}  ${s.mode}   ${s.utc} UTC   ${s.no_radio?'NO RADIO — '+s.radio_status:s.radio_status}   Log: ${s.log_count}   ${s.version}${s.commit?' @'+s.commit:''}`+
+  (s.radio_mode_warning?'   '+s.radio_mode_warning:'')+
   (s.time_sync&&!s.time_sync.synced?'   ⚠ CLOCK NOT NTP-SYNCED':'')+
   (s.time_sync&&s.time_sync.offset_s!=null?'   NTP offset '+s.time_sync.offset_s.toFixed(3)+'s':'');
  if($('pskrep')){$('pskrep').checked=!!s.pskreporter?.enabled;
@@ -3344,7 +3447,7 @@ def selftest():
     oldpath=os.environ.get("PATH",""); os.environ["PATH"]=bindir+":"+oldpath
     try:
         tones=ft8_tones("CQ AC9HP EM69","FT8"); assert len(tones)==79
-        assert len(ft8_wav(tones,1500,"FT8"))>100000
+        assert abs(wav_seconds(ft8_wav(tones,1500,"FT8"))-12.64)<0.01
     finally: os.environ["PATH"]=oldpath
     # USB audio auto-detect: mock arecord -l / /proc/asound/cards (SignaLink vs HDMI)
     mock_arecord="""**** List of CAPTURE Hardware Devices ****
@@ -3379,6 +3482,46 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
     port,stop=fake(ts2k)
     r=Radio("auto",port); assert r.connect() and r.family=="ts2000", r.diag  # pty ignores baud; real rig answers only at its menu baud
     stop.set()
+    # TS-2000 in FSK-R (MD9, "FSR" display): connect for FT8 must force
+    # USB MD2 and verify readback; MD9 was the no-power-out bug.
+    _md={"code":"9","cmds":[]}
+    def ts2k_fsk(buf):
+        out=b""
+        while b";" in buf:
+            c,buf=buf.split(b";",1); c=c.decode(); _md["cmds"].append(c)
+            if c=="FA": out+=b"FA00007074000;"
+            elif c=="ID": out+=b"ID019;"
+            elif c=="MD": out+=f"MD{_md['code']};".encode()
+            elif c.startswith("MD") and len(c)==3: _md["code"]=c[2]
+        return out,buf
+    port,stop=fake(ts2k_fsk)
+    r=Radio("ts2000",port); r.mode="FT8"
+    assert r.connect() and _md["code"]=="2" and r.hw_mode_name=="USB" and not r.mode_warning, (_md,r.diag)
+    assert "MD9" not in _md["cmds"], _md
+    _md["code"]="6"; r.set_mode("PSK31")  # band/mode change re-forces USB
+    assert _md["code"]=="2" and r.hw_mode_code=="2", _md
+    _md["code"]="9"; r.poll()  # radio switched to FSK-R: warning surfaces
+    assert "NOT USB" in r.mode_warning and "FSK-R" in r.mode_warning, r.mode_warning
+    assert r.ensure_usb("before TX") and _md["code"]=="2" and not r.mode_warning
+    stop.set()
+    # Stuck in FSK (MD2 ignored): ensure fails + warning, never silent
+    def ts2k_stuck(buf):
+        out=b""
+        while b";" in buf:
+            c,buf=buf.split(b";",1); c=c.decode()
+            if c=="FA": out+=b"FA00007074000;"
+            elif c=="MD": out+=b"MD9;"
+        return out,buf
+    port,stop=fake(ts2k_stuck)
+    r=Radio("ts2000",port); r.mode="FT8"; assert r.connect()
+    assert r.hw_mode_name=="FSK-R" and "NOT USB" in r.mode_warning, r.diag
+    stop.set()
+    # FT8 TX wav duration: 79 tones = 12.64s/303404B, never 2.0s/48044B tone
+    _w=ft8_wav([0]*79,1500,"FT8")
+    assert abs(wav_seconds(_w)-12.64)<0.01 and len(_w)==303404, (wav_seconds(_w),len(_w))
+    try:
+        ft8_wav([0]*10,1500,"FT8"); raise AssertionError("short tones accepted")
+    except ValueError: pass
     st=json.load(get("/api/state")); assert "audio" in st and "radio_diag" in st
     assert "radio" in [l["name"] for l in json.load(get("/api/logs"))["logs"]]
     # port 80 primary / 8080 fallback binding logic (ephemeral ports here)
