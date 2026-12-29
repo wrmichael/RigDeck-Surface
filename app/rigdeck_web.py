@@ -1729,6 +1729,25 @@ def parse_cq(line):
     return call,grid
 def parse_cq_call(line):
     return parse_cq(line)[0]
+def parse_decode_target(line):
+    """Station to call when operator taps a decode line (Wayne: tapping
+    only highlighted, and the old JS regex took the FIRST call-like token
+    -- the addressee on 'W5SNZ N4GPR EL96', or a grid). CQ line -> the CQ
+    caller+grid; directed line -> the SENDER (2nd token) + grid if sent.
+    Returns dict(call,grid,snr,df) or None (hashed <...>, grid, junk)."""
+    toks=decode_tokens(line)
+    if len(toks)<2: return None
+    m=re.match(r"\d{6}\s+([+-]?\d+)\s+[+-]?[0-9.]+\s+(\d+)\s",str(line).strip())
+    snr=int(m.group(1)) if m else None; df=int(m.group(2)) if m else None
+    if toks[0]=="CQ":
+        call,grid=parse_cq(line)
+    else:
+        call=toks[1].strip("<>"); grid=""
+        if len(toks)>=3 and _GRID_RE.match(toks[2]) and toks[2] not in ("RR73","RRR"):
+            grid=toks[2]
+    if not call or call=="..." or _GRID_RE.match(call): return None
+    if not (re.search(r"\d",call) and re.search(r"[A-Z]",call)): return None
+    return {"call":call.upper(),"grid":grid.upper(),"snr":snr,"df":df}
 def base_call(call):
     """Base callsign of a compound call: DL2XYZ/P, F/DL2XYZ, PJ4/K1ABC,
     AC9HP/7 -> DL2XYZ/DL2XYZ/K1ABC/AC9HP. Own-call checks must use this:
@@ -3256,7 +3275,7 @@ class Engine:
             finally:
                 if self._pending_gen==gen: self._pending_msg=None
         threading.Thread(target=tx,daemon=True).start()
-    def start_qso(self,call,grid=""):
+    def start_qso(self,call,grid="",snr=None,rx_df=None):
         # stage tracks the exchange on THIS station: cq/hunt -> sent_report
         # or sent_rreport -> sent_rr73 -> sent_73. Logging requires
         # got_report plus a closing RR73/73 after that (see advance_qso):
@@ -3268,14 +3287,33 @@ class Engine:
         self.qso={"call":call or "","step":0,"rst_s":"-10","rst_r":"-12","repeats":0,"mode":_op,"started_at":time.time(),
                   "stage":"hunt" if call else "cq","got_report":False,"grid":(grid or "").upper(),
                   "band":self.band,"freq":int(self.radio.freq),"df":int(self.df),
-                  "logged":False,"last_rx":"",
+                  "logged":False,"last_rx":"","rx_df":rx_df,
                   "msg":(f"CQ {self.settings.get('directed_cq','')} {self.settings['call']} {self.settings['grid']}".replace("  "," ")
                          if not call else f"{call} {self.settings['call']} {self.settings['grid']}")}
+        if snr is not None: self.qso["rst_s"]=f"{max(-30,min(30,int(snr))):+03d}".replace("+0","+").replace("-0","-")
         msg=self.qso["msg"]
         if self.radio.mode=="FT-CW": msg+=f" {ftcw_check(msg)}"; self.qso["msg"]=msg
         self.note(f"TX {msg} [df {self.df} Hz{' NO RADIO' if self.radio.demo else ''} ptt={self.radio.ptt_method}]",operate=True)
         if self.tx_enabled: self._tx_msg(msg)
         else: self.note("TX not sent: TX disabled (Enable TX)",operate=True)
+    def work_line(self,line):
+        """Manual tap-to-call: tapping a decode line starts calling that
+        station at once (TX enabled, Manual mode), banner shows partner +
+        next TX. Was: tap only highlighted; a separate Work button was
+        required and the call/grid/df were parsed wrong in JS."""
+        t=parse_decode_target(line)
+        if not t:
+            self.note("Tap ignored: no callable station in that line "
+                      "(hashed <...> or not a decode)",operate=True); return False
+        if base_call(t["call"])==base_call(self.settings.get("call")):
+            self.note(f"Tap ignored: {t['call']} is your own call",operate=True); return False
+        with self._auto_lock:
+            self.auto="manual"; self.tx_enabled=True
+            self.cancel_queued_tx("manual tap-to-call")
+            self.note(f"Manual call: {t['call']}{' '+t['grid'] if t['grid'] else ''} "
+                      f"-- TX enabled, calling next FT slot",operate=True)
+            self.start_qso(t["call"],t["grid"],snr=t["snr"],rx_df=t["df"])
+        return True
     def advance_qso(self,lines=None):
         # Real replies only. Repeat current msg up to 4 no-progress cycles,
         # then timeout (Auto CQ then restarts). A QSO is logged ONLY after
@@ -3517,7 +3555,7 @@ class Engine:
         if not q:
             why={"autohunt":"Auto hunt: waiting for a CQ to answer",
                  "autocq":"Auto CQ: starting CQ",
-                 "manual":"Manual: tap CQ, Auto CQ, Auto hunt, or Work selected"}
+                 "manual":"Manual: tap a decode line to call them, or CQ / Auto CQ / Auto hunt"}
             return {**base,"active":False,"partner":"","stage":"idle",
                     "headline":"NO QSO","detail":why.get(self.auto,why["manual"]),
                     "next_tx":"","repeats_left":None,"elapsed_s":None}
@@ -3880,7 +3918,13 @@ def make_handler(engine):
                 elif action=="cq":
                     e.tx_enabled=True; e.start_qso(None)
                 elif action=="work":
-                    e.tx_enabled=True; e.start_qso(b.get("call",""),b.get("grid",""))
+                    if b.get("line"): e.work_line(b["line"])
+                    elif b.get("call"):
+                        e.auto="manual"; e.tx_enabled=True
+                        e.cancel_queued_tx("manual work")
+                        e.note(f"Manual call: {b['call']} -- TX enabled, calling next FT slot",operate=True)
+                        e.start_qso(b["call"],b.get("grid",""))
+                    else: e.note("Work: tap a decode line first",operate=True)
                 elif action=="clear": e.decodes=[]; e.output=[]  # diagnostics kept in Logs
                 elif action=="tune":
                     e.tx_enabled=True
@@ -4218,7 +4262,7 @@ table{border-collapse:collapse} td,th{border:1px solid #3a5a7a;padding:4px 8px}
 <div class=row>
 <button id=txbtn onclick="cmd('tx')">Enable TX</button>
 <button onclick="cmd('cq')">CQ</button>
-<button onclick="workSel()">Work selected / Log</button>
+<button onclick="workSel()">Call selected</button><span style="padding:12px">Tap a decode line to call that station</span>
 <button onclick="cmd('log_current')">Log QSO</button>
 <button onclick="cmd('clear')">Clear</button>
 <button onclick="location='/log.adi'">Export ADIF</button>
@@ -4367,7 +4411,8 @@ async function fetchJson(url,ms){let c=new AbortController(),t=setTimeout(()=>c.
 async function post(p,b){let r=await fetch(p,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b||{})});return r.json()}
 async function cmd(a,extra){let r=await post('/api/cmd',Object.assign({action:a},extra||{}));if(r.state)render(r.state);else refresh()}
 function setAuto(a){cmd('auto',{auto:a})}
-function workSel(){if(selCall)cmd('work',{call:selCall});else alert('Tap a decode line first')}
+function workSel(){if(selCall&&/^\d{6}\s/.test(selCall))cmd('work',{line:selCall});
+ else if(selCall)cmd('work',{call:selCall});else alert('Tap a decode line to call them')}
 async function doPower(a){if(!confirm(a=='reboot'?'Reboot the Pi now?':'Shut down the Pi now?'))return;
  $('powermsg').textContent='Sending '+a+'…';let r=await post('/api/power',{action:a,confirm:true});
  $('powermsg').textContent=r.message||r.error||'';if(r.ok&&a=='reboot')setTimeout(()=>location.reload(),75000)}
@@ -4487,8 +4532,10 @@ function render(s){S=s;
  $('aprslist').textContent='Stations: '+JSON.stringify(s.aprs)+'\nPacket: '+JSON.stringify(s.packet);
  drawSpec();
 }
-function pick(el){let m=el.textContent.match(/\b([A-Z0-9]{1,2}\d[A-Z0-9/]{1,})\b/);selCall=m?m[1]:'';
- document.querySelectorAll('#list div').forEach(d=>d.style.background='');el.style.background='#2a6a9a'}
+function pick(el){document.querySelectorAll('#list div').forEach(d=>d.style.background='');el.style.background='#2a6a9a';
+ let line=el.textContent.trim();
+ if(/^\d{6}\s/.test(line)){selCall=line;cmd('work',{line:line})}  // tap decode = call them now
+ else{let m=line.match(/\b([A-Z0-9]{1,2}\d[A-Z0-9/]{1,})\b/);selCall=m?m[1]:''}}
 // RigDeck waterfall: 0-3000 Hz left-to-right, newest row on top scrolling
 // down, colors black->blue->cyan->yellow->white (web/index.html color()).
 function wfColor(v){const s=[[0,0,0],[10,20,110],[20,150,190],[240,220,60],[255,255,255]],
@@ -5741,6 +5788,7 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
     assert not e.worked_list.worked("W1AW","20m")
     _sj=e.spec_json(); assert json.loads(_sj)["rows"] and e.spec_json() is _sj
     # QSO banner: idle explicit, CQ, partner+stage+next TX+timeout, TX now
+    assert 'Tap a decode line to call that station' in html and "cmd('work',{line:line})" in html
     assert 'id=qsost' in html and 'qso_status' in html and 'Next TX:' in html
     e.qso=None; e.auto="autohunt"; _qs=e.qso_status()
     assert not _qs["active"] and _qs["headline"]=="NO QSO" and "waiting for a CQ" in _qs["detail"]
@@ -5786,6 +5834,23 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
     e._capturing=0; e._processing=1; e.auto_tick()
     assert not _tx and e.qso["repeats"]==0,_tx
     e._processing=0; e.auto="manual"; e.qso=None; e.tx_enabled=False
+    # Manual tap-to-call (Wayne): CQ line, directed line (sender, not
+    # addressee), hashed/own rejected; TX auto-enabled, banner shows it
+    assert parse_decode_target("000000 -10 0.1 1000 ~ CQ KD4UWU EL96")=={"call":"KD4UWU","grid":"EL96","snr":-10,"df":1000}
+    assert parse_decode_target("000000 -13 1.4 783 ~ W5SNZ N4GPR EL96")["call"]=="N4GPR"
+    assert parse_decode_target("000000 -10 0.1 1000 ~ CQ DX DL2XYZ/P JO62")["call"]=="DL2XYZ/P"
+    assert parse_decode_target("000000 -10 0.1 1000 ~ AC9HP <...> R-12") is None
+    assert parse_decode_target("TX CQ AC9HP EM69") is None or parse_decode_target("TX CQ AC9HP EM69")["call"]=="AC9HP"
+    _tx.clear(); e.auto="autohunt"; e.tx_enabled=False; e.qso=None
+    assert e.work_line("000000 -10 0.1 1000 ~ CQ KD4UWU EL96")
+    assert e.auto=="manual" and e.tx_enabled and e.qso["call"]=="KD4UWU" and e.qso["grid"]=="EL96"
+    assert e.qso["rx_df"]==1000 and e.qso["rst_s"]=="-10" and _tx[-1]=="KD4UWU AC9HP EM69",(_tx,e.qso)
+    _qs=e.qso_status(); assert _qs["headline"]=="QSO: KD4UWU EL96" and _qs["next_tx"]=="KD4UWU AC9HP EM69"
+    assert not e.work_line("000000 -10 0.1 1000 ~ CQ AC9HP EM69")  # own call
+    assert e.qso["call"]=="KD4UWU"  # unchanged
+    assert e.work_line("000000 -13 1.4 783 ~ W5SNZ N4GPR EL96")
+    assert e.qso["call"]=="N4GPR" and _tx[-1]=="N4GPR AC9HP EM69",_tx
+    e.qso=None; e.tx_enabled=False
     # JTTY golden vectors (jtty_source_encoding.txt) pack+render exact
     for _txt,_want in (("CQ K1ABC CQ",0x026F78D41),("599 123",0x20007B009),
                        ("599 CA",0x2001BA019),("1D EMA",0x082C58029),
