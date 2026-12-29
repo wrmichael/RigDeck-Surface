@@ -108,10 +108,12 @@ def waterfall_row(width=96, t=None, tx_df=1200):
             if 0<=i+d<width: row[i+d]=min(1,row[i+d]+0.65*math.exp(-d*d/2)*(0.7+0.3*math.sin(t+c)))
     return row
 
-def audio_row(width=96, seconds=0.25):
+def audio_row(width=96, seconds=0.25, device=""):
     """Real audio plumbing via arecord; returns None if unavailable."""
     try:
-        p=subprocess.run(["arecord","-q","-f","S16_LE","-r","12000","-c","1","-d","1","-t","raw"],
+        cmd=["arecord","-q","-f","S16_LE","-r","12000","-c","1","-d","1","-t","raw"]
+        if device: cmd[1:1]=["-D",device]
+        p=subprocess.run(cmd,
                          capture_output=True, timeout=3)
         import struct
         s=struct.unpack("<%dh"%(len(p.stdout)//2), p.stdout[:len(p.stdout)//2*2])

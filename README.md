@@ -214,7 +214,15 @@ checked 2026-12-28; tkinter/VNC GUI aligned too, shared DB + settings):
   `scp pi@rigdeck.local:/home/pi/.rigdeck-web.json .`,
   `ssh pi@rigdeck.local journalctl -u rigdeck-web -n 500 --no-pager`.
 - **FT8/FT4 decode**: firstboot installs `wsjtx` (jt9/ft8code); with a real
-  radio the web worker captures ALSA audio and runs `jt9 -8/-4`. Demo mode
+  radio the web worker captures ALSA audio and runs `jt9 -8/-4`.
+- **USB audio auto-detect**: capture/playback never use the Pi ALSA default
+  (HDMI/headphones, no capture). `arecord -l`/`aplay -l` (fallback
+  `/proc/asound/cards`) finds USB codecs (SignaLink/QMX/IC-705/Digirig) and
+  uses `plughw:CARD,DEV` for jt9, waterfall, PSK/AFSK capture and TX playback.
+  Radio tab has Audio In/Out selectors (blank = auto), serial port selector,
+  baud (blank = default; TS-2000 default 9600 8N1, RTS handshake, other menu
+  bauds tried if no answer), PTT CAT/VOX/RTS/DTR, and CAT/audio diagnostics
+  (also Logs → radio). Demo mode
   stays labelled DEMO. **TX encoding**: proper message encoding via WSJT-X
   `ft8code`, tones synthesized (FT8 79 tones/6.25 Hz, FT4 105/20.833 Hz),
   PTT around playback. Host-tested with mock ft8code; real jt9/ft8code and
