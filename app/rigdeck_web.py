@@ -3441,6 +3441,17 @@ class Engine:
                       "not persistent); repeating CQ, not counting timeout",operate=True)
             if self.tx_enabled and self.qso.get("msg"): self._tx_msg(self.qso["msg"])
             return
+        if stage=="cq" and not partner:
+            # CQ sentinel (call="") is not a partner: an unanswered CQ
+            # repeats cleanly until HALT / mode switch / TX watchdog.
+            # Counting it toward the 4-cycle QSO timeout logged "QSO
+            # timeout: no real reply from CQ", cancelled the queued CQ
+            # and auto_tick restarted it -- churn every ~4 cycles (Wayne
+            # log). Requeue the same CQ; _tx_msg dedupes a pending one.
+            self.qso["repeats"]=0
+            if self.tx_enabled and self.qso.get("msg"):
+                self._tx_msg(self.qso["msg"])
+            return
         self.qso["repeats"]=self.qso.get("repeats",0)+1
         if self.qso["repeats"]>=4:
             self.note(f"QSO timeout: no real reply from {partner or 'CQ'}",operate=True)
@@ -3583,7 +3594,9 @@ class Engine:
                 "detail":labels.get(stage,stage),
                 "next_tx":q.get("msg",""),
                 "rst_s":q.get("rst_s",""),"rst_r":q.get("rst_r",""),
-                "repeats_left":max(0,4-q.get("repeats",0)),
+                # CQ sentinel never times out (watchdog/HALT stops it)
+                "repeats_left":(None if stage=="cq" and not partner
+                                else max(0,4-q.get("repeats",0))),
                 "elapsed_s":int(now-q["started_at"]) if q.get("started_at") else None}
     def state(self):
         return {"version":VERSION,"commit":self.version_commit,"freq":self.radio.freq,
@@ -5815,7 +5828,7 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
     assert not _qs["active"] and _qs["headline"]=="NO QSO" and "waiting for a CQ" in _qs["detail"]
     e.tx_enabled=True; e.auto="autocq"; e.start_qso(None); _qs=e.qso_status()
     assert _qs["active"] and _qs["headline"]=="CALLING CQ" and _qs["next_tx"].startswith("CQ AC9HP")
-    assert _qs["repeats_left"]==4 and "waiting for a reply" in _qs["detail"]
+    assert _qs["repeats_left"] is None and "waiting for a reply" in _qs["detail"]
     e.qso.update(call="W1AW",grid="FN31",stage="sent_report",msg="W1AW AC9HP -10",repeats=2)
     e._pending_tx_slot=int(time.time())+20; _qs=e.qso_status()
     assert _qs["partner"]=="W1AW" and _qs["headline"]=="QSO: W1AW FN31",_qs
@@ -5855,6 +5868,21 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
     e._capturing=0; e._processing=1; e.auto_tick()
     assert not _tx and e.qso["repeats"]==0,_tx
     e._processing=0; e.auto="manual"; e.qso=None; e.tx_enabled=False
+    # Unanswered Auto CQ repeats cleanly, never QSO-timeouts (Wayne log:
+    # "QSO timeout: no real reply from CQ" + queued CQ cancelled +
+    # auto_tick restart churn every ~4 cycles). Watchdog/HALT stops it.
+    e.tx_enabled=True; e.auto="autocq"; e.start_qso(None); _tx.clear()
+    _outn=len(e.output)
+    for _ in range(10): e.auto_step([])
+    assert e.qso and e.qso["stage"]=="cq" and not e.qso["call"] \
+        and e.qso["repeats"]==0,(e.qso,_tx)
+    assert len(_tx)==10 and all(m.startswith("CQ AC9HP") for m in _tx),_tx
+    assert not any("QSO timeout" in l or "Queued TX cancelled" in l
+                   for l in e.output[_outn:]),e.output[_outn:]
+    # ...and a late reply still adopts the partner and advances
+    e.auto_step(["000000 -10 0.1 1000 ~ AC9HP W1AW FN31"])
+    assert e.qso["call"]=="W1AW" and _tx[-1].startswith("W1AW AC9HP -"),_tx
+    e.auto="manual"; e.qso=None; e.tx_enabled=False
     # Manual tap-to-call (Wayne): CQ line, directed line (sender, not
     # addressee), hashed/own rejected; TX auto-enabled, banner shows it
     assert parse_decode_target("000000 -10 0.1 1000 ~ CQ KD4UWU EL96")=={"call":"KD4UWU","grid":"EL96","snr":-10,"df":1000}
