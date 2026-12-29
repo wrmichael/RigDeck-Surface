@@ -43,7 +43,8 @@ except Exception:  # standalone fallback (same schema/conventions)
             out = ["RigDeck Surface ADIF export", "<ADIF_VER:5>3.1.0", "<PROGRAMID:15>RigDeck-Surface", "<EOH>"]
             for call,band,mode,freq,rs,rr,grid,date,ton in self.rows():
                 def f(n,v): return f"<{n}:{len(str(v))}>{v}" if v not in ("",None) else ""
-                out.append(" ".join(x for x in [f("CALL",call),f("BAND",band),f("MODE",mode),
+                _mode,_sub=("MFSK",mode) if str(mode).upper() in ("FT2","JTTY") else (mode,"")
+            out.append(" ".join(x for x in [f("CALL",call),f("BAND",band),f("MODE",_mode),f("SUBMODE",_sub),
                     f("FREQ",f"{freq/1e6:.6f}"),f("RST_SENT",rs),f("RST_RCVD",rr),f("GRIDSQUARE",grid),
                     f("QSO_DATE",date),f("TIME_ON",ton),"<EOR>"] if x))
             return "\n".join(out)+"\n"
@@ -75,7 +76,28 @@ FTCW_FREQ = {"160m":1835000,"80m":3565000,"40m":7065000,"30m":10125000,"20m":140
 PSK_FREQ = {"160m":1838000,"80m":3580000,"40m":7070000,"30m":10142000,"20m":14070000,
             "17m":18100000,"15m":21070000,"12m":24920000,"10m":28120000,"6m":50290000}
 ALL_BANDS = BANDS + [("2m",144174000),("70cm",432174000)]  # FT8 dial (RigDeck 2m); APRS freq is separate setting
-ALL_MODES = ["FT8","FT4","FT-CW","PSK31","CW","SSB","LSB","USB","AM","FM","RTTY","DV","APRS","PKT"]
+# FT2 dials (experimental; 40m moved 7.052->7.062 by Team FT2)
+FT2_FREQ = {"160m":1843000,"80m":3578000,"60m":5360000,"40m":7062000,"30m":10144000,
+            "20m":14084000,"17m":18108000,"15m":21144000,"12m":24923000,"10m":28184000,
+            "6m":50316000,"2m":144077000,"70cm":432077000}
+# JTTY dials are very preliminary (WSJT-X 3.2.0-rc1 announcement);
+# 20m 14.090 is the suggested meeting place.
+JTTY_FREQ = {"160m":1838000,"80m":3575000,"40m":7090000,"30m":10140000,
+             "20m":14090000,"17m":18100000,"15m":21090000,"12m":24920000,
+             "10m":28090000,"6m":50160000,"2m":144160000}
+ALL_MODES = ["FT8","FT4","FT2","JTTY","FT-CW","PSK31","CW","SSB","LSB","USB","AM","FM","RTTY","DV","APRS","PKT"]
+FT_MODES = ("FT8","FT4","FT2")  # slotted 77-bit modes sharing the sequencer
+def ft_period(mode):
+    return {"FT8":15.0,"FT4":7.5,"FT2":3.75}.get(mode,15.0)
+def ft_tx_seconds(mode):
+    return {"FT8":12.64,"FT4":5.04,"FT2":2.52}.get(mode,12.64)
+def mode_freq(band,mode,fallback=None):
+    """Dial freq preset for band+mode, or fallback (FT8 table / current)."""
+    table={"FT4":FT4_FREQ,"FT2":FT2_FREQ,"JTTY":JTTY_FREQ,"FT-CW":FTCW_FREQ,
+           "PSK31":PSK_FREQ}.get(mode)
+    if table and band in table: return table[band]
+    if mode=="FT8" and band in dict(ALL_BANDS): return dict(ALL_BANDS)[band]
+    return fallback
 
 # Radio list from RigDeck README "Choosing the radio" (1.1.110-beta).
 # family: civ / yaesu / qmx / kenwood / ts2000 / fx4cr / xiegu / nocat
@@ -332,35 +354,35 @@ class Radio:
             # 0x06 mode, filter 01: LSB00 USB01 AM02 CW03 RTTY04 FM05; DATA via 0x1A 06
             code = {"LSB":0,"SSB":0 if self.freq<10000000 else 1,"USB":1,"AM":2,"CW":3,"FT-CW":1,
                     "RTTY":4,"FM":5,"APRS":5,"PKT":5,"DV":7}.get(m,1)
-            data = m in ("FT8","FT4","FT-CW","PSK31")
+            data = m in ("FT8","FT4","FT2","JTTY","FT-CW","PSK31")
             if data: code = 1
             self._civ([0x06,code,0x01])
             self._civ([0x1A,0x06,0x01 if data else 0x00,0x01])
         elif self.family == "yaesu":
             code = {"LSB":"1","USB":"2","SSB":"2","CW":"3","FM":"4","AM":"5","RTTY":"6",
-                    "FT8":"C","FT4":"C","FT-CW":"C","PSK31":"C","APRS":"4","PKT":"C","DV":"E"}.get(m,"2")
+                    "FT8":"C","FT4":"C","FT2":"C","JTTY":"C","FT-CW":"C","PSK31":"C","APRS":"4","PKT":"C","DV":"E"}.get(m,"2")
             self._ascii(f"MD0{code}")
         elif self.family == "qmx":
-            code = {"LSB":"1","USB":"2","SSB":"2","CW":"3","FT8":"6","FT4":"6","FT-CW":"6","PSK31":"6"}.get(m,"6")
+            code = {"LSB":"1","USB":"2","SSB":"2","CW":"3","FT8":"6","FT4":"6","FT2":"6","JTTY":"6","FT-CW":"6","PSK31":"6"}.get(m,"6")
             self._ascii("MD"+code)
         elif self.family == "fx4cr":
             code = {"LSB":"1","USB":"2","SSB":"2","CW":"3","FM":"4","AM":"5","RTTY":"6",
-                    "FT8":"9","FT4":"9","FT-CW":"9","PSK31":"9","APRS":"4","PKT":"9","DV":"9"}.get(m,"2")
+                    "FT8":"9","FT4":"9","FT2":"9","JTTY":"9","FT-CW":"9","PSK31":"9","APRS":"4","PKT":"9","DV":"9"}.get(m,"2")
             self._ascii("MD"+code)
         else:  # kenwood/elecraft/ts2000: MD1 LSB 2 USB 3 CW 4 FM 5 AM 6 FSK
             # 7 CW-R 9 FSK-R. Digital audio modes are USB (MD2) -- MD9 put
             # Wayne's TS-2000 in FSK-R ("FSR" display), no FT8 power out.
             code = {"LSB":"1","USB":"2","SSB":"2","CW":"3","FM":"4","AM":"5","RTTY":"6",
-                    "FT8":"2","FT4":"2","FT-CW":"2","PSK31":"2","APRS":"4","PKT":"4","DV":"2"}.get(m,"2")
+                    "FT8":"2","FT4":"2","FT2":"2","JTTY":"2","FT-CW":"2","PSK31":"2","APRS":"4","PKT":"4","DV":"2"}.get(m,"2")
             self._ascii("MD"+code)
-            if m in ("FT8","FT4","FT-CW","PSK31"):
+            if m in ("FT8","FT4","FT2","JTTY","FT-CW","PSK31"):
                 self.ensure_usb(f"mode {m}")
             else:
                 self.query_mode()
     # Kenwood MD codes (TS-2000/480/590): 6=FSK 9=FSK-R, not data.
     _KENWOOD_MD = {"1":"LSB","2":"USB","3":"CW","4":"FM","5":"AM","6":"FSK",
                    "7":"CW-R","8":"TNC/PKT","9":"FSK-R"}
-    DIGITAL_USB_MODES = ("FT8","FT4","FT-CW","PSK31")
+    DIGITAL_USB_MODES = ("FT8","FT4","FT2","JTTY","FT-CW","PSK31")
     def query_mode(self, mode=None):
         """Read hardware mode via CAT MD; -> code str or ''. Kenwood only
         (other families: no readback, hw mode unknown, no warning)."""
@@ -759,8 +781,8 @@ def time_sync_status(force=False):
     _time_sync_cache[0]=now; _time_sync_cache[1]=out
     return out
 def next_slot_delay(mode, now=None):
-    """Seconds until next FT8 (15s) / FT4 (7.5s) slot boundary (UTC epoch aligned)."""
-    period=7.5 if mode=="FT4" else 15.0
+    """Seconds until next FT slot boundary (UTC epoch aligned)."""
+    period=ft_period(mode)
     now=time.time() if now is None else now
     return period-(now%period)
 
@@ -929,6 +951,366 @@ def afsk1200_decode_wav(data):
             frames.append(ax25_parse(bytes(by[:-2])))
     return frames
 
+# ---------------- JTTY (WSJT-X 3.2 keyboard mode) ----------------
+# 4-GFSK 31.25 baud, tones f0+k*31.25 (f0 = displayed offset), BT 2.0,
+# 59-symbol frames (13 sync + 46 data) of 1.888s, asynchronous.
+# Frame: 32-bit source word + reserved 0 + EOM, CRC-12 poly 0x80F,
+# tail-biting rate-1/2 K=10 convolutional (gens 1167/1545 octal),
+# Gray map 00/01/11/10 -> tones 0/1/2/3. Source grammar per WSJT-X
+# lib/jtty/jtty_source_encoding.txt (golden vectors in selftest):
+# TX minimum-frame packs call/CONTROL/GRID4/599 atoms + TEXT5
+# fallback; RX renders all families, grammar-validity gated.
+# CRC/FEC bit conventions follow the published spec (MSB-first CRC,
+# delay-indexed generators); not yet verified against a WSJT-X 3.2
+# reference waveform/on air.
+JTTY_SYNC=[0,2,2,3,0,0,3,2,1,3,1,2,0]
+JTTY_ALPHA="0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ +-./?!\"#$%,&*()_'=[]{}<>|:;"
+def jtty_normalize(text):
+    text=re.sub(r"\s+"," ",str(text or "").upper()).strip()
+    return "".join(c if c in JTTY_ALPHA else "#" for c in text)[:80]
+def _jtty_crc12(bits):
+    crc=0
+    for b in bits:
+        fb=((crc>>11)&1)^b
+        crc=((crc<<1)&0xFFF)^(0x80F if fb else 0)
+    return crc
+def jtty_frame_bits(chunk,eom):
+    """34-bit payload for one TEXT5 frame (golden: HELLO+eom=0x11395558D)."""
+    chunk=(chunk+"     ")[:5]
+    word=0
+    for c in chunk: word=(word<<6)|JTTY_ALPHA.index(c)
+    return ((word<<2)|3)<<2|(1 if eom else 0)
+def jtty_tones(text):
+    """All frame tones for a message (TEXT5, 5 chars/frame)."""
+    words=jtty_pack_text(text)
+    tones=[]
+    for ci,src in enumerate(words):
+        payload=(src<<2)|(1 if ci==len(words)-1 else 0)
+        bits=[(payload>>(33-i))&1 for i in range(34)]
+        crc=_jtty_crc12(bits)
+        info=bits+[(crc>>(11-i))&1 for i in range(12)]  # 46 bits
+        # tail-biting: previous-9 register starts as last 9 info bits
+        prev=info[-9:][::-1]  # prev[0]=most recent (info[-1])... see below
+        reg=list(info[-9:])  # reg[0] oldest .. reg[8] newest before bit0
+        # delay-indexed generators: bit i of gen taps input delayed i
+        g1,g2=0o1167,0o1545
+        for b in info:
+            window=[b]+reg[::-1]  # window[i] = input delayed i
+            o1=bin(g1 & sum(window[i]<<i for i in range(10))).count("1")&1
+            o2=bin(g2 & sum(window[i]<<i for i in range(10))).count("1")&1
+            tones.append(2*o1+(o1^o2))  # Gray 00/01/11/10 -> 0/1/2/3
+            reg=reg[1:]+[b]
+        tones[-46:]=tones[-46:]  # data symbols follow sync, added below
+        tones=tones[:-46]+JTTY_SYNC+tones[-46:]
+    return tones
+def jtty_wav(text,df=1500,rate=48000):
+    tones=jtty_tones(text)
+    n=int(rate*0.032); w0,w1,w2=_gfsk_pulse_weights(n,2.0)
+    ext=[tones[0]]+list(tones)+[tones[-1]]
+    phase=0.0; out=[]
+    for k in range(len(tones)):
+        a,b,d=ext[k],ext[k+1],ext[k+2]
+        for j in range(n):
+            phase+=2*math.pi*(df+31.25*(a*w0[j]+b*w1[j]+d*w2[j]))/rate
+            out.append(0.7*math.sin(phase))
+    # raised-cosine ramp 48 samples @12k equivalent at tx start/end
+    r=max(1,int(rate*48/12000))
+    for i in range(min(r,len(out))):
+        g=0.5*(1-math.cos(math.pi*i/r)); out[i]*=g; out[-1-i]*=g
+    return samples_wav(out,rate)
+def _jtty_viterbi(energies):
+    """Soft tail-biting Viterbi: energies[sym][tone] -> 46 info bits.
+    State = previous 9 info bits (reg[0] oldest). Wrap-around second
+    pass seeded with first-pass final metrics (tail-biting)."""
+    g1,g2=0o1167,0o1545
+    # branch tone for (state,input): window delays from state+input
+    def run(init):
+        metric=init[:]; hist=[]
+        for sym in range(46):
+            e=energies[sym]
+            score=[math.log(max(x,1e-12)) for x in e]
+            new=[-1e18]*512; back=[0]*512
+            for state in range(512):
+                m=metric[state]
+                if m<=-1e17: continue
+                reg=[(state>>(8-i))&1 for i in range(9)]  # oldest..newest
+                for b in (0,1):
+                    window=[b]+reg[::-1]
+                    w=sum(window[i]<<i for i in range(10))
+                    o1=bin(g1&w).count("1")&1; o2=bin(g2&w).count("1")&1
+                    tone=2*o1+(o1^o2)
+                    ns=((state<<1)&0x1FE)|b  # drop oldest, append b... state bits oldest..newest in 9 bits
+                    # ns encoding: bits [reg1..reg8,b] as 9-bit oldest..newest
+                    ns=sum(((reg[1:]+[b])[i])<<(8-i) for i in range(9))
+                    v=m+score[tone]
+                    if v>new[ns]: new[ns]=v; back[ns]=state
+            metric=new; hist.append(back)
+        return metric,hist
+    metric,_=run([0.0]*512)
+    metric,hist=run(metric)
+    state=max(range(512),key=lambda x:metric[x])
+    bits=[]
+    for sym in range(45,-1,-1):
+        bits.append(state&1)  # newest bit of state = info bit just sent
+        state=hist[sym][state]
+    return bits[::-1]
+JTTY_SECTIONS=("AB AK AL AR AZ BC CO CT DE EB EMA ENY EPA EWA GA GH IA ID "
+ "IL IN KS KY LA LAX MB MDC ME MI MN MO MS MT NB NC ND NE NFL NH NL NLI NM "
+ "NNJ NNY NS NTX NV OH OK ONE ONN ONS OR ORG PAC PE PR QC RI SB SC SCV SD "
+ "SDG SF SFL SJV SK SNJ STX SV TER TN UT VA VI VT WCF WI WMA WNY WPA WTX "
+ "WV WWA WY DX").split()  # PACK77 order; EMA=11 per golden vector
+JTTY_CONTROL=["AGN?","CALL?","AGN CALL","NR?","AGN NR","EXCH?","STATE?",
+ "SECTION?","ZONE?","GRID?","RPRT?","QSL TU","TU","QRZ?","QSO B4","WAIT","NIL?","OK?"]
+def _pack28(call):
+    """WSJT-X pack28 for a standard call, or None. Verified vs ft8code
+    (K1ABC=10214965) and the JTTY golden CQ K1ABC CQ=0x026F78D41."""
+    call=str(call or "").upper()
+    if not re.fullmatch(r"[A-Z0-9]{1,2}\d[A-Z]{1,3}",call): return None
+    v=call.rjust(6) if len(call)<=5 and call[1:2].isdigit() else call.ljust(6)
+    if len(v)!=6 or not v[2].isdigit(): return None
+    c1=" 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    c2="0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"; c4=" ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    try:
+        n=(((c1.index(v[0])*36+c2.index(v[1]))*10+int(v[2]))*27
+           +c4.index(v[3]))*27+c4.index(v[4])
+        n=n*27+c4.index(v[5])+6257896  # NTOKENS+MAX22 offset
+    except ValueError: return None
+    return n if _unpack28(n)==call else None
+def _unpack28(n):
+    n-=6257896
+    if n<0: return ""
+    c1=" 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    c2="0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"; c4=" ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    s=[c4[n%27]]; n//=27; s.append(c4[n%27]); n//=27; s.append(c4[n%27]); n//=27
+    s.append(str(n%10)); n//=10; s.append(c2[n%36]); n//=36
+    if n>=37: return ""
+    s.append(c1[n]); return "".join(reversed(s)).strip()
+def _jtty_src_call(call,i2,n2):
+    n=_pack28(call)
+    return None if n is None else (n<<4)|(n2<<2)|i2
+def _jtty_src_struct(body27,family):
+    return (body27<<5)|(family<<2)|2
+def _jtty_src_text5(chunk):
+    chunk=(chunk+"     ")[:5]; word=0
+    for c in chunk: word=(word<<6)|JTTY_ALPHA.index(c)
+    return (word<<2)|3
+def jtty_pack_text(text):
+    """Text -> list of 32-bit JTTY source words (no EOM/reserved bits).
+    Minimum-frame DP over structured atoms (call actions, CONTROL,
+    GRID4, 599 serial/state/generic) with TEXT5 fallback, per
+    jtty_source_encoding.txt. CLASS_SECTION is not generated (section
+    table order unverified); it falls back to TEXT5, still valid JTTY."""
+    text=jtty_normalize(text)
+    if not text: raise ValueError("JTTY: empty message")
+    call=r"[A-Z0-9]{1,2}\d[A-Z]{1,3}"
+    def candidates(pos):
+        rest=text[pos:]; out=[]
+        for pat,i2,n2 in [(rf"CQ ({call}) CQ",0,0),(rf"TU NOW ({call})",1,1),
+                          (rf"TU ({call}) CQ",0,2),(rf"({call}) AGN\?",1,0),
+                          (rf"({call}) TU",0,3),(rf"({call})",0,1)]:
+            m=re.match(pat+r"(?=$| )",rest)
+            if m:
+                w=_jtty_src_call(m.group(1),i2,n2)
+                if w is not None: out.append((len(m.group(0)),w))
+        for i,ph in enumerate(JTTY_CONTROL):
+            if rest==ph or rest.startswith(ph+" "):
+                out.append((len(ph),_jtty_src_struct((0<<23)|(i<<16),4)))
+        m=re.match(r"(599 )?([A-R]{2}\d\d)(?=$| )",rest)
+        if m:
+            g=m.group(2); code=(((ord(g[0])-65)*18+(ord(g[1])-65))*10+int(g[2]))*10+int(g[3])
+            body=(1<<23)|((1 if m.group(1) else 0)<<22)|(code<<7)
+            out.append((len(m.group(0)),_jtty_src_struct(body,4)))
+        m=re.match(r"599 (\d{1,6})(?=$| )",rest)
+        if m and int(m.group(1))<=131071:
+            v=int(m.group(1))
+            if m.group(1)==f"{v:03d}" or (len(m.group(1))>3 and m.group(1)==str(v)):
+                out.append((len(m.group(0)),_jtty_src_struct((1<<26)|(v<<5),0)))  # SERIAL
+            if m.group(1)==str(v):
+                out.append((len(m.group(0)),_jtty_src_struct((1<<26)|(7<<22)|(v<<5),0)))
+        m=re.match(r"599 ([A-Z0-9]{2,3})(?=$| )",rest)
+        if m and re.search(r"[A-Z]",m.group(1)):
+            tok=0
+            for c in m.group(1): tok=tok*36+int(c,36)
+            ln=1 if len(m.group(1))==3 else 0
+            if (ln and tok>=1296) or (not ln and tok<1296):
+                body=(1<<26)|(0<<22)|(ln<<21)|(tok<<5)  # STATE_PROVINCE
+                out.append((len(m.group(0)),_jtty_src_struct(body,1)))
+        m=re.match(r"(\d{1,2})([A-F]) ([A-Z]{2,3})(?=$| )",rest)
+        if m and 1<=int(m.group(1))<=32 and m.group(3) in JTTY_SECTIONS:
+            data=(int(m.group(1))<<17)|(ord(m.group(2))-65)<<14|\
+                 (JTTY_SECTIONS.index(m.group(3))+1)<<7
+            out.append((len(m.group(0)),_jtty_src_struct((1<<24)|(data<<1),2)))
+        m=re.match(r"(\d{1,6})(?=$| )",rest)
+        if m and int(m.group(1))<=131071 and m.group(1)==str(int(m.group(1))):
+            out.append((len(m.group(0)),
+                        _jtty_src_struct((7<<22)|(int(m.group(1))<<5),0)))
+        return out
+    from functools import lru_cache
+    @lru_cache(maxsize=None)
+    def best(pos):
+        if pos>=len(text): return (0,())
+        opts=[]
+        for span,w in candidates(pos):
+            nxt=pos+span+(1 if pos+span<len(text) else 0)  # implicit space
+            c,ws=best(nxt); opts.append((c+1,(w,)+ws))
+        span=min(5,len(text)-pos)
+        c,ws=best(pos+span)
+        opts.append((c+1,(_jtty_src_text5(text[pos:pos+span]),)+ws))
+        return min(opts,key=lambda o:o[0])
+    return list(best(0)[1])[:16]
+def _jtty_render(payload):
+    """34-bit payload -> (text, eom) or None if grammar invalid.
+    Full STRUCT30 rendering per jtty_source_encoding.txt; golden
+    vectors verified in selftest. Structured atoms render with one
+    implicit trailing space (TEXT5 verbatim)."""
+    if (payload>>1)&1: return None  # reserved bit
+    src=payload>>2; i2=src&3; eom=bool(payload&1)
+    if src==0: return None
+    if i2==3:
+        word=src>>2
+        return "".join(JTTY_ALPHA[(word>>(24-6*i))&63] for i in range(5)),eom
+    if i2 in (0,1):
+        n2=(src>>2)&3; call=_unpack28(src>>4)
+        if not call or _pack28(call)!=(src>>4): return None
+        forms={(0,0):f"CQ {call} CQ",(0,1):call,(0,2):f"TU {call} CQ",
+               (0,3):f"{call} TU",(1,0):f"{call} AGN?",(1,1):f"TU NOW {call}"}
+        if (i2,n2) not in forms: return None
+        return forms[(i2,n2)]+" ",eom
+    body=src>>5; family=(src>>2)&7
+    def tok_text(tok,ln):
+        chars="0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"; out=""
+        for _ in range(3 if ln else 2): out=chars[tok%36]+out; tok//=36
+        return out
+    if family==0:  # EXCH_NUM role1 kind4 value17 zero5
+        role,kind,val,zero=body>>26,(body>>22)&15,(body>>5)&131071,body&31
+        if zero or kind>7: return None
+        if kind==1 and not 1<=val<=40: return None
+        if kind==2 and not 1<=val<=90: return None
+        if kind==6 and val>9999: return None
+        txt={0:f"{val:03d}",1:f"{val:02d}",2:f"{val:02d}",5:f"{val:02d}",
+             6:f"{val:04d}"}.get(kind,str(val))
+        return ("599 " if role else "")+txt+" ",eom
+    if family==1:  # EXCH_LOC role1 kind4 length1 token16 zero5
+        role,kind,ln,tok,zero=body>>26,(body>>22)&15,(body>>21)&1,(body>>5)&65535,body&31
+        if zero or kind>4: return None
+        if (ln and not 1296<=tok<46656) or (not ln and tok>=1296): return None
+        return ("599 " if role else "")+tok_text(tok,ln)+" ",eom
+    if family==2:  # EXCH_PAIR schema3 pair_data23 zero1
+        schema,data,zero=body>>24,(body>>1)&8388607,body&1
+        if zero: return None
+        if schema==0:
+            zone,ln,tok=(data>>17)&63,(data>>16)&1,data&65535
+            if not 1<=zone<=40: return None
+            if (ln and not 1296<=tok<46656) or (not ln and tok>=1296): return None
+            return f"599 {zone:02d} {tok_text(tok,ln)} ",eom
+        if schema==1:
+            count,cls,sec=(data>>17)&63,(data>>14)&7,(data>>7)&127
+            if data&127 or not 1<=count<=32 or cls>5 or not 1<=sec<=86: return None
+            return f"{count}{'ABCDEF'[cls]} {JTTY_SECTIONS[sec-1]} ",eom
+        return None
+    if family==3:  # EXCH_NUM_TIME role1 serial14 minute11 zero1
+        role,serial,minute,zero=body>>26,(body>>12)&16383,(body>>1)&2047,body&1
+        if zero or minute>1439: return None
+        return (("599 " if role else "")+f"{serial:03d} {minute//60:02d}{minute%60:02d} "),eom
+    if family==4:  # MISC subtype4 data23
+        subtype,data=body>>23,body&8388607
+        if subtype==0:
+            phrase,zero=(data>>16)&127,data&65535
+            if zero or phrase>=len(JTTY_CONTROL): return None
+            return JTTY_CONTROL[phrase]+" ",eom
+        if subtype==1:
+            role,code,zero=(data>>22)&1,(data>>7)&32767,data&127
+            if zero or code>32399: return None
+            d2,code=code%10,code//10; d1,code=code%10,code//10
+            f2,f1=code%18,code//18
+            grid=f"{chr(65+f1)}{chr(65+f2)}{d1}{d2}"
+            return ("599 " if role else "")+grid+" ",eom
+        return None
+    return None
+def _goertzel_fast(seg,rate,freq):
+    """Recursive Goertzel power (no per-sample trig; Pi-friendly)."""
+    w=2*math.pi*freq/rate; coeff=2*math.cos(w); s1=s2=0.0
+    for x in seg:
+        s0=x+coeff*s1-s2; s2=s1; s1=s0
+    return s1*s1+s2*s2-coeff*s1*s2
+def _jtty_tone_energies(s,rate,start,f0,nsym=59):
+    spb=int(rate*0.032); out=[]
+    for k in range(nsym):
+        seg=s[start+k*spb:start+(k+1)*spb]
+        if len(seg)<spb: seg=seg+[0.0]*(spb-len(seg))
+        out.append([_goertzel_fast(seg,rate,f0+31.25*t) for t in range(4)])
+    return out
+def jtty_decode_wav(data,df=1500):
+    """Decode JTTY frames near audio offset df (lowest tone). Searches
+    burst onsets, refines time/freq on the 13-symbol sync, Viterbi +
+    CRC-12 gate. Returns list of {text,eom,freq,offset_s}."""
+    rate,s=wav_samples(data)
+    if rate!=12000:  # resample-ish: decimate/interp to 12k
+        step=rate/12000.0; s=[s[min(len(s)-1,int(i*step))] for i in range(int(len(s)/step))]; rate=12000
+    spb=384; frame=59*spb
+    if len(s)<frame: return []
+    # burst onsets: 0.1s RMS windows above 4x median
+    win=1200; rms=[math.sqrt(sum(x*x for x in s[i:i+win])/win) for i in range(0,len(s)-win,win)]
+    if not rms: return []
+    # onset = rise above 25% of peak RMS (median fails when the burst
+    # fills most of the capture -- median IS the signal then)
+    peak=max(rms) or 1e-9
+    starts=[]; i=0
+    while i<len(rms):
+        if rms[i]>max(0.25*peak,0.02):
+            starts.append(i*win)
+            while i<len(rms) and rms[i]>max(0.12*peak,0.01): i+=1
+        else: i+=1
+    if not starts: starts=[0]
+    results=[]; used=[]
+    for onset in starts:
+        # frames are back-to-back 1.888s; try successive frame positions
+        for fidx in range(16):
+            # after frame 1, frames are exactly back-to-back
+            base=(used[-1]+frame) if (fidx and used) else onset
+            if base+frame>len(s)+spb: break
+            best=None
+            _lo,_hi=(-64,64) if (fidx and used) else (-spb,win)
+            for doff in range(_lo,_hi+1,32):
+                st=base+doff
+                if st<0: continue
+                for dfreq in (range(-12,13,12) if (fidx and used) else range(-62,63,12)):
+                    f0=df+dfreq
+                    e=_jtty_tone_energies(s,rate,st,f0,13)
+                    score=sum(math.log(max(e[k][JTTY_SYNC[k]],1e-12))-
+                              math.log(max(sum(e[k])/4,1e-12)) for k in range(13))
+                    if best is None or score>best[0]: best=(score,st,f0)
+            if not best or best[0]<3: break
+            # refine +-32 samples / +-12Hz
+            _,bst,bf0=best
+            for doff in range(-32,33,8):
+                for dfreq in range(-12,13,4):
+                    st,f0=bst+doff,bf0+dfreq
+                    if st<0: continue
+                    e=_jtty_tone_energies(s,rate,st,f0,13)
+                    score=sum(math.log(max(e[k][JTTY_SYNC[k]],1e-12))-
+                              math.log(max(sum(e[k])/4,1e-12)) for k in range(13))
+                    if score>best[0]: best=(score,st,f0)
+            _,st,f0=best
+            if any(abs(st-u)<frame//2 for u in used): continue
+            e=_jtty_tone_energies(s,rate,st,f0,59)
+            info=_jtty_viterbi(e[13:])
+            payload=0
+            for b in info[:34]: payload=(payload<<1)|b
+            crc=0
+            for b in info[34:]: crc=(crc<<1)|b
+            if _jtty_crc12(info[:34])!=crc: 
+                if fidx==0: break
+                continue
+            r=_jtty_render(payload)
+            if not r: continue
+            used.append(st)
+            results.append({"text":r[0],"eom":r[1],"freq":f0,"offset_s":round(st/rate,3)})
+            if r[1]: break
+    return results
+def jtty_message_text(frames):
+    return "".join(f["text"] for f in frames).rstrip()
+
 # ---------------- FT8/FT4 via WSJT-X jt9/ft8code ----------------
 def ft8_tones(msg,mode="FT8"):
     """Proper FT8/FT4 message encoding via WSJT-X ft8code/ft4code (installed
@@ -939,10 +1321,10 @@ def ft8_tones(msg,mode="FT8"):
     "longest digit run" parser picked the 83 parity bits, truncated to 79.
     That TXed 10W of undecodable audio (no 3140652 sync, jt9/PSK Reporter
     heard nothing) while the old Pi running WSJT-X was spotted fine."""
-    tool="ft4code" if mode=="FT4" else "ft8code"
+    tool="ft4code" if mode in ("FT4","FT2") else "ft8code"
     exe=shutil.which(tool)
     if not exe: raise RuntimeError(f"{tool} not installed (firstboot installs wsjtx); TX encoding unavailable")
-    want=105 if mode=="FT4" else 79
+    want=105 if mode in ("FT4","FT2") else 79
     p=subprocess.run([exe,msg],capture_output=True,text=True,timeout=15)
     out=p.stdout or ""
     m=re.search(r"Channel symbols[^\n]*\n(.*)",out,re.S)
@@ -977,11 +1359,14 @@ def ft8_wav(tones,df=1500,mode="FT8",rate=48000):
     codec's native 48 kHz. Old version: abrupt CPFSK steps at 12 kHz mono,
     so plughw resampled 12k->48k under CPU load (underrun pauses, splatter).
     Loopback-verified: jt9 decodes CQ AC9HP EM69 DT 0.0 df exact."""
-    want=105 if mode=="FT4" else 79
+    want=105 if mode in ("FT4","FT2") else 79
     if len(tones)!=want:
         raise ValueError(f"{mode} needs {want} tones, got {len(tones)} — refusing short TX wav")
-    dur=0.048 if mode=="FT4" else 0.16; spacing=20.833 if mode=="FT4" else 6.25
-    bt=1.0 if mode=="FT4" else 2.0
+    # FT2 = FT4 channel symbols at double rate: 105 sym x 24ms, 41.667Hz
+    # spacing, BT 1.0, 2.52s TX in a 3.75s slot (Decodium/WSJT-X Improved).
+    dur={"FT4":0.048,"FT2":0.024}.get(mode,0.16)
+    spacing={"FT4":20.833,"FT2":41.667}.get(mode,6.25)
+    bt=1.0 if mode in ("FT4","FT2") else 2.0
     n=int(rate*dur); w0,w1,w2=_gfsk_pulse_weights(n,bt)
     ext=[tones[0]]+list(tones)+[tones[-1]]
     phase=0.0; out=[]; sin=math.sin; two_pi=2*math.pi
@@ -1146,8 +1531,8 @@ def capture_wav_aligned(mode="FT8",device="",lead=2.0,offset=0.0,skip=None,on_sk
     CQ phase-lock bug: capture recorded own TX slot every cycle, RX slots
     were never decoded). Checked while waiting AND during capture, because
     the TX decision (after jt9) lands after the next capture has started."""
-    period=7.5 if mode=="FT4" else 15.0
-    dur=6.0 if mode=="FT4" else 13.0
+    period=ft_period(mode)
+    dur={"FT4":6.0,"FT2":3.0}.get(mode,13.0)
     boundary=math.ceil((time.time()+0.2)/period)*period
     _skips=0
     while True:
@@ -1175,7 +1560,7 @@ def decode_tokens(line):
     """Message tokens of a jt9 decode line, trailing jt9 annotations
     stripped: '? a1' (low confidence / AP decode) is not part of the
     message -- 'CQ KA9JCP EN61 ? a1' hunted partner 'a1' (Wayne)."""
-    toks=str(line).split("~")[-1].split()
+    toks=re.split(r"\s[~+]\s",str(line))[-1].split()  # FT8 ~ / FT4 + marker
     while toks and _JT9_ANNOT_RE.match(toks[-1]): toks.pop()
     return toks
 def parse_cq(line):
@@ -1213,14 +1598,32 @@ def dt_median(lines):
         if m: dts.append(float(m.group(1)))
     if not dts: return None
     dts.sort(); return dts[len(dts)//2]
-def dt_auto_adjust(current,dt,n):
+def dt_auto_adjust(current,dt,n,mode="FT8"):
     """Next capture offset from median DT. Damped: half the error, max
     0.5s per slot, 0.2s deadband. Full-gain correction chased slot-to-
     slot capture jitter and overshot past zero (DT +1.5 -> negative,
     Wayne); half-gain converges in a few slots without crossing."""
-    if dt is None or n<8 or abs(dt)<=0.2: return current
-    step=max(-0.5,min(0.5,dt*0.5))
-    return max(-3.0,min(3.0,current+step))
+    scale=ft_period(mode)/15.0  # FT2 symbol is 24ms: deadband/step scale down
+    if dt is None or n<8 or abs(dt)<=0.2*scale: return current
+    step=max(-0.5*scale,min(0.5*scale,dt*0.5))
+    return max(-3.0*scale,min(3.0*scale,current+step))
+def ft2_stretch_wav(data):
+    """FT2 capture -> FT4-speed wav for stock jt9: FT2 is the FT4 waveform
+    at exactly double rate, so stretching time 2x (linear interp, same
+    12kHz rate) yields a decodable FT4 signal at half the audio df and
+    double DT. Verified by loopback against real jt9 in selftest."""
+    rate,s=wav_samples(data)
+    out=[]
+    for i,x in enumerate(s):
+        out.append(x)
+        nxt=s[i+1] if i+1<len(s) else x
+        out.append(0.5*(x+nxt))
+    return samples_wav(out,rate)
+def _ft2_unstretch_line(line):
+    m=re.match(r"(\d{6})\s+([+-]?\d+)\s+([+-]?[0-9.]+)\s+(\d+)\s+[~+]\s+(.+)$",line.strip())
+    if not m: return line
+    return (f"{m.group(1)} {int(m.group(2)):3d} {float(m.group(3))/2:5.1f} "
+            f"{int(m.group(4))*2:4d} ~  {m.group(5)}")
 def jt9_decode_wav(data,mode="FT8",depth=2):
     """jt9 decode. Depth 3 (deep) on a busy 40m slot took seconds on the
     Pi 400 and decodes landed well into the next slot (Wayne: decode too
@@ -1228,17 +1631,20 @@ def jt9_decode_wav(data,mode="FT8",depth=2):
     depth 1=fast/2=normal/3=deep. Temp wav in /dev/shm (RAM) not SD."""
     exe=shutil.which("jt9")
     if not exe: raise RuntimeError("jt9 not installed (firstboot installs wsjtx)")
+    if mode=="FT2": data=ft2_stretch_wav(data)  # decode as FT4, fix df/DT after
     try: depth=max(1,min(3,int(depth)))
     except Exception: depth=2
     _dir="/dev/shm" if os.path.isdir("/dev/shm") and os.access("/dev/shm",os.W_OK) else None
     with tempfile.NamedTemporaryFile(suffix=".wav",delete=False,dir=_dir) as f:
         f.write(data); path=f.name
     try:
-        p=subprocess.run([exe,"-4" if mode=="FT4" else "-8","-d",str(depth),path],
+        # jt9 flags: -8=FT8, -5=FT4 (-4 is JT4 -- FT4 RX never decoded)
+        p=subprocess.run([exe,"-5" if mode in ("FT4","FT2") else "-8","-d",str(depth),path],
                          capture_output=True,text=True,timeout=60)
         lines=[]
         for l in p.stdout.splitlines():
             if re.match(r"\d{6}\s",l.strip()): lines.append(l.strip())
+        if mode=="FT2": lines=[_ft2_unstretch_line(l) for l in lines]
         return lines
     finally:
         try: os.unlink(path)
@@ -1710,7 +2116,7 @@ _PSK_GRID_RE=re.compile(r"^[A-R]{2}\d{2}([A-X]{2})?$")
 _PSK_CALL_RE=re.compile(r"^(?=.*\d)(?=.*[A-Z])[A-Z0-9/]{3,}$")
 def parse_ft_decode(line):
     """jt9 line -> dict(snr,df,message) or None."""
-    m=re.match(r"\d{6}\s+([+-]?\d+)\s+[+-]?[0-9.]+\s+(\d+)\s+~\s+(.+)$",str(line).strip())
+    m=re.match(r"\d{6}\s+([+-]?\d+)\s+[+-]?[0-9.]+\s+(\d+)\s+[~+]\s+(.+)$",str(line).strip())
     if not m: return None
     return {"snr":int(m.group(1)),"df":int(m.group(2)),"message":m.group(3).strip()}
 def ft_sender(message):
@@ -1768,7 +2174,7 @@ class PskReporter:
             with self.lock: n=len(self.queue); self.queue.clear(); self._due=None
             self.e.note(f"PSK Reporter spotting OFF ({n} queued spots dropped)")
     def add_decodes(self,lines,mode,base_freq,slot_time=None):
-        if mode not in ("FT8","FT4") or not self.enabled() or not base_freq: return 0
+        if mode not in FT_MODES or not self.enabled() or not base_freq: return 0
         mycall=str(self.e.settings.get("call","") or "").upper()
         if not mycall: return 0
         when=int(slot_time or time.time()); queued=0; now=time.time()
@@ -1945,7 +2351,7 @@ class Engine:
         self.aprs_stations={}; self.packet_log=[]; self.gps=None; self.update_status=""
         self.bbs=BBS(os.path.join(os.path.dirname(os.path.abspath(args.log)),"rigdeck-bbs.json"))
         self.conn={"state":"disconnected","peer":"","ns":0,"nr":0}
-        self.psk_rx=""; self._decoding=False; self._capturing=0; self.dt_median=None
+        self.psk_rx=""; self.jtty_rx=[]; self._jtty_busy=False; self._decoding=False; self._capturing=0; self.dt_median=None
         self._tx_slots=set(); self._tx_active_until=0; self._tx_started_at=0
         self._tx_gen=0; self._pending_tx_slot=None; self._last_tx_slot=0
         self._tx_wav_cache={}
@@ -2122,10 +2528,10 @@ class Engine:
                 if self._tx_active(): continue  # waterfall paused on TX
                 if not self.audio_in: continue
                 if time.time()-self._last_capture_row_at<0.6: continue
-                if self.radio.mode in ("FT8","FT4") and shutil.which("jt9"):
-                    period=7.5 if self.radio.mode=="FT4" else 15.0
+                if self.radio.mode in FT_MODES and shutil.which("jt9"):
+                    period=ft_period(self.radio.mode)
                     boundary=math.ceil((time.time()+0.2)/period)*period
-                    if boundary-time.time()<3.2: continue  # jt9 lead-in next
+                    if boundary-time.time()<min(3.2,period*0.45): continue  # jt9 lead-in next
                 if not _capture_lock.acquire(blocking=False): continue
                 try: made=self._waterfall_stream()
                 finally: _capture_lock.release()
@@ -2149,10 +2555,10 @@ class Engine:
                 if self._tx_active(): break  # TX started: pause waterfall
                 if self.audio_in and choose_audio_device(self.audio_in,"capture")[0]!=dev:
                     break
-                if self.radio.mode in ("FT8","FT4") and shutil.which("jt9"):
-                    period=7.5 if self.radio.mode=="FT4" else 15.0
+                if self.radio.mode in FT_MODES and shutil.which("jt9"):
+                    period=ft_period(self.radio.mode)
                     boundary=math.ceil((time.time()+0.2)/period)*period
-                    if boundary-time.time()<3.2: break
+                    if boundary-time.time()<min(3.2,period*0.45): break
                 r,_,_=select.select([proc.stdout],[],[],0.25)
                 if not r:
                     if proc.poll() is not None: break
@@ -2175,12 +2581,11 @@ class Engine:
     def _reserve_tx_slot(self,boundary):
         now=time.time()
         self._tx_slots={b for b in self._tx_slots if b>now-60}
-        self._tx_slots.add(int(boundary)); return int(boundary)
+        self._tx_slots.add(boundary); return boundary
     def _is_tx_slot(self,boundary):
         """True if this FT slot is reserved for / occupied by our TX."""
-        b=int(boundary)
-        if b in self._tx_slots: return True
-        period=7.5 if self.radio.mode=="FT4" else 15.0
+        if boundary in self._tx_slots: return True
+        period=ft_period(self.radio.mode)
         return self._tx_started_at<boundary+period and self._tx_active_until>boundary
     def _cat_retry(self):
         """USB serial settles after boot: if CAT got no answer at startup,
@@ -2232,14 +2637,14 @@ class Engine:
                         self.tx_enabled=False; self.auto="manual"; self.qso=None; self._tx_gen+=1; self._pending_tx_slot=None; self.radio.ptt(False); self.note("TX watchdog: TX off, Auto CQ/hunt off (operator absent; set watchdog 0 in Settings>TX to disable)",operate=True)
                 if time.time()-self._auto_tick_at>1.0:
                     self._auto_tick_at=time.time(); self.auto_tick()
-                if self.radio.mode in ("FT8","FT4"):
+                if self.radio.mode in FT_MODES:
                     # Slot-scheduled decode: trigger 4.5s before boundary so
                     # capture lead-in (boundary-2.5s) is never missed. Old
                     # fixed 7s timer phase drifted and skipped whole slots.
-                    period=7.5 if self.radio.mode=="FT4" else 15.0
+                    period=ft_period(self.radio.mode)
                     boundary=math.ceil((time.time()+0.2)/period)*period
-                    if boundary-time.time()<=4.5 and int(boundary)!=self._decode_attempted_boundary:
-                        self._decode_attempted_boundary=int(boundary)
+                    if boundary-time.time()<=min(4.5,period*0.6) and boundary!=self._decode_attempted_boundary:
+                        self._decode_attempted_boundary=boundary
                         self.decode_cycle()
                 elif time.time()-last_decode>3.5:
                     last_decode=time.time(); self.decode_cycle()
@@ -2254,7 +2659,7 @@ class Engine:
         # jt9 finished after next capture started, TX was scheduled into
         # that same slot, capture recorded own TX, RX slots never decoded.
         self.resolve_audio()
-        real=(self.radio.mode in ("FT8","FT4") and self.audio_in
+        real=(self.radio.mode in FT_MODES and self.audio_in
               and shutil.which("jt9"))
         if real:
             self._capturing+=1; self._decoding=True
@@ -2269,7 +2674,7 @@ class Engine:
                     _jt9_s=time.time()-_t0
                     self._last_rx_boundary=int(boundary)
                     self.add_decodes(lines)  # UI first, then TX decision
-                    _posted=time.time()-(boundary+(6.0 if self.radio.mode=="FT4" else 13.0))
+                    _posted=time.time()-(boundary+{"FT4":6.0,"FT2":3.0}.get(self.radio.mode,13.0))
                     self.auto_step(lines)  # TX decision before PSK/waterfall
                     try: self.pskreporter.add_decodes(lines,self.radio.mode,self.radio.freq,boundary)
                     except Exception as ex: self.note(f"PSK Reporter queue failed: {ex}")
@@ -2280,7 +2685,7 @@ class Engine:
                     # capture length grows to match so signal is not
                     # truncated. Damped (dt_auto_adjust): full gain
                     # overshot to negative DT.
-                    _new=dt_auto_adjust(self._dt_auto,dt,len(lines))
+                    _new=dt_auto_adjust(self._dt_auto,dt,len(lines),self.radio.mode)
                     if abs(_new-self._dt_auto)>0.05:
                         self.note(f"DT auto-align: median {dt:+.2f}s, capture offset "
                                   f"{self._dt_auto:+.2f} -> {_new:+.2f}s")
@@ -2315,7 +2720,7 @@ class Engine:
                         self._ntp_wait_noted=False
                         self.note(f"Clock NTP-synced (offset {ts['offset_s']}s, server {ts['server']})")
                     wav,boundary,start_err=capture_wav_aligned(
-                        self.radio.mode,self.audio_in,lead=2.5,
+                        self.radio.mode,self.audio_in,lead=min(2.5,ft_period(self.radio.mode)/3),
                         offset=float(self.settings.get("capture_offset_s",0) or 0)+self._dt_auto,
                         skip=self._is_tx_slot,
                         on_skip=lambda b: self.note(
@@ -2330,6 +2735,8 @@ class Engine:
                     self._capturing=max(0,self._capturing-1)
                     self._decoding=self._capturing>0
             threading.Thread(target=run_capture,daemon=True).start(); return
+        if self.radio.mode=="JTTY":
+            self.jtty_rx_cycle(); return
         lines=self.decoder.cycle(self.band) if self.settings.get("decoder_cmd") or self.args.decoder_cmd else []
         if not lines and time.time()-getattr(self,"_last_noradio_note",0)>60:
             self._last_noradio_note=time.time()
@@ -2337,11 +2744,41 @@ class Engine:
                       f"({self.audio_in_label}); jt9 {'found' if shutil.which('jt9') else 'NOT installed'}")
         self.add_decodes(lines)
         try:
-            period=7.5 if self.radio.mode=="FT4" else 15.0
+            period=ft_period(self.radio.mode)
             self.pskreporter.add_decodes(lines,self.radio.mode,self.radio.freq,
                                          int(time.time()//period*period))
         except Exception as ex: self.note(f"PSK Reporter queue failed: {ex}")
         self.auto_step(lines)
+    def jtty_rx_cycle(self):
+        """Continuous JTTY RX: 6s captures decoded near TX df (lowest
+        tone), messages appended to jtty_rx + Operate feed. Guarded so
+        captures never overlap; TX pauses RX (single audio owner)."""
+        self.resolve_audio()
+        if self._jtty_busy or not self.audio_in: return
+        self._jtty_busy=True
+        def run():
+            try:
+                wav=capture_wav(6,self.audio_in)
+                frames=jtty_decode_wav(wav,df=int(self.df))
+                if frames:
+                    text=jtty_message_text(frames)
+                    stamp=utcnow().strftime("%H:%M:%S")
+                    self.jtty_rx.append(f"{stamp} {frames[0]['freq']:.0f}Hz {text}")
+                    self.output.append(f"{stamp} JTTY {text}")
+                    self.note(f"JTTY RX: {text} ({len(frames)} frames)")
+            except Exception as e:
+                self.note(f"JTTY RX failed: {e}")
+            finally: self._jtty_busy=False
+        threading.Thread(target=run,daemon=True).start()
+    def jtty_send(self,text):
+        text=jtty_normalize(text)
+        if not text: raise ValueError("JTTY: empty message")
+        self.ensure_radio_usb("jtty-tx",mode="JTTY")
+        frames=len(jtty_pack_text(text))
+        ok=self.tx_audio(jtty_wav(text,df=int(self.df)),f"JTTY {text}",mode="JTTY")
+        self.jtty_rx.append(f"{utcnow().strftime('%H:%M:%S')} TX {text}")
+        self.note(f"JTTY TX: {text} ({frames} frames, {frames*1.888:.1f}s)")
+        return {"ok":bool(ok),"text":text,"frames":frames}
     def worked(self,call,band):
         r=self.log.db.execute("SELECT COUNT(*) FROM qso WHERE call=? AND band=?",(call.upper(),band)).fetchone()
         return r[0]>0 or self.worked_list.worked(call,band)
@@ -2363,17 +2800,17 @@ class Engine:
         # Scale BEFORE the slot wait: scaling 48k samples after the wait
         # pushed audio start late past boundary+0.5.
         if not _prescaled: wav=scale_wav(wav,level)
-        if slot_align and op_mode in ("FT8","FT4"):
-            period=7.5 if op_mode=="FT4" else 15.0
+        if slot_align and op_mode in FT_MODES:
+            period=ft_period(op_mode)
             now=time.time()
             # Never TX mid-slot / consecutive: a stale reservation moves to
             # the next slot that leaves an RX slot after the last TX.
             target=reserved if reserved and reserved>now else \
                 self._next_tx_slot(period,now)
             self._reserve_tx_slot(target)
-            # Nominal FT8 start is boundary+0.5s (jt9 DT=0 there; verified
-            # by loopback decode of the saved TX wav, DT=offset-0.5).
-            wait=(target+0.5)-time.time()
+            # Nominal start boundary+0.5s FT8/FT4, +0.25s FT2 (jt9 DT=0
+            # there; loopback-verified for all three).
+            wait=(target+(0.25 if op_mode=="FT2" else 0.5))-time.time()
             if wait>0.05:
                 self.note(f"TX waiting {wait:.1f}s for next {op_mode} slot {int(target)%86400}",operate=True)
                 time.sleep(wait)
@@ -2436,7 +2873,7 @@ class Engine:
                 self._auto_why_at=time.time()
                 self.note("Auto CQ not TX: TX disabled (Enable TX / tap Auto CQ again)",operate=True)
             return
-        period=7.5 if self.radio.mode=="FT4" else 15.0
+        period=ft_period(self.radio.mode)
         if not self.qso:
             # grace after a TX slot so we don't restart inside our own TX
             if time.time()<self._tx_active_until: return
@@ -2481,22 +2918,22 @@ class Engine:
         right behind it."""
         now=time.time() if now is None else now
         if self._pending_tx_slot and self._pending_tx_slot>now+0.4:
-            return int(self._pending_tx_slot)
+            return self._pending_tx_slot
         b=math.ceil((now+0.4)/period)*period
-        while int(b) in self._tx_slots or b<=self._last_tx_slot+period:
+        while b in self._tx_slots or b<=self._last_tx_slot+period:
             b+=period
-        return int(b)
+        return b
     def _tx_msg(self,msg,mode=None):
         # Operating mode captured at QSO start: if the operator clicked the
         # USB hardware-mode button (radio.mode="USB") while Auto CQ ran, the
         # old code fell through to a 2.0s tone_wav (48044B) instead of the
         # 12.6s FT8 wav. FT8/FT4 msgs always encode as FT8/FT4.
         op_mode=mode or (self.qso or {}).get("mode") or self.radio.mode
-        if op_mode not in ("FT8","FT4","FT-CW"): op_mode="FT8"
+        if op_mode not in FT_MODES+("FT-CW",): op_mode="FT8"
         self._tx_gen+=1; gen=self._tx_gen
         def tx():
             try:
-                if op_mode in ("FT8","FT4"):
+                if op_mode in FT_MODES:
                     # Encode+scale BEFORE reserving the slot (48k GFSK takes
                     # ~1s on the Pi; reserving first started audio late).
                     # CQ repeats hit the cache and reserve immediately.
@@ -2506,7 +2943,7 @@ class Engine:
                     if wav is None:
                         tones=ft8_tones(msg,op_mode)
                         wav=scale_wav(ft8_wav(tones,self.df,op_mode),level)
-                        expect=5.04 if op_mode=="FT4" else 12.64
+                        expect=ft_tx_seconds(op_mode)
                         if abs(wav_seconds(wav)-expect)>0.2:
                             raise RuntimeError(f"{op_mode} wav {wav_seconds(wav):.1f}s != {expect}s — TX aborted")
                         if len(self._tx_wav_cache)>=8: self._tx_wav_cache.clear()
@@ -2514,7 +2951,7 @@ class Engine:
                     if gen!=self._tx_gen:
                         self.note(f"TX superseded while encoding: {msg} not sent",operate=True)
                         return
-                    period=7.5 if op_mode=="FT4" else 15.0
+                    period=ft_period(op_mode)
                     reserved=self._next_tx_slot(period)
                     self._pending_tx_slot=reserved
                     self._last_tx_slot=reserved
@@ -2538,7 +2975,7 @@ class Engine:
         # another AC9HP RigDeck) must never create a logbook QSO.
         # Band/freq/mode/df/start are snapshotted: changing mode/band
         # mid-QSO (USB button) must not log the QSO as USB/wrong band.
-        _op=self.radio.mode if self.radio.mode in ("FT8","FT4","FT-CW") else "FT8"
+        _op=self.radio.mode if self.radio.mode in FT_MODES+("FT-CW",) else "FT8"
         self.qso={"call":call or "","step":0,"rst_s":"-10","rst_r":"-12","repeats":0,"mode":_op,"started_at":time.time(),
                   "stage":"hunt" if call else "cq","got_report":False,"grid":(grid or "").upper(),
                   "band":self.band,"freq":int(self.radio.freq),"df":int(self.df),
@@ -2684,7 +3121,8 @@ class Engine:
         for row in self.log.db.execute(q+" ORDER BY id"):
             call,band,mode,freq,rs,rr,grid,date,ton,comment,name,op,sig=row
             def f(n,v): return f"<{n}:{len(str(v))}>{v}" if v not in ("",None) else ""
-            out.append(" ".join(x for x in [f("CALL",call),f("BAND",band),f("MODE",mode),
+            _mode,_sub=("MFSK",mode) if str(mode).upper() in ("FT2","JTTY") else (mode,"")
+            out.append(" ".join(x for x in [f("CALL",call),f("BAND",band),f("MODE",_mode),f("SUBMODE",_sub),
                 f("FREQ",f"{freq/1e6:.6f}"),f("RST_SENT",rs),f("RST_RCVD",rr),f("GRIDSQUARE",grid),
                 f("QSO_DATE",date),f("TIME_ON",ton),f("NAME",name),f("COMMENT",comment),
                 f("OPERATOR",op),f("MY_SIG_INFO",sig),"<EOR>"] if x))
@@ -2695,7 +3133,9 @@ class Engine:
             fields={m.group(1).upper():m.group(3) for m in re.finditer(r"<([A-Za-z_]+):(\d+)>([^<]*)",rec)}
             if "CALL" not in fields: continue
             freq=int(float(fields.get("FREQ","14.074"))*1e6)
-            self.log.add(fields["CALL"],fields.get("BAND",band_for_freq(freq)),fields.get("MODE","FT8"),
+            _m=fields.get("SUBMODE","").upper()
+            self.log.add(fields["CALL"],fields.get("BAND",band_for_freq(freq)),
+                         _m if _m in ("FT2","JTTY","FT4") else fields.get("MODE","FT8"),
                          freq,fields.get("RST_SENT",""),fields.get("RST_RCVD",""),fields.get("GRIDSQUARE",""),
                          fields.get("COMMENT","imported")); n+=1
         return n
@@ -2719,7 +3159,7 @@ class Engine:
                     try: when=datetime.datetime.strptime(row[0]+row[1],"%Y%m%d%H%M%S").replace(tzinfo=datetime.timezone.utc)
                     except Exception: pass
                     comment,name,operator=row[2] or "",row[3] or "",row[4] or operator
-                hz=int(freq)+((int(self.df) if df is None else int(df)) if str(mode).upper() in ("FT8","FT4") else 0)
+                hz=int(freq)+((int(self.df) if df is None else int(df)) if str(mode).upper() in FT_MODES+("JTTY",) else 0)
                 pkts=[wsjtx_heartbeat(),
                       wsjtx_qso_logged(call.upper(),grid,hz,str(mode).upper(),rst_s,rst_r,
                                        comment,name,when,operator,
@@ -2793,7 +3233,7 @@ class Engine:
           "tx_enabled":self.tx_enabled,"auto":self.auto,"df":self.df,"last_tx":self.last_tx,"log_count":self.log.count(),
           "decodes":self.decodes[-60:],"activity":self.activity[-60:],"diagnostics":self.activity[-60:],
           "output":list(reversed(self.output[-120:])),"qso":self.qso,"qso_status":self.qso_status(),
-          "settings":_redact(self.settings),"bbs":self.bbs.msgs[-50:],"conn":self.conn,"psk_rx":self.psk_rx,"radios":[{"id":r[0],"name":r[1],"family":r[2],"baud":r[3],"note":r[5]} for r in RADIOS],
+          "settings":_redact(self.settings),"bbs":self.bbs.msgs[-50:],"conn":self.conn,"psk_rx":self.psk_rx,"jtty_rx":self.jtty_rx[-50:],"radios":[{"id":r[0],"name":r[1],"family":r[2],"baud":r[3],"note":r[5]} for r in RADIOS],
           "ports":Radio.find_ports(),"bands":[b[0] for b in ALL_BANDS],"modes":ALL_MODES,
           "radio_diag":self.radio.diag,"ptt_method":self.radio.ptt_method,"bound_ports":self.bound_ports,
           "time_sync":time_sync_status(),"dt_median":self.dt_median,
@@ -3102,12 +3542,14 @@ def make_handler(engine):
                 elif action=="band":
                     e.band=b["band"]
                     freq=dict(ALL_BANDS).get(e.band,14074000)
-                    if r.mode=="FT4": freq=FT4_FREQ.get(e.band,freq)
-                    elif r.mode=="FT-CW": freq=FTCW_FREQ.get(e.band,freq)
-                    elif r.mode=="PSK31": freq=PSK_FREQ.get(e.band,freq)
-                    elif r.mode in ("APRS","PKT"): freq=int(e.settings.get("aprs_freq",144390000))
+                    freq=mode_freq(e.band,r.mode,freq)
+                    if r.mode in ("APRS","PKT"): freq=int(e.settings.get("aprs_freq",144390000))
                     r.set_freq(freq); e.ensure_radio_usb(f"band {e.band}"); e.persist_state(force=True)
-                elif action=="mode": r.set_mode(b["mode"]); e.ensure_radio_usb(f"mode {b['mode']}"); e.persist_state(force=True)
+                elif action=="mode":
+                    r.set_mode(b["mode"])
+                    _f=mode_freq(e.band,b["mode"],r.freq)
+                    if _f!=r.freq: r.set_freq(_f)
+                    e.ensure_radio_usb(f"mode {b['mode']}"); e.persist_state(force=True)
                 elif action=="freq": r.set_freq(int(float(b["mhz"])*1e6)); e.band=band_for_freq(r.freq); e.ensure_radio_usb("freq change"); e.persist_state(force=True)
                 elif action=="df": e.df=max(0,min(3000,int(b["df"]))); e.persist_state(force=True)
                 elif action=="tx":
@@ -3168,6 +3610,16 @@ def make_handler(engine):
                 e.tx_audio(psk31_wav(b.get("text","")),f"PSK31 {b.get('text','')}")
                 e.note(f"PSK31 TX: {b.get('text','')} ({len(bits)} bits)")
                 return {"ok":True,"bits":bits}
+            if path=="/api/jtty_send":
+                try: return e.jtty_send(b.get("text",""))
+                except Exception as ex: return {"ok":False,"error":str(ex)}
+            if path=="/api/jtty_log":
+                call=str(b.get("call","")).strip().upper()
+                if not call: return {"ok":False,"error":"enter callsign"}
+                rid=e.log_qso(call,e.band,"JTTY",r.freq,
+                              str(b.get("rst_s","599")),str(b.get("rst_r","599")),
+                              str(b.get("grid","")).upper(),comment="JTTY")
+                return {"ok":True,"id":rid,"log_count":e.log.count()}
             if path=="/api/aprs_beacon":
                 lat=float(b.get("lat") or e.settings.get("lat") or grid_to_latlon(e.settings["grid"])[0])
                 lon=float(b.get("lon") or e.settings.get("lon") or grid_to_latlon(e.settings["grid"])[1])
@@ -3210,10 +3662,8 @@ def make_handler(engine):
                     r.set_mode(b["last_mode"])
                 if b.get("last_band") in dict(ALL_BANDS) and b["last_band"]!=e.band:
                     e.band=b["last_band"]; freq=dict(ALL_BANDS)[e.band]
-                    if r.mode=="FT4": freq=FT4_FREQ.get(e.band,freq)
-                    elif r.mode=="FT-CW": freq=FTCW_FREQ.get(e.band,freq)
-                    elif r.mode=="PSK31": freq=PSK_FREQ.get(e.band,freq)
-                    elif r.mode in ("APRS","PKT"): freq=int(e.settings.get("aprs_freq",144390000))
+                    freq=mode_freq(e.band,r.mode,freq)
+                    if r.mode in ("APRS","PKT"): freq=int(e.settings.get("aprs_freq",144390000))
                     r.set_freq(freq); e.ensure_radio_usb("settings band/mode")
                 if "last_band" in b or "last_mode" in b: e.persist_state(force=True)
                 e.save_settings(); e.resolve_audio(note=True)
@@ -3298,6 +3748,11 @@ def make_handler(engine):
                 if b.get("kind")=="psk":
                     text,_=psk31_decode_wav(wav); e.psk_rx=(e.psk_rx+text)[-2000:]
                     return {"ok":True,"text":text}
+                if b.get("kind")=="jtty":
+                    frames=jtty_decode_wav(wav,df=int(e.df))
+                    text=jtty_message_text(frames)
+                    if text: e.jtty_rx.append(f"{utcnow().strftime('%H:%M:%S')} {text}")
+                    return {"ok":True,"text":text,"frames":frames}
                 frames=afsk1200_decode_wav(wav)
                 for fr in frames: e.packet_log.append(fr)
                 return {"ok":True,"frames":frames}
@@ -3463,7 +3918,7 @@ table{border-collapse:collapse} td,th{border:1px solid #3a5a7a;padding:4px 8px}
 </div>
 <div class=tab id=tab-logger><h3>SSB / CW logger</h3>
 <input id=lcall placeholder="Callsign (Tab/Enter = QRZ name lookup)" onblur="qrzLookup()" onkeydown="if(event.key=='Enter'){event.preventDefault();qrzLookup()}"><input id=lmhz placeholder="MHz (blank=radio)">
-<select id=lmode><option>SSB</option><option>CW</option><option>FT8</option><option>FT4</option><option>PSK31</option></select>
+<select id=lmode><option>SSB</option><option>CW</option><option>FT8</option><option>FT4</option><option>FT2</option><option>JTTY</option><option>PSK31</option></select>
 <input id=lrsts placeholder="RST sent"><input id=lrstr placeholder="RST rcvd">
 <input id=lname placeholder=Name><input id=lgrid placeholder=Grid><input id=lcomment placeholder=Note>
 <button onclick="logManual()">LOG</button><button onclick="qrzLookup(1)">QRZ lookup</button><span id=lmsg></span>
@@ -3483,6 +3938,25 @@ table{border-collapse:collapse} td,th{border:1px solid #3a5a7a;padding:4px 8px}
 <div class=tab id=tab-psk><h3>PSK31</h3><div id=pskrx style="font-family:monospace"></div>
 <input id=psktx size=60 placeholder="Type and Send"><button onclick="post('/api/psk_send',{text:document.getElementById('psktx').value}).then(()=>refresh())">Send</button>
 <button onclick="post('/api/rx_capture',{kind:'psk',seconds:10}).then(r=>pskrx.textContent=r.text)">Capture+decode PSK31 RX (10s)</button></div>
+<div class=tab id=tab-jtty><h3>JTTY (WSJT-X 3.2 keyboard mode, experimental)</h3>
+<p>Set mode JTTY on Operate (20m dial 14.090 USB, df = lowest tone, default 1500).
+RX decodes near your df while JTTY mode is selected. Macros pack structured
+frames; free text packs automatically. Log the QSO manually below.</p>
+<div id=jttyrx style="font-family:monospace;white-space:pre-wrap"></div>
+<input id=jttytx size=60 maxlength=80 placeholder="Type and Send (80 chars max)">
+<button onclick="jttySend(document.getElementById('jttytx').value)">Send</button>
+<div class=row>
+<button onclick="jttySend('CQ '+S.settings.call+' CQ')">CQ</button>
+<button onclick="jttySend(document.getElementById('jttyhis').value+' 599 '+document.getElementById('jttyexch').value)">His + 599 exch</button>
+<button onclick="jttySend(document.getElementById('jttyhis').value+' TU')">His TU</button>
+<button onclick="jttySend('AGN?')">AGN?</button>
+<button onclick="jttySend('QSL TU')">QSL TU</button>
+<button onclick="post('/api/rx_capture',{kind:'jtty',seconds:8}).then(r=>alert(r.text||'no JTTY decoded'))">Capture+decode RX (8s)</button>
+</div>
+<input id=jttyhis placeholder="His call" size=12><input id=jttyexch placeholder="Exchange (001 / IN / EM69)" size=22>
+<input id=jttygrid placeholder="His grid" size=10>
+<button onclick="post('/api/jtty_log',{call:document.getElementById('jttyhis').value,grid:document.getElementById('jttygrid').value,rst_s:'599 '+document.getElementById('jttyexch').value}).then(r=>alert(r.ok?'Logged JTTY QSO':'Error: '+r.error))">LOG JTTY QSO</button>
+</div>
 <div class=tab id=tab-aprs><h3>Packet / APRS (2m FM)</h3>
 <button onclick="post('/api/aprs_beacon',{}).then(r=>{alert(r.info);refresh()})">Send position beacon</button>
 <input id=amsgto placeholder="To call"><input id=amsgtxt placeholder=Message>
@@ -3581,7 +4055,7 @@ async function doPower(a){if(!confirm(a=='reboot'?'Reboot the Pi now?':'Shut dow
 async function doUpdate(){if(!confirm('Download latest RigDeck-Surface from GitHub and restart?'))return;
  $('updstat').textContent='Updating…';let r=await post('/api/update',{});$('updstat').textContent=r.message;
  if(r.ok)setTimeout(()=>location.reload(),6000)}
-const TABS=[['operate','Operate'],['logger','SSB/CW Log'],['logbook','Logbook'],['psk','PSK31'],['aprs','Packet/APRS'],['trainer','CW Trainer'],['map','Map'],['bbs','BBS/Packet'],['settings','Settings']];
+const TABS=[['operate','Operate'],['logger','SSB/CW Log'],['logbook','Logbook'],['psk','PSK31'],['jtty','JTTY'],['aprs','Packet/APRS'],['trainer','CW Trainer'],['map','Map'],['bbs','BBS/Packet'],['settings','Settings']];
 const SETSUB=[['general','General'],['radio','Radio'],['audio','Audio'],['tx','TX'],['ft8','FT8'],['logbook','Logbook'],['network','Network/Multi'],['logs','Logs/Diag'],['power','Power']];
 $('tabs').innerHTML=TABS.map(t=>`<button id="tabbtn-${t[0]}" class="${t[0]=='operate'?'on':''}" onclick="showTab('${t[0]}')">${t[1]}</button>`).join('');
 $('setsub').innerHTML=SETSUB.map(t=>`<button id="setbtn-${t[0]}" onclick="showSettings('${t[0]}')">${t[1]}</button>`).join('');
@@ -3601,7 +4075,10 @@ function showSettings(sub){curSub=sub;$('setsub').style.display='flex';
   document.querySelectorAll('[data-setgroup]').forEach(el=>el.style.display=el.dataset.setgroup==sub?'':'none')}}
 async function copyAllLogs(btn){let t=await (await fetch('/logs/all.txt')).text();
  $('logview').textContent=t;copyText(t,btn)}
-function render(s){S=s;
+async function jttySend(t){if(!t||!t.trim()){alert('Type a JTTY message first');return}
+ let r=await post('/api/jtty_send',{text:t});if(!r.ok)alert('JTTY TX failed: '+(r.error||''));refresh()}
+function render(s){S=s;let jr=document.getElementById('jttyrx');
+ if(jr)jr.textContent=(s.jtty_rx||[]).join('\n');
  $('hdr').textContent=`${s.freq_mhz} MHz  ${s.band}  ${s.mode}   ${s.utc} UTC   ${s.no_radio?'NO RADIO — '+s.radio_status:s.radio_status}   Log: ${s.log_count}   ${s.version}${s.commit?' @'+s.commit:''}`+
   (s.radio_mode_warning?'   '+s.radio_mode_warning:'')+
   (s.time_sync&&!s.time_sync.synced?'   ⚠ CLOCK NOT NTP-SYNCED':'')+
@@ -3836,7 +4313,7 @@ def _sim_dx_call(rng,used):
             grid=field+str(rng.randrange(10))+str(rng.randrange(10))
             return call,grid
     raise AssertionError("sim: could not mint a unique DX call")
-def sim_two_units(seed=20261229,count=24,verbose=False):
+def sim_two_units(seed=20261229,count=24,verbose=False,mode="FT8"):
     rng=random.Random(seed); tmp=tempfile.mkdtemp(prefix="rigdeck-sim-")
     # No background threads in sim: worker decode/auto_tick, waterfall
     # arecord, peer broadcast and PSK flush would race the slot driver.
@@ -3858,7 +4335,7 @@ def sim_two_units(seed=20261229,count=24,verbose=False):
             e._tx_msg=lambda msg,mode=None: e.sent.append(msg)
             e.settings.update({"call":call,"grid":grid,"watchdog_min":0,
                                "log_proto":"none","pskreporter":1})
-            e.tx_enabled=True; e.radio.mode="FT8"
+            e.tx_enabled=True; e.radio.mode=mode
             return e
         A=unit("a","AC9HP","EM69"); B=unit("b","DL2XYZ","JO62")
         def line(msg,snr,df,annot=""):
@@ -3867,21 +4344,24 @@ def sim_two_units(seed=20261229,count=24,verbose=False):
             # Virtual audio loopback sample: real GFSK wav from sync tones
             # seeded by the message; constant envelope, no pauses/gaps.
             h=hashlib.sha256(msg.encode()).digest()
-            tones=[3,1,4,0,6,5,2]+[h[i%32]%8 for i in range(65)]+[3,1,4,0,6,5,2]
-            wav=ft8_wav(tones,df,"FT8",rate=12000)
-            assert abs(wav_seconds(wav)-12.64)<0.05,(msg,wav_seconds(wav))
+            if mode=="FT8":
+                tones=[3,1,4,0,6,5,2]+[h[i%32]%8 for i in range(65)]+[3,1,4,0,6,5,2]
+            else:
+                tones=[h[i%32]%4 for i in range(105)]
+            wav=ft8_wav(tones,df,mode,rate=12000)
+            assert abs(wav_seconds(wav)-ft_tx_seconds(mode))<0.05,(msg,wav_seconds(wav))
             _rate,s=wav_samples(wav); win=_rate//4
             rms=[math.sqrt(sum(x*x for x in s[i:i+win])/win)
                  for i in range(0,len(s)-win,win)]
             assert min(rms)>0.35*max(rms),(msg,min(rms),max(rms))  # no gaps
-            row=spectrum_row_from_samples([x*32768 for x in s[len(s)//2:len(s)//2+2048]])
-            peak=max(range(256),key=lambda i:row[i])*3000/256
-            assert abs(peak-df)<250,(msg,df,peak)
+            seg=s[len(s)//2:len(s)//2+4096]
+            peak=max(range(300,2901,25),key=lambda f:_goertzel_fast(seg,_rate,f))
+            assert df-100<peak<df+250,(msg,df,peak)  # tones span df..df+167
             stats["audio_checked"]+=1
         used=set()
         for qi in range(count):
             dx,grid=_sim_dx_call(rng,used); stats["calls"].append(dx)
-            band,freq=_SIM_BANDS[qi%len(_SIM_BANDS)]
+            band,_f8=_SIM_BANDS[qi%len(_SIM_BANDS)]; freq=mode_freq(band,mode,_f8)
             df=rng.randrange(600,2401,10)
             # B is a brand-new station: fresh log/worked list, new call.
             B.settings.update({"call":dx,"grid":grid})
@@ -3889,7 +4369,7 @@ def sim_two_units(seed=20261229,count=24,verbose=False):
             B.worked_list.entries={}; B.worked_list._cb=set()
             B.worked_list._reset(B.worked_list.epoch+1)
             for e in (A,B):
-                e.band=band; e.radio.freq=freq; e.radio.mode="FT8"; e.df=df
+                e.band=band; e.radio.freq=freq; e.radio.mode=mode; e.df=df
                 e.qso=None; e.auto="manual"; e.tx_enabled=True; e.sent.clear()
             cq_unit,hunt_unit=(A,B) if qi%2==0 else (B,A)
             a_log0=A.log.count()
@@ -3900,8 +4380,8 @@ def sim_two_units(seed=20261229,count=24,verbose=False):
             assert parse_cq(line(cq_msg,-10,df))==(cq_call,cq_grid),cq_msg
             assert ft_sender(cq_msg)==(cq_call,cq_grid),cq_msg
             hunt_unit.pskreporter.add_decodes(
-                [line(cq_msg,-9,df)],"FT8",freq,1700000000+qi*900)
-            _spot=hunt_unit.pskreporter.queue.get((cq_call,band,"FT8"))
+                [line(cq_msg,-9,df)],mode,freq,1700000000+qi*900)
+            _spot=hunt_unit.pskreporter.queue.get((cq_call,band,mode))
             assert _spot and _spot["locator"]==cq_grid and _spot["freq"]==freq+df,_spot
             cq_unit.set_auto("autocq"); hunt_unit.set_auto("autohunt")
             assert cq_unit.sent and cq_unit.sent[-1].startswith("CQ "),cq_unit.sent
@@ -3944,7 +4424,7 @@ def sim_two_units(seed=20261229,count=24,verbose=False):
             # Logging accuracy, both ends: call/grid/band/mode/freq and
             # RSTs exactly as exchanged on the wire.
             arow=A.log.rows()[-1]; brow=B.log.rows()[-1]
-            assert arow[0]==dx and arow[1]==band and arow[2]=="FT8" and arow[3]==freq,arow
+            assert arow[0]==dx and arow[1]==band and arow[2]==mode and arow[3]==freq,arow
             assert arow[6]==grid,(qi,dx,arow,seen)  # hunt grid must survive
             assert brow[0]=="AC9HP" and brow[1]==band and brow[6]=="EM69",brow
             sent_reports=[m for m in seen if re.search(r" R?[+-]\d\d$",m)]
@@ -3957,8 +4437,9 @@ def sim_two_units(seed=20261229,count=24,verbose=False):
                 assert mine and row[4]==mine[0],(qi,dx,row,seen)
                 assert theirs and row[5]==theirs[-1],(qi,dx,row,seen)
             adif=A.adif().strip().splitlines()[-1]
+            _mode_frag=("<MODE:4>MFSK","<SUBMODE:3>FT2") if mode=="FT2" else (f"<MODE:{len(mode)}>{mode}",)
             for frag in (f"<CALL:{len(dx)}>{dx}",f"<GRIDSQUARE:{len(grid)}>{grid}",
-                         f"<BAND:{len(band)}>{band}","<MODE:3>FT8",
+                         f"<BAND:{len(band)}>{band}")+_mode_frag+(
                          f"<RST_SENT:{len(arow[4])}>{arow[4]}",
                          f"<RST_RCVD:{len(arow[5])}>{arow[5]}"):
                 assert frag in adif,(qi,dx,frag,adif)
@@ -4354,6 +4835,10 @@ def selftest():
         assert abs(wav_seconds(ft8_wav(tones,1500,"FT8"))-12.64)<0.01
         tones4=ft8_tones("CQ AC9HP EM69","FT4"); assert len(tones4)==105, tones4
         assert abs(wav_seconds(ft8_wav(tones4,1500,"FT4"))-5.04)<0.01
+        tones2=ft8_tones("CQ AC9HP EM69","FT2"); assert tones2==tones4
+        assert abs(wav_seconds(ft8_wav(tones2,1500,"FT2"))-2.52)<0.01
+        assert ft_period("FT2")==3.75 and FT2_FREQ["20m"]==14084000
+        assert FT2_FREQ["40m"]==7062000 and JTTY_FREQ["20m"]==14090000
     finally: os.environ["PATH"]=oldpath
     # USB audio auto-detect: mock arecord -l / /proc/asound/cards (SignaLink vs HDMI)
     mock_arecord="""**** List of CAPTURE Hardware Devices ****
@@ -4774,7 +5259,7 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
     assert e._next_tx_slot(15.0,now=_now+2)==_now+30  # supersede same slot
     e._pending_tx_slot=None; e._last_tx_slot=0; e._tx_slots=set()
     import inspect as _insp
-    assert "FT8" in _insp.getsource(Engine._worker) and "_decode_attempted_boundary" in _insp.getsource(Engine._worker)
+    assert "FT_MODES" in _insp.getsource(Engine._worker) and "_decode_attempted_boundary" in _insp.getsource(Engine._worker)
     assert "process" in _insp.getsource(Engine.decode_cycle) and "_is_tx_slot" in _insp.getsource(Engine.decode_cycle)
     e.tx_enabled=True; e.auto="autocq"; e.qso=None; _tx=[]
     e._tx_msg=lambda m:_tx.append(m)
@@ -4874,6 +5359,27 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
     assert e.qso and not e.qso["call"]
     e.set_auto("manual"); assert e.auto=="manual" and e.qso is None
     e.tx_enabled=False
+    # JTTY golden vectors (jtty_source_encoding.txt) pack+render exact
+    for _txt,_want in (("CQ K1ABC CQ",0x026F78D41),("599 123",0x20007B009),
+                       ("599 CA",0x2001BA019),("1D EMA",0x082C58029),
+                       ("AGN?",0x49),("FN42",0x04A198049),("HELLO",0x11395558D)):
+        _ws=jtty_pack_text(_txt); assert len(_ws)==1,(_txt,_ws)
+        assert ((_ws[0]<<2)|1)==_want,(_txt,hex((_ws[0]<<2)|1))
+        assert _jtty_render(_want)[0].rstrip()==_txt,(_txt,_jtty_render(_want))
+    assert _jtty_render(0x00B790D29)[0].rstrip()=="599 05 NWT"
+    assert _jtty_render(0x204E42D39)[0].rstrip()=="599 156 1749"
+    assert _jtty_render(0x1) is None  # all-zero grammar sentinel invalid
+    # JTTY wav loopback with noise, structured + TEXT5 frames
+    for _msg in ("CQ AC9HP CQ","K1ABC 599 001","HELLO WORLD"):
+        _rate,_s=wav_samples(jtty_wav(_msg,df=1500,rate=12000))
+        _rng=random.Random(3)
+        _s=[0.0]*6000+_s+[0.0]*6000
+        _s=[x+_rng.gauss(0,0.02) for x in _s]
+        _frames=jtty_decode_wav(samples_wav(_s,12000),df=1500)
+        assert jtty_message_text(_frames)==_msg,(_msg,_frames)
+    # FT2 two-unit sim (sequencer/logging/ADIF MFSK-FT2/PSK/banner)
+    _sim2=sim_two_units(seed=99,count=14,mode="FT2")
+    assert _sim2["qsos"]==14,_sim2
     _sim=sim_two_units(seed=20261229,count=24)
     assert _sim["qsos"]==24 and _sim["audio_checked"]>=8,_sim
     print(f"SIM OK: {_sim['qsos']} two-unit QSOs, {_sim['tx']} TX, "

@@ -221,7 +221,26 @@ checked 2026-12-28; tkinter/VNC GUI aligned too, shared DB + settings):
   `scp pi@rigdeck.local:/home/pi/.rigdeck-web.json .`,
   `ssh pi@rigdeck.local journalctl -u rigdeck-web -n 500 --no-pager`.
 - **FT8/FT4 decode**: firstboot installs `wsjtx` (jt9/ft8code); with a real
-  radio the web worker captures ALSA audio and runs `jt9 -8/-4`.
+  radio the web worker captures ALSA audio and runs `jt9 -8/-5`
+  (-4 is JT4; FT4 is -5).
+- **FT2** (experimental, IU8LMC/Decodium + WSJT-X Improved): FT4 coding
+  at double symbol rate — 105 tones, 24 ms symbol, 2.52 s TX in 3.75 s
+  slots, same sequencer/hunt/CQ/logging as FT8 (ADIF MFSK/FT2, PSK
+  Reporter mode FT2). TX tones from `ft4code`; RX time-stretches the
+  capture 2x into an FT4 waveform for stock `jt9 -5` (loopback-verified
+  against real jt9). Dials: 20m 14.084, 40m 7.062, 80m 3.578, etc.
+  Clock must be tight (NTP); decode must finish inside the 3.75 s slot,
+  so keep decode depth 1-2 on the Pi. Not yet on-air verified.
+- **JTTY** (WSJT-X 3.2 keyboard mode, experimental): JTTY tab with
+  continuous RX near your df, free-text send (80 chars), CQ/exchange/TU
+  macros, manual QSO log (ADIF MFSK/JTTY). 4-GFSK 31.25 baud, 1.888 s
+  frames; source grammar per `jtty_source_encoding.txt` (golden
+  vectors verified), structured atoms packed minimum-frame with TEXT5
+  fallback, all families rendered on RX. Dials preliminary: 20m
+  14.090 USB meeting place, 40m 7.090, 80m 3.575. CRC/FEC conventions
+  follow the published spec; not yet verified against a WSJT-X 3.2
+  reference waveform or on air — test against WSJT-X 3.2 before
+  relying on it.
 - **No demo mode**: no fake decodes/signals; header shows NO RADIO + CAT
   error, real audio decodes still run if a codec is present.
 - **Band/freq/mode persist**: every band/mode/freq/df change (and knob tuning
@@ -251,7 +270,7 @@ checked 2026-12-28; tkinter/VNC GUI aligned too, shared DB + settings):
   port, baud, PTT, audio in/out, log protocol, directed CQ, watchdog, TX
   level, WPM, APRS freq, GPS port, ALC target, band/mode defaults) are
   dropdowns with the current value selected.
-- **PSK Reporter spotting** (default on, Settings>FT8 checkbox): FT8/FT4 decodes
+- **PSK Reporter spotting** (default on, Settings>FT8 checkbox): FT8/FT4/FT2 decodes
   uploaded as IPFIX UDP datagrams to report.pskreporter.info:4739, receiver =
   Settings call/grid, software `RigDeck-Pi`. First datagram ~20s after first
   spots, then every ~5 min (or when full); each callsign at most once/5 min.
