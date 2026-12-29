@@ -3,14 +3,12 @@
 
 Reuses rigdeck_surface.py (same directory / /opt/rigdeck): Log (same SQLite
 schema + same DB file as the tkinter GUI, so logs are interchangeable),
-BANDS, Decoder (demo / --decoder-cmd), waterfall_row/audio_row.
+BANDS, Decoder (--decoder-cmd), audio_row. No demo/fake data.
 Serve: python3 rigdeck_web.py --port 80 --fallback-port 8080 --log /home/pi/rigdeck-log.db
 Then http://rigdeck.local/ (port 80 like other RigDecks; :8080 fallback)
 
-Honest limits: real FT8/FT4 decode needs --decoder-cmd (e.g. jt9) or it is
-labelled DEMO; FT8 TX encoding is not implemented (PTT + tone only, see
-README gaps); packet/APRS audio modem is AFSK TX + frame codec, RX decode
-of real audio is not implemented.
+No radio/audio -> NO RADIO status + connection errors, never fake decodes.
+Real FT8/FT4 decode via jt9 on USB codec audio, slot-aligned.
 """
 import argparse, datetime, glob, hashlib, io, json, math, os, random, re, shutil
 import socket, sqlite3, struct, subprocess, sys, tempfile, threading, time
@@ -58,13 +56,7 @@ except Exception:  # standalone fallback (same schema/conventions)
                     out = subprocess.run(self.decoder_cmd, shell=True, capture_output=True, text=True, timeout=20).stdout
                     return [l for l in out.splitlines() if l.strip()]
                 except Exception as e: return [f"decoder error: {e}"]
-            lines = []
-            for _ in range(self.rng.randint(3,7)):
-                call = self.rng.choice(["W1AW","K3LR","N8IE","KB9BVN","W0EB","KG5ZID","JA1XYZ","G4XYZ"])
-                snr = self.rng.randint(-22,5)
-                msg = f"CQ {call} {self.rng.choice(['EM78','EN61','FN42','IO91'])}" if self.rng.random()<.6 else f"AC9HP {call} {snr:+03d}"
-                lines.append(f"{utcnow():%H%M%S} {snr:+3d}  0.1 {self.rng.randrange(300,2600,10):4d} ~  {msg}   [DEMO]")
-            return lines
+            return []  # no demo/fake decodes
     def waterfall_row(width=96, t=None, tx_df=1200):
         t = time.time() if t is None else t; rng = random.Random(int(t*2))
         row = [rng.uniform(0.05,0.25) for _ in range(width)]
@@ -191,7 +183,7 @@ class Radio:
         self.port, self.ptt_method = port, ptt_method
         self.ser = None; self.demo = True; self.diag = []
         self.freq, self.mode, self.tx = 14074000, "FT8", False
-        self.status = "DEMO (no radio)"; self.meter = {}
+        self.status = "NO RADIO (not connected)"; self.meter = {}
     @staticmethod
     def find_ports():
         return sorted(glob.glob("/dev/ttyACM*")+glob.glob("/dev/ttyUSB*")+glob.glob("/dev/serial/by-id/*"))
@@ -204,12 +196,12 @@ class Radio:
         if not self.port:
             ports = [p for p in self.find_ports() if "by-id" not in p]
             if not ports:
-                self.status = "DEMO (no serial port found)"; self.diag.append(self.status); return False
+                self.status = "NO RADIO (no serial port found)"; self.diag.append(self.status); return False
             self.port = ports[0]
         if self.family == "auto":
             found = self.probe(self.port)
             if not found:
-                self.status = f"DEMO (no answer on {self.port})"; self.diag.append(self.status); return False
+                self.status = f"NO RADIO (CAT no answer on {self.port})"; self.diag.append(self.status); return False
             self.family, self.baud, self.addr, self.name = found
         # TS-2000 (and Kenwood generally): if default baud gets no answer, try
         # other menu bauds and RTS/DTR combos (CT-63 etc cables differ).
@@ -234,7 +226,7 @@ class Radio:
                     self.status = f"{self.name} on {self.port} @{baud}"
                     return True
                 self.ser.close(); self.ser = None; self.demo = True
-        self.status = (f"DEMO (no answer on {self.port}; tried "
+        self.status = (f"NO RADIO (CAT no answer on {self.port}; tried "
                        f"{'/'.join(str(b) for b in bauds)}, RTS/DTR combos)")
         self.diag.append(self.status)
         if self.family=="ts2000":
@@ -908,7 +900,7 @@ class BBS:
         return "BBS commands: L list, R n read, S TO SUBJ BODY send, K n kill"
 def radio_alc(radio):
     """Read ALC where CAT supports it; returns (value0-255 or None, note)."""
-    if radio.demo: return None,"demo/no radio"
+    if radio.demo: return None,"no radio"
     fam=radio.family
     try:
         if fam in ("civ","xiegu"):
@@ -1105,10 +1097,10 @@ class Engine:
                          self.settings.get("ptt_method","cat"))
         if not args.demo:
             try: self.radio.connect()
-            except Exception as e: self.radio.status=f"DEMO (connect failed: {e})"
+            except Exception as e: self.radio.status=f"NO RADIO (connect failed: {e})"
         self.audio_in=self.audio_out=self.audio_in_label=self.audio_out_label=""
         self.resolve_audio()
-        self.decoder=Decoder(demo=self.radio.demo, decoder_cmd=args.decoder_cmd or self.settings.get("decoder_cmd") or None)
+        self.decoder=Decoder(demo=False, decoder_cmd=args.decoder_cmd or self.settings.get("decoder_cmd") or None)
         self.band="20m"; self.tx_enabled=False; self.auto="manual"; self.df=1500
         self.decodes=[]; self.activity=[f"RigDeck Web {VERSION} ready — {self.radio.status}",
             f"Audio in {self.audio_in or 'NONE'} ({self.audio_in_label}); out {self.audio_out or 'default'} ({self.audio_out_label})"]
@@ -1119,7 +1111,7 @@ class Engine:
         self.conn={"state":"disconnected","peer":"","ns":0,"nr":0}
         self.psk_rx=""; self._decoding=False; self.dt_median=None
         self.version_commit=self._read_commit()
-        self.spec_row=waterfall_row()
+        self.spec_row=[0.02]*96
         self.peers=Peers(self); self.worked_list=WorkedList(self)
         threading.Thread(target=self._worker,daemon=True).start()
         threading.Thread(target=self.peers.run,daemon=True).start()
@@ -1145,7 +1137,7 @@ class Engine:
             except Exception as e: self.note(f"Worked-before sync failed: {e}")
     def health(self):
         why=[]
-        if self.radio.demo: why.append("no radio (demo)")
+        if self.radio.demo: why.append(self.radio.status)
         return {"ver":VERSION,"upd":"","name":self.settings.get("rig_name","RigDeck Pi"),
           "call":self.settings.get("call",""),"ok":not why,"why":", ".join(why),
           "ser":not self.radio.demo,"civ":not self.radio.demo,"aud":not self.radio.demo,
@@ -1177,7 +1169,7 @@ class Engine:
                 if (not self.radio.demo or self.audio_in) and not self._decoding:
                     try: r=audio_row(device=self.audio_in)
                     except TypeError: r=audio_row()
-                self.spec_row=r or waterfall_row(tx_df=self.df)
+                self.spec_row=r or [0.02]*96  # flat: no fake signals
                 if time.time()-last_poll>2:
                     last_poll=time.time()
                     if not self.radio.demo: self.radio.poll()
@@ -1221,7 +1213,11 @@ class Engine:
                 except Exception as e: self.note(f"jt9 decode failed: {e}")
                 finally: self._decoding=False
             threading.Thread(target=run,daemon=True).start(); return
-        lines=self.decoder.cycle(self.band)
+        lines=self.decoder.cycle(self.band) if self.settings.get("decoder_cmd") or self.args.decoder_cmd else []
+        if not lines and time.time()-getattr(self,"_last_noradio_note",0)>60:
+            self._last_noradio_note=time.time()
+            self.note(f"No decodes: {self.radio.status}; audio in {self.audio_in or 'NONE'} "
+                      f"({self.audio_in_label}); jt9 {'found' if shutil.which('jt9') else 'NOT installed'}")
         with self.lock:
             self.decodes=(self.decodes+lines)[-200:]
         if self.auto=="autocq" and self.tx_enabled and not self.qso:
@@ -1241,7 +1237,7 @@ class Engine:
         msg=(f"CQ {self.settings.get('directed_cq','')} {self.settings['call']} {self.settings['grid']}".replace("  "," ")
              if not call else f"{call} {self.settings['call']} {self.settings['grid']}")
         if self.radio.mode=="FT-CW": msg+=f" {ftcw_check(msg)}"
-        self.note(f"TX {msg} [df {self.df} Hz{' DEMO' if self.radio.demo else ''}]")
+        self.note(f"TX {msg} [df {self.df} Hz{' NO RADIO' if self.radio.demo else ''}]")
         if self.tx_enabled:
             def tx():
                 try:
@@ -1254,18 +1250,12 @@ class Engine:
                 finally: self.radio.ptt(False)
             threading.Thread(target=tx,daemon=True).start()
     def advance_qso(self):
+        # No fake RX: without a real decoded reply the QSO times out.
         if not self.qso: return
         self.qso["step"]+=1
-        if not self.qso["call"]:
-            self.qso["call"]=random.choice(["W1AW","K3LR","N8IE","JA1XYZ","G4XYZ"])
-            self.note(f"RX {self.settings['call']} {self.qso['call']} -08{' [DEMO]' if self.radio.demo else ''}")
-            return
-        if self.qso["step"]>=3:
-            self.log_qso(self.qso["call"],self.band,self.radio.mode,self.radio.freq,
-                         self.qso["rst_s"],self.qso["rst_r"],"")
-            self.note(f"LOGGED {self.qso['call']} {self.band} {self.radio.mode}"); self.qso=None
-        else:
-            self.note(f"TX {self.qso['call']} {self.settings['call']} R-10")
+        if self.qso["step"]>=4:
+            self.note(f"QSO timeout: no real reply from {self.qso.get('call') or 'CQ'}")
+            self.qso=None
     def log_qso(self,call,band,mode,freq,rst_s,rst_r,grid,name="",comment=""):
         self.log.add(call,band,mode,freq,rst_s,rst_r,grid,comment or "RigDeck Web")
         rid=self.log.db.execute("SELECT MAX(id) FROM qso").fetchone()[0]
@@ -1324,7 +1314,7 @@ class Engine:
     def state(self):
         return {"version":VERSION,"commit":self.version_commit,"freq":self.radio.freq,
           "freq_mhz":f"{self.radio.freq/1e6:.6f}","band":self.band,"mode":self.radio.mode,
-          "utc":utcnow().strftime("%H:%M:%S"),"demo":self.radio.demo,"radio":self.radio.name,
+          "utc":utcnow().strftime("%H:%M:%S"),"demo":False,"no_radio":self.radio.demo,"radio":self.radio.name,
           "radio_status":self.radio.status,"port":self.radio.port,"tx":self.radio.tx,
           "tx_enabled":self.tx_enabled,"auto":self.auto,"df":self.df,"log_count":self.log.count(),
           "decodes":self.decodes[-60:],"activity":self.activity[-60:],"qso":self.qso,
@@ -1609,7 +1599,7 @@ def make_handler(engine):
                 sent=r.cw_text(text, e.settings.get("key_wpm"))
                 if not sent: play_wav(tone_wav(700,morse=text,wpm=int(e.settings.get("key_wpm",20))),e.audio_out)
                 e.note(f"CW macro: {text}")
-                return {"ok":True,"text":text,"via":"radio keyer" if sent else "audio tone/demo"}
+                return {"ok":True,"text":text,"via":"radio keyer" if sent else "audio tone"}
             if path=="/api/psk_send":
                 bits=psk_encode_bits(b.get("text",""))
                 r.ptt(True); play_wav(psk31_wav(b.get("text","")),e.audio_out); r.ptt(False)
@@ -1655,8 +1645,8 @@ def make_handler(engine):
                               e.settings.get("ptt_method","cat"))
                 ok=False
                 try: ok=e.radio.connect()
-                except Exception as ex: e.radio.status=f"DEMO (connect failed: {ex})"
-                e.decoder.demo=e.radio.demo
+                except Exception as ex: e.radio.status=f"NO RADIO (connect failed: {ex})"
+                e.decoder.demo=False
                 for d in e.radio.diag: e.note(f"CAT {d}")
                 e.note(f"Radio: {e.radio.status}; audio in {e.audio_in or 'NONE'} ({e.audio_in_label})")
                 return {"ok":ok,"status":e.radio.status,"diag":e.radio.diag,
@@ -1925,7 +1915,7 @@ const TABS=[['operate','Operate'],['logger','SSB/CW Log'],['logbook','Logbook'],
 $('tabs').innerHTML=TABS.map(t=>`<button onclick="showTab('${t[0]}')">${t[1]}</button>`).join('');
 function showTab(t){document.querySelectorAll('.tab').forEach(x=>x.classList.remove('on'));$('tab-'+t).classList.add('on');if(t=='logbook')loadLog();if(t=='logs')loadLogs();if(t=='map')loadMap()}
 function render(s){S=s;
- $('hdr').textContent=`${s.freq_mhz} MHz  ${s.band}  ${s.mode}   ${s.utc} UTC   ${s.demo?'DEMO (no radio)':s.radio_status}   Log: ${s.log_count}   ${s.version}${s.commit?' @'+s.commit:''}`+
+ $('hdr').textContent=`${s.freq_mhz} MHz  ${s.band}  ${s.mode}   ${s.utc} UTC   ${s.no_radio?'NO RADIO — '+s.radio_status:s.radio_status}   Log: ${s.log_count}   ${s.version}${s.commit?' @'+s.commit:''}`+
   (s.time_sync&&!s.time_sync.synced?'   ⚠ CLOCK NOT NTP-SYNCED':'')+
   (s.time_sync&&s.time_sync.offset_s!=null?'   NTP offset '+s.time_sync.offset_s.toFixed(3)+'s':'');
  if($('timesync'))$('timesync').textContent='Time sync: '+(s.time_sync?.synced?'NTP synced':'NOT synced')+
@@ -2109,7 +2099,9 @@ def selftest():
         return ur.urlopen(ur.Request(base+path,headers={"Cookie":cookie}))
     html=get("/").read().decode()
     assert "RigDeck Web" in html and "Update" in html and "Logs" in html and "BBS" in html
-    st=json.load(get("/api/state")); assert st["demo"] and st["freq"]==14074000
+    st=json.load(get("/api/state")); assert st["no_radio"] and not st["demo"] and st["freq"]==14074000
+    assert st["radio_status"].startswith("NO RADIO"), st["radio_status"]
+    assert not any("[DEMO]" in l for l in st["decodes"]+st["activity"])
     assert st["settings"]["qrz_pass"] in ("","***")
     def post(path,obj):
         req=ur.Request(base+path,data=json.dumps(obj).encode(),

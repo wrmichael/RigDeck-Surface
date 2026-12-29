@@ -216,6 +216,8 @@ checked 2026-12-28; tkinter/VNC GUI aligned too, shared DB + settings):
   `ssh pi@rigdeck.local journalctl -u rigdeck-web -n 500 --no-pager`.
 - **FT8/FT4 decode**: firstboot installs `wsjtx` (jt9/ft8code); with a real
   radio the web worker captures ALSA audio and runs `jt9 -8/-4`.
+- **No demo mode**: no fake decodes/signals; header shows NO RADIO + CAT
+  error, real audio decodes still run if a codec is present.
 - **Decode timing**: capture starts 2s before slot boundary and trims lead-in
   (sample 0 = boundary), DT median logged; DEMO decodes suppressed/purged
   once real audio decode is available. TS-2000 CAT tries RTS/DTR combos and
