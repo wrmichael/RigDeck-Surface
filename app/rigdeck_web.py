@@ -1170,11 +1170,19 @@ def capture_wav_aligned(mode="FT8",device="",lead=2.0,offset=0.0,skip=None,on_sk
     start_err=t0-(boundary-lead)
     return wav_trim(wav,lead-start_err+offset), boundary, start_err
 _GRID_RE=re.compile(r"^[A-R]{2}\d\d([A-X]{2})?$")
+_JT9_ANNOT_RE=re.compile(r"^(\?|a[1-9])$",re.I)
+def decode_tokens(line):
+    """Message tokens of a jt9 decode line, trailing jt9 annotations
+    stripped: '? a1' (low confidence / AP decode) is not part of the
+    message -- 'CQ KA9JCP EN61 ? a1' hunted partner 'a1' (Wayne)."""
+    toks=str(line).split("~")[-1].split()
+    while toks and _JT9_ANNOT_RE.match(toks[-1]): toks.pop()
+    return toks
 def parse_cq_call(line):
     """Callsign calling CQ in a jt9 decode line, or None. Token-based:
     'CQ KD4UWU EL96' -> KD4UWU (old regex took EL96, the grid, as the
     call); 'CQ DX KD4UWU EL96' / 'CQ POTA KD4UWU' -> KD4UWU."""
-    toks=str(line).split("~")[-1].split()
+    toks=decode_tokens(line)
     if not toks or toks[0]!="CQ": return None
     rest=[t.strip("<>") for t in toks[1:]]
     if not rest: return None
@@ -1186,10 +1194,20 @@ def parse_cq_call(line):
 def dt_median(lines):
     dts=[]
     for l in lines:
+        # AP / low-confidence decodes ('? a1') have biased DT; skip them
+        if _JT9_ANNOT_RE.match(str(l).split()[-1] if str(l).split() else ""): continue
         m=re.match(r"\d{6}\s+[+-]?\d+\s+([+-]?[0-9.]+)\s",l.strip())
         if m: dts.append(float(m.group(1)))
     if not dts: return None
     dts.sort(); return dts[len(dts)//2]
+def dt_auto_adjust(current,dt,n):
+    """Next capture offset from median DT. Damped: half the error, max
+    0.5s per slot, 0.2s deadband. Full-gain correction chased slot-to-
+    slot capture jitter and overshot past zero (DT +1.5 -> negative,
+    Wayne); half-gain converges in a few slots without crossing."""
+    if dt is None or n<8 or abs(dt)<=0.2: return current
+    step=max(-0.5,min(0.5,dt*0.5))
+    return max(-3.0,min(3.0,current+step))
 def jt9_decode_wav(data,mode="FT8",depth=2):
     """jt9 decode. Depth 3 (deep) on a busy 40m slot took seconds on the
     Pi 400 and decodes landed well into the next slot (Wayne: decode too
@@ -1685,8 +1703,9 @@ def ft_sender(message):
     """(sender callsign, sender locator) from an FT8/FT4 message, or (None,'').
     CQ [directed] CALL [GRID] -> CALL; CALL1 CALL2 [GRID|report...] -> CALL2."""
     # hashed callsign <...> keeps its position as a non-callsign placeholder
-    toks=[("HASHED" if "..." in t else t.strip("<>"))
-          for t in str(message).upper().split() if t not in ("a1","?","A1")]
+    _mtoks=str(message).upper().split()
+    while _mtoks and _JT9_ANNOT_RE.match(_mtoks[-1]): _mtoks.pop()
+    toks=[("HASHED" if "..." in t else t.strip("<>")) for t in _mtoks]
     # RR73/RRR match the grid pattern but are roger reports, not locators
     _is_grid=lambda t: bool(_PSK_GRID_RE.match(t)) and t not in ("RR73","RRR")
     _is_call=lambda t: bool(_PSK_CALL_RE.match(t)) and not _is_grid(t)
@@ -2243,14 +2262,15 @@ class Engine:
                     dt=dt_median(lines); self.dt_median=dt
                     # Auto DT alignment: signals consistently late/early
                     # (USB codec + ALSA plug latency, DT +1.4..1.7 seen)
-                    # shift next capture trim by the median DT; capture
-                    # length grows to match so signal is not truncated.
-                    if dt is not None and len(lines)>=5 and abs(dt)>0.25:
-                        _new=max(-3.0,min(3.0,self._dt_auto+dt))
-                        if abs(_new-self._dt_auto)>0.05:
-                            self.note(f"DT auto-align: median {dt:+.2f}s, capture offset "
-                                      f"{self._dt_auto:+.2f} -> {_new:+.2f}s")
-                            self._dt_auto=_new
+                    # shift next capture trim toward the median DT;
+                    # capture length grows to match so signal is not
+                    # truncated. Damped (dt_auto_adjust): full gain
+                    # overshot to negative DT.
+                    _new=dt_auto_adjust(self._dt_auto,dt,len(lines))
+                    if abs(_new-self._dt_auto)>0.05:
+                        self.note(f"DT auto-align: median {dt:+.2f}s, capture offset "
+                                  f"{self._dt_auto:+.2f} -> {_new:+.2f}s")
+                        self._dt_auto=_new
                     self.note(f"jt9 decoded {len(lines)} in {_jt9_s:.2f}s depth {_depth} "
                               f"(posted {_posted:+.2f}s vs capture end, RX slot {int(boundary)%86400}, "
                               f"audio {self.audio_in}, DT median {dt if dt is None else round(dt,2)}, "
@@ -2523,7 +2543,7 @@ class Engine:
         completable=bool(self.qso.get("got_report")) and stage in ("sent_rr73","sent_rreport")
         reply=None; reply_snr=None
         for l in (lines or []):
-            toks=l.split("~")[-1].split()
+            toks=decode_tokens(l)
             if len(toks)>=2 and toks[0].strip("<>")==me:
                 if partner and toks[1].strip("<>")!=partner: continue
                 rest=toks[2] if len(toks)>2 else ""
@@ -4459,6 +4479,21 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
     assert parse_cq_call("000000 -10 0.1 1000 ~ CQ POTA KD4UWU")=="KD4UWU"
     assert parse_cq_call("000000 -10 0.1 1000 ~ CQ KD4UWU")=="KD4UWU"
     assert parse_cq_call("000000 -10 0.1 1000 ~ KD4UWU AC9HP EL96") is None
+    # jt9 trailing annotations are not the partner (Wayne: hunted 'a1')
+    assert parse_cq_call("000000 -10 0.1 1000 ~ CQ KA9JCP EN61 ? a1")=="KA9JCP"
+    assert parse_cq_call("000000 -10 0.1 1000 ~ CQ KA9JCP ? a1")=="KA9JCP"
+    assert parse_cq_call("000000 -10 0.1 1000 ~ CQ DX KA9JCP EN61 a2")=="KA9JCP"
+    assert decode_tokens("000000 -10 0.1 1000 ~ AC9HP KA9JCP RR73 ? a1")==["AC9HP","KA9JCP","RR73"]
+    assert ft_sender("CQ KA9JCP EN61 ? a1")==("KA9JCP","EN61")
+    # DT auto-align damped: converges, never overshoots past zero
+    assert dt_auto_adjust(0.0,1.5,40)==0.5
+    assert dt_auto_adjust(1.5,-0.8,40)==1.1  # negative DT walks back
+    assert dt_auto_adjust(0.0,0.1,40)==0.0 and dt_auto_adjust(0.0,1.5,3)==0.0
+    _off=0.0; _dt=1.5
+    for _ in range(10): _off=dt_auto_adjust(_off,_dt,40); _dt=1.5-_off
+    assert abs(_dt)<0.2 and _off<=1.5,(_off,_dt)
+    assert dt_median(["000000 -10 0.1 1000 ~ CQ KA9JCP EN61 ? a1",
+                      "000000 -10 0.2 1100 ~ CQ W1AW FN31"])==0.2
     assert DEFAULT_SETTINGS["decode_depth"]==2 and "decode_depth" in html
     assert "dt_auto" in _src and "DT auto-align" in _src and "jt9 decoded" in _src
     assert e.worked_list.worked("ZZ9ZZ","40m") is False
