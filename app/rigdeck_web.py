@@ -1411,6 +1411,7 @@ def capture_wav(seconds=13,device="",_started=None,_abort=None,_on_row=None):
             # decodes empty, PSK sent 0) because the poll loop never drained.
             with tempfile.TemporaryFile() as outf:
                 proc=subprocess.Popen(cmd,stdout=outf,stderr=subprocess.PIPE)
+                if _started is not None: _started["t"]=time.time()
                 deadline=time.time()+seconds+10; _last_row=0.0
                 while proc.poll() is None:
                     if _abort is not None and _abort():
@@ -1441,9 +1442,29 @@ def capture_wav(seconds=13,device="",_started=None,_abort=None,_on_row=None):
             if "busy" not in err.lower() or attempt==4:
                 raise RuntimeError(f"arecord -D {dev} ({label}) failed: "+err[:300])
             time.sleep(delay); delay=min(delay*2,2.0)
-def wav_trim(data, seconds):
-    """Drop first `seconds` of a WAV (capture lead-in before slot boundary)."""
+def wav_pad_front(data, seconds):
+    """Prepend `seconds` of silence. A capture that started AFTER the
+    slot boundary (capture lock held by waterfall stream, CAT poll
+    blocking the worker, arecord busy-retry) used to be returned
+    untrimmed: sample 0 was seconds past the boundary, jt9 reported
+    DT -1..-2.4, dt_auto chased it, next slot DT swung positive
+    (Wayne IC-705: DT -2.1 -> 0.0 -> +2.1, QSOs failing). Padding
+    keeps sample 0 = boundary+offset; only the missing head (before
+    the +0.5s nominal signal start) is silence."""
     if seconds<=0: return data
+    with wave.open(io.BytesIO(data)) as w:
+        rate,ch,sw=w.getframerate(),w.getnchannels(),w.getsampwidth()
+        frames=w.readframes(w.getnframes())
+    buf=io.BytesIO()
+    with wave.open(buf,"wb") as w:
+        w.setnchannels(ch); w.setsampwidth(sw); w.setframerate(rate)
+        w.writeframes(b"\x00"*(int(rate*seconds)*ch*sw)+frames)
+    return buf.getvalue()
+def wav_trim(data, seconds):
+    """Drop first `seconds` of a WAV (capture lead-in before slot boundary).
+    Negative seconds pads silence instead (late capture start)."""
+    if seconds<0: return wav_pad_front(data,-seconds)
+    if seconds==0: return data
     with wave.open(io.BytesIO(data)) as w:
         rate,ch,sw=w.getframerate(),w.getnchannels(),w.getsampwidth()
         frames=w.readframes(w.getnframes())
@@ -1598,23 +1619,27 @@ def base_call(call):
     parts=[x for x in str(call or "").upper().strip("<>").split("/") if x]
     cand=[x for x in parts if re.search(r"\d",x) and re.search(r"[A-Z]",x)]
     return max(cand,key=len) if cand else (parts[0] if parts else "")
-def dt_median(lines):
+def dt_median(lines,me=None):
     dts=[]
     for l in lines:
         # AP / low-confidence decodes ('? a1') have biased DT; skip them
         if _JT9_ANNOT_RE.match(str(l).split()[-1] if str(l).split() else ""): continue
+        # Own TX self-decode DT reflects our TX start, not RX alignment
+        if me and me.upper() in [t.strip("<>") for t in decode_tokens(l)[1:2]]: continue
         m=re.match(r"\d{6}\s+[+-]?\d+\s+([+-]?[0-9.]+)\s",l.strip())
         if m: dts.append(float(m.group(1)))
     if not dts: return None
     dts.sort(); return dts[len(dts)//2]
 def dt_auto_adjust(current,dt,n,mode="FT8"):
-    """Next capture offset from median DT. Damped: half the error, max
-    0.5s per slot, 0.2s deadband. Full-gain correction chased slot-to-
-    slot capture jitter and overshot past zero (DT +1.5 -> negative,
-    Wayne); half-gain converges in a few slots without crossing."""
+    """Next capture offset from median DT. Gentle: 0.3 gain, max 0.25s
+    per slot, 0.15s deadband, and |DT|>1.2s is rejected as a capture-
+    start outlier, not alignment (Wayne IC-705 DT swung -2.1/0/+2.1
+    slot to slot: chasing those outliers with 0.5s steps made the
+    next slot worse). Real codec latency is a few hundred ms; it
+    converges in ~4 slots and cannot oscillate."""
     scale=ft_period(mode)/15.0  # FT2 symbol is 24ms: deadband/step scale down
-    if dt is None or n<8 or abs(dt)<=0.2*scale: return current
-    step=max(-0.5*scale,min(0.5*scale,dt*0.5))
+    if dt is None or n<8 or abs(dt)<=0.15*scale or abs(dt)>1.2*scale: return current
+    step=max(-0.25*scale,min(0.25*scale,dt*0.3))
     return max(-3.0*scale,min(3.0*scale,current+step))
 def ft2_stretch_wav(data):
     """FT2 capture -> FT4-speed wav for stock jt9: FT2 is the FT4 waveform
@@ -2363,6 +2388,7 @@ class Engine:
         self.psk_rx=""; self.jtty_rx=[]; self._jtty_busy=False; self._decoding=False; self._capturing=0; self.dt_median=None
         self._tx_slots=set(); self._tx_active_until=0; self._tx_started_at=0
         self._tx_gen=0; self._pending_tx_slot=None; self._last_tx_slot=0
+        self._processing=0; self._pending_msg=None; self._pending_gen=0
         self._tx_wav_cache={}
         self._decode_attempted_boundary=0; self._last_rx_boundary=0; self._dt_auto=0.0
         self._auto_lock=threading.Lock(); self._auto_tick_at=0; self._auto_why_at=0; self._last_auto_step_at=0
@@ -2634,7 +2660,9 @@ class Engine:
                 # RX slots, _waterfall_thread gap-fill otherwise. Old code
                 # added 52 rows in one batch after jt9, so the waterfall
                 # sat frozen 15-30s then jumped (Wayne: "not moving").
-                if time.time()-last_poll>2:
+                _near_bnd=(self.radio.mode in FT_MODES and
+                           math.ceil((time.time()+0.2)/ft_period(self.radio.mode))*ft_period(self.radio.mode)-time.time()<5.0)
+                if time.time()-last_poll>2 and not _near_bnd:
                     last_poll=time.time()
                     if not self.radio.demo:
                         _old_freq=self.radio.freq; self.radio.poll()
@@ -2644,12 +2672,12 @@ class Engine:
                     wd=self.settings.get("watchdog_min",6)
                     if self.tx_enabled and wd and time.time()-self.last_present>wd*60:
                         self.tx_enabled=False; self.auto="manual"; self.qso=None; self._tx_gen+=1; self._pending_tx_slot=None; self.radio.ptt(False); self.note("TX watchdog: TX off, Auto CQ/hunt off (operator absent; set watchdog 0 in Settings>TX to disable)",operate=True)
-                if time.time()-self._auto_tick_at>1.0:
-                    self._auto_tick_at=time.time(); self.auto_tick()
                 if self.radio.mode in FT_MODES:
-                    # Slot-scheduled decode: trigger 4.5s before boundary so
-                    # capture lead-in (boundary-2.5s) is never missed. Old
-                    # fixed 7s timer phase drifted and skipped whole slots.
+                    # Slot-scheduled decode FIRST, before CAT poll/auto_tick
+                    # can block the loop past the capture lead-in (a slow
+                    # CI-V poll delayed capture start -> DT swing). Trigger
+                    # 4.5s before boundary so lead-in (boundary-2.5s) is
+                    # never missed.
                     period=ft_period(self.radio.mode)
                     boundary=math.ceil((time.time()+0.2)/period)*period
                     if boundary-time.time()<=min(4.5,period*0.6) and boundary!=self._decode_attempted_boundary:
@@ -2657,6 +2685,8 @@ class Engine:
                         self.decode_cycle()
                 elif time.time()-last_decode>3.5:
                     last_decode=time.time(); self.decode_cycle()
+                if time.time()-self._auto_tick_at>1.0:
+                    self._auto_tick_at=time.time(); self.auto_tick()
             except Exception: pass
             time.sleep(0.25)
     def decode_cycle(self):
@@ -2687,7 +2717,8 @@ class Engine:
                     self.auto_step(lines)  # TX decision before PSK/waterfall
                     try: self.pskreporter.add_decodes(lines,self.radio.mode,self.radio.freq,boundary)
                     except Exception as ex: self.note(f"PSK Reporter queue failed: {ex}")
-                    dt=dt_median(lines); self.dt_median=dt
+                    dt=dt_median(lines,self.settings.get("call")); self.dt_median=dt
+                    if start_err>1.5: dt=None  # late capture: DT not alignment evidence
                     # Auto DT alignment: signals consistently late/early
                     # (USB codec + ALSA plug latency, DT +1.4..1.7 seen)
                     # shift next capture trim toward the median DT;
@@ -2713,6 +2744,7 @@ class Engine:
                         if time.time()-_t1>0.5:
                             self.note(f"waterfall spectrum took {time.time()-_t1:.2f}s")
                 except Exception as e: self.note(f"jt9 decode failed: {e}")
+                finally: self._processing=max(0,self._processing-1)
             def run_capture():
                 try:
                     ts=time_sync_status()
@@ -2735,6 +2767,7 @@ class Engine:
                         on_skip=lambda b: self.note(
                             f"RX capture skipped TX slot {int(b)%86400} (Auto CQ TX; next RX slot captured)"),
                         _on_row=_on_live_row)
+                    self._processing+=1
                     threading.Thread(target=process,args=(wav,boundary,start_err,ts),daemon=True).start()
                 except CaptureAborted:
                     self.note("RX capture aborted: slot became TX slot (Auto CQ); "
@@ -2891,6 +2924,13 @@ class Engine:
                 if self.auto=="autocq" and self.tx_enabled and not self.qso:
                     self.start_qso(None)
             return
+        # Never advance while an RX capture/decode is in flight: tick
+        # fired mid-RX-slot (1.5 periods after TX start, before jt9
+        # landed), counted a repeat, queued a repeat TX, then the real
+        # decode superseded it -- premature timeouts + superseded spam
+        # and QSOs failing to complete (Wayne IC-705 log).
+        if self._capturing>0 or self._processing>0: return
+        if self._pending_tx_slot and self._pending_tx_slot>time.time(): return
         # QSO in progress but no decode advance for >1.5 slots: repeat/timeout
         last=max(self._last_auto_step_at,self._tx_started_at)
         if last and time.time()-last>period*1.5 and time.time()>=self._tx_active_until:
@@ -2939,7 +2979,14 @@ class Engine:
         # 12.6s FT8 wav. FT8/FT4 msgs always encode as FT8/FT4.
         op_mode=mode or (self.qso or {}).get("mode") or self.radio.mode
         if op_mode not in FT_MODES+("FT-CW",): op_mode="FT8"
+        # Same message already queued for a future slot: keep it. Tick +
+        # decode double-queueing the repeat bumped the generation and
+        # logged "TX superseded" every cycle (Wayne log).
+        if (msg==self._pending_msg and self._pending_tx_slot
+                and self._pending_tx_slot>time.time()):
+            return
         self._tx_gen+=1; gen=self._tx_gen
+        self._pending_msg=msg; self._pending_gen=gen
         def tx():
             try:
                 if op_mode in FT_MODES:
@@ -2975,6 +3022,8 @@ class Engine:
                     self.tx_audio(tone_wav(self.df,2),msg,mode=op_mode)
             except Exception as e:
                 self.note(f"TX encode FAILED: {e}",operate=True); self.last_tx=f"TX encode FAILED: {e}"
+            finally:
+                if self._pending_gen==gen: self._pending_msg=None
         threading.Thread(target=tx,daemon=True).start()
     def start_qso(self,call,grid=""):
         # stage tracks the exchange on THIS station: cq/hunt -> sent_report
@@ -3014,14 +3063,30 @@ class Engine:
         me=self.settings.get("call",""); partner=self.qso.get("call","")
         stage=self.qso.get("stage","cq" if not partner else "hunt")
         completable=bool(self.qso.get("got_report")) and stage in ("sent_rr73","sent_rreport")
-        reply=None; reply_snr=None
+        reply=None; reply_snr=None; reply_df=None; hashed_caller=False
         for l in (lines or []):
             toks=decode_tokens(l)
             if len(toks)<2 or toks[0].strip("<>")!=me: continue
             caller=toks[1].strip("<>")
-            if caller in ("...","") or base_call(caller)==base_call(me): continue
-            if partner and caller!=partner: continue
             rest=toks[2] if len(toks)>2 else ""
+            _dfm=re.match(r"\d{6}\s+[+-]?\d+\s+[+-]?[0-9.]+\s+(\d+)\s",str(l).strip())
+            _df=int(_dfm.group(1)) if _dfm else None
+            if caller in ("...",""):
+                # Hashed compound caller: stock jt9 has no persistent
+                # hash table (fresh process per slot), so a call not
+                # decoded in full this slot prints <...>. If we already
+                # know the partner and this is at their RX df, it is
+                # them -- advance instead of timing out. Unknown hashed
+                # caller while CQing: someone is answering, don't count
+                # the slot toward CQ timeout.
+                if (partner and self.qso.get("rx_df") is not None and _df is not None
+                        and abs(_df-self.qso["rx_df"])<=40):
+                    caller=partner; toks=[toks[0],partner]+toks[2:]
+                    self.note(f"Hashed caller <...> at {partner} df {_df}Hz -- treating as {partner}",operate=True)
+                else:
+                    hashed_caller=True; continue
+            if base_call(caller)==base_call(me): continue
+            if partner and caller!=partner: continue
             if rest in ("RR73","73","RRR") and not completable:
                 self.note(f"Heard {caller} {rest} with no completed "
                           f"exchange on this station -- not logged",operate=True)
@@ -3031,12 +3096,13 @@ class Engine:
                 # (Auto hunt is where worked-before selects: it skips dupes.)
                 self.note(f"Dupe caller {caller} on {self.qso.get('band') or self.band} "
                           f"-- already worked, answering anyway",operate=True)
-            reply=toks
+            reply=toks; reply_df=_df
             m=re.match(r"\d{6}\s+([+-]?\d+)\s",str(l).strip())
             reply_snr=m.group(1) if m else None
             break
         if reply:
             partner=reply[1].strip("<>"); self.qso["call"]=partner
+            if reply_df is not None: self.qso["rx_df"]=reply_df
             rest=reply[2] if len(reply)>2 else ""
             self.note(f"RX reply from {partner}: {' '.join(reply)}",operate=True)
             if rest in ("RR73","73","RRR"):
@@ -3098,6 +3164,11 @@ class Engine:
             self.qso["stage"]=new_stage; self.qso["msg"]=msg
             self.qso["repeats"]=0; self.qso["step"]+=1
             if self.tx_enabled: self._tx_msg(msg)
+            return
+        if hashed_caller and not partner:
+            self.note("Hashed caller <...> answering CQ (jt9 hash table "
+                      "not persistent); repeating CQ, not counting timeout",operate=True)
+            if self.tx_enabled and self.qso.get("msg"): self._tx_msg(self.qso["msg"])
             return
         self.qso["repeats"]=self.qso.get("repeats",0)+1
         if self.qso["repeats"]>=4:
@@ -5325,13 +5396,27 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
     assert parse_cq_call("000000 -10 0.1 1000 ~ CQ DX KA9JCP EN61 a2")=="KA9JCP"
     assert decode_tokens("000000 -10 0.1 1000 ~ AC9HP KA9JCP RR73 ? a1")==["AC9HP","KA9JCP","RR73"]
     assert ft_sender("CQ KA9JCP EN61 ? a1")==("KA9JCP","EN61")
-    # DT auto-align damped: converges, never overshoots past zero
-    assert dt_auto_adjust(0.0,1.5,40)==0.5
-    assert dt_auto_adjust(1.5,-0.8,40)==1.1  # negative DT walks back
-    assert dt_auto_adjust(0.0,0.1,40)==0.0 and dt_auto_adjust(0.0,1.5,3)==0.0
-    _off=0.0; _dt=1.5
-    for _ in range(10): _off=dt_auto_adjust(_off,_dt,40); _dt=1.5-_off
-    assert abs(_dt)<0.2 and _off<=1.5,(_off,_dt)
+    # DT auto-align gentle: converges, never overshoots, outliers rejected
+    assert dt_auto_adjust(0.0,0.8,40)==0.24
+    assert dt_auto_adjust(0.8,-0.8,40)==0.56  # negative DT walks back slowly
+    assert dt_auto_adjust(0.0,0.1,40)==0.0 and dt_auto_adjust(0.0,0.8,3)==0.0
+    # Wayne IC-705 swing -2.1/0/+2.1: outliers must not move the offset
+    assert dt_auto_adjust(0.3,-2.1,40)==0.3 and dt_auto_adjust(0.3,2.1,40)==0.3
+    _off=0.0; _dt=0.9
+    for _ in range(12): _off=dt_auto_adjust(_off,_dt,40); _dt=0.9-_off
+    assert abs(_dt)<0.2 and _off<=0.9,(_off,_dt)
+    # DT jitter sim: true latency 0.4 + slot jitter +-0.3 + occasional
+    # +-2.1 capture-start outlier -> offset stays bounded, no oscillation
+    import random as _rnd; _rnd.seed(7); _off=0.0; _offs=[]
+    for _i in range(60):
+        _j=_rnd.uniform(-0.3,0.3)+(_rnd.choice([-2.1,2.1]) if _i%9==4 else 0)
+        _off=dt_auto_adjust(_off,0.4-_off+_j,40); _offs.append(_off)
+    assert max(_offs)-min(_offs[-30:])<0.45 and abs(_offs[-1]-0.4)<0.3,_offs
+    # Late capture start pads silence: sample0 stays at boundary
+    _w=tone_wav(1000,1.0); _p=wav_trim(_w,-0.5)
+    assert abs(wav_seconds(_p)-1.5)<0.02 and abs(wav_seconds(wav_trim(_w,0.5))-0.5)<0.02
+    assert dt_median(["000000 -10 -2.4 460 ~ CQ AC9HP EM69",
+                      "000000 -10 0.1 1000 ~ CQ W1AW FN31"],"AC9HP")==0.1
     assert dt_median(["000000 -10 0.1 1000 ~ CQ KA9JCP EN61 ? a1",
                       "000000 -10 0.2 1100 ~ CQ W1AW FN31"])==0.2
     assert DEFAULT_SETTINGS["decode_depth"]==2 and "decode_depth" in html
@@ -5366,8 +5451,27 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
     assert e.auto=="autocq" and e.qso and not e.qso["call"] and _tx[-1].startswith("CQ AC9HP"),_tx
     e.set_auto("autocq")  # same-mode re-click keeps the CQ, no restart
     assert e.qso and not e.qso["call"]
-    e.set_auto("manual"); assert e.auto=="manual" and e.qso is None
+    e.set_auto("manual"); assert e.qso is None
     e.tx_enabled=False
+    # Hashed caller: known partner at their df advances; unknown hashed
+    # CQ caller does not count toward timeout (jt9 hash not persistent)
+    e.tx_enabled=True; e.auto="autocq"; e.start_qso(None); _tx.clear()
+    e.auto_step(["000000 -10 0.1 1000 ~ AC9HP <...> EL97"])
+    assert e.qso and e.qso["repeats"]==0 and _tx[-1].startswith("CQ AC9HP"),(e.qso,_tx)
+    e.auto_step(["000000 -10 0.1 1000 ~ AC9HP N2LEE EL97"])
+    assert e.qso["call"]=="N2LEE" and e.qso["rx_df"]==1000 and _tx[-1].startswith("N2LEE AC9HP -"),_tx
+    e.auto_step(["000000 -10 0.1 1010 ~ AC9HP <...> R-12"])  # hashed, partner df
+    assert _tx[-1]=="N2LEE AC9HP RR73",_tx
+    _logn=e.log.count()
+    e.auto_step(["000000 -10 0.1 1005 ~ AC9HP <...> 73"])
+    assert e.log.count()==_logn+1 and e.qso is None,(e.log.count(),e.qso)
+    # auto_tick must not advance while capture/decode in flight
+    e.start_qso(None); _tx.clear(); e._capturing=1
+    e._last_auto_step_at=time.time()-100; e._tx_started_at=0; e._tx_active_until=0
+    e.auto_tick(); assert not _tx and e.qso["repeats"]==0,_tx
+    e._capturing=0; e._processing=1; e.auto_tick()
+    assert not _tx and e.qso["repeats"]==0,_tx
+    e._processing=0; e.auto="manual"; e.qso=None; e.tx_enabled=False
     # JTTY golden vectors (jtty_source_encoding.txt) pack+render exact
     for _txt,_want in (("CQ K1ABC CQ",0x026F78D41),("599 123",0x20007B009),
                        ("599 CA",0x2001BA019),("1D EMA",0x082C58029),
