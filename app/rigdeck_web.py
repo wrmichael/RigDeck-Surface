@@ -69,12 +69,12 @@ except Exception:  # standalone fallback (same schema/conventions)
 
 VERSION = "web-1.0.0"
 FT4_FREQ = {"160m":1840000,"80m":3575000,"60m":5357000,"40m":7047500,"30m":10140000,
-            "20m":14080000,"17m":18104000,"15m":21140000,"12m":24919000,"10m":28180000,"6m":50318000}
+            "20m":14080000,"17m":18104000,"15m":21140000,"12m":24919000,"10m":28180000,"6m":50318000,"2m":144170000}
 FTCW_FREQ = {"160m":1835000,"80m":3565000,"40m":7065000,"30m":10125000,"20m":14065000,
              "17m":18095000,"15m":21065000,"12m":24910000,"10m":28065000,"6m":50095000,"2m":144065000}
-PSK_FREQ = {"160m":1838000,"80m":3580000,"40m":7070000,"30m":10140000,"20m":14070000,
+PSK_FREQ = {"160m":1838000,"80m":3580000,"40m":7070000,"30m":10142000,"20m":14070000,
             "17m":18100000,"15m":21070000,"12m":24920000,"10m":28120000,"6m":50290000}
-ALL_BANDS = BANDS + [("2m",144390000),("70cm",446000000)]
+ALL_BANDS = BANDS + [("2m",144174000),("70cm",432174000)]  # FT8 dial (RigDeck 2m); APRS freq is separate setting
 ALL_MODES = ["FT8","FT4","FT-CW","PSK31","CW","SSB","LSB","USB","AM","FM","RTTY","DV","APRS","PKT"]
 
 # Radio list from RigDeck README "Choosing the radio" (1.1.110-beta).
@@ -308,11 +308,15 @@ class Radio:
             return out
     @staticmethod
     def _bcd_freq(hz):
+        # CI-V BCD: 5 bytes, least-significant digit pair first, each byte
+        # is a normal BCD pair (high nibble = higher digit). 3.573 MHz ->
+        # 00 30 57 03 00. (Nibble-swapping put Wayne's IC-705 on 30.750
+        # when he tapped 80m: pairs read back as 30 75.)
         s = f"{int(hz):010d}"; pairs = [s[i:i+2] for i in range(0,10,2)]
-        return bytes(int(p[1]+p[0],16) for p in reversed(pairs))
+        return bytes(int(p,16) for p in reversed(pairs))
     @staticmethod
     def _unbcd_freq(b):
-        digits = "".join(f"{x&0x0f}{x>>4}" for x in reversed(b))
+        digits = "".join(f"{x:02x}" for x in reversed(b))
         return int(digits) if digits.isdigit() else 0
     # -- control --
     def set_freq(self, hz):
@@ -3595,6 +3599,19 @@ def selftest():
     r=Radio("ic7100",port); assert r.connect() and r.freq==14074000, r.freq
     r.set_freq(7074000); r.set_mode("FT8"); r.ptt(True); r.ptt(False); stop.set()
     assert Radio._unbcd_freq(Radio._bcd_freq(144390000))==144390000
+    # CI-V BCD exact bytes (Wayne IC-705: 80m button showed 30.750.00)
+    assert Radio._bcd_freq(3573000)==bytes([0x00,0x30,0x57,0x03,0x00]), Radio._bcd_freq(3573000).hex()
+    assert Radio._bcd_freq(7074000)==bytes([0x00,0x40,0x07,0x07,0x00])
+    assert Radio._bcd_freq(14074000)==bytes([0x00,0x40,0x07,0x14,0x00])
+    assert Radio._unbcd_freq(bytes([0x00,0x30,0x57,0x03,0x00]))==3573000
+    # band buttons vs RigDeck kBands (FT8/FT4/CW dial freqs)
+    assert dict(BANDS)=={"160m":1840000,"80m":3573000,"60m":5357000,"40m":7074000,
+        "30m":10136000,"20m":14074000,"17m":18100000,"15m":21074000,
+        "12m":24915000,"10m":28074000,"6m":50313000}, BANDS
+    assert dict(ALL_BANDS)["2m"]==144174000 and FT4_FREQ["2m"]==144170000
+    assert FT4_FREQ["80m"]==3575000 and FTCW_FREQ["80m"]==3565000 and PSK_FREQ["30m"]==10142000
+    for _n,_f in ALL_BANDS:
+        assert Radio._unbcd_freq(Radio._bcd_freq(_f))==_f, (_n,_f)
     # engine + HTTP demo
     class A: pass
     a=A(); a.log=os.path.join(tmp,"log.db"); a.settings=os.path.join(tmp,"s.json")
