@@ -567,17 +567,48 @@ def choose_audio_device(setting="", kind="capture"):
     for d in devices:
         if d["score"]>0: return d["device"],d["name"]
     return "","no USB audio codec found"
-def play_wav(data, device=""):
+def scale_wav(data, level_pct):
+    """Scale 16-bit WAV samples to tx_level % (Settings, default 50).
+    SignaLink VOX needs enough level to trip; too much overdrives ALC."""
+    try: level=max(0,min(100,float(level_pct)))/100.0
+    except Exception: level=0.5
+    try:
+        with wave.open(io.BytesIO(data)) as w:
+            rate,ch,sw,n=w.getframerate(),w.getnchannels(),w.getsampwidth(),w.getnframes()
+            frames=w.readframes(n)
+        if sw!=2: return data
+        import struct as _st
+        vals=_st.unpack("<%dh"%(len(frames)//2),frames[:len(frames)//2*2])
+        peak=max((abs(v) for v in vals),default=0)
+        # normalize peak to level fraction of full scale
+        gain=(level*32767/peak) if peak else 0
+        out=_st.pack("<%dh"%len(vals),*[max(-32767,min(32767,int(v*gain))) for v in vals])
+        buf=io.BytesIO()
+        with wave.open(buf,"wb") as w:
+            w.setnchannels(ch); w.setsampwidth(sw); w.setframerate(rate); w.writeframes(out)
+        return buf.getvalue()
+    except Exception: return data
+def wav_seconds(data):
+    try:
+        with wave.open(io.BytesIO(data)) as w: return w.getnframes()/float(w.getframerate())
+    except Exception: return 0
+def play_wav(data, device="", level_pct=None):
+    """Play WAV on USB codec explicitly. Returns (ok, detail) — never
+    silently falls back to ALSA default/HDMI when a USB codec was chosen
+    (that was a silent no-TX: audio went to HDMI, SignaLink never keyed)."""
     dev,label=choose_audio_device(device,"playback")
-    cmds=[]
-    if dev: cmds.append(["aplay","-q","-D",dev,"-"])
-    cmds += [["aplay","-q","-"],["paplay"],["afplay","/dev/stdin"]]
-    for cmd in cmds:
-        try:
-            p=subprocess.run(cmd, input=data, capture_output=True, timeout=30)
-            if p.returncode==0: return " ".join(cmd[:4])
-        except Exception: continue
-    return None
+    if level_pct is not None: data=scale_wav(data,level_pct)
+    if not dev:
+        return False,f"no USB audio playback device (aplay -l: {label}); plug SignaLink/QMX or pick Audio Out in Settings>Radio"
+    cmd=["aplay","-q","-D",dev,"-"]
+    t0=time.time()
+    try:
+        pr=subprocess.run(cmd,input=data,capture_output=True,timeout=40)
+        err=pr.stderr.decode(errors="ignore").strip()[:300]
+        return pr.returncode==0,(f"aplay -D {dev} ({label}) rc={pr.returncode} "
+            f"{time.time()-t0:.1f}s {len(data)}B"+(f" stderr: {err}" if err else ""))
+    except Exception as e:
+        return False,f"aplay -D {dev} ({label}) failed: {e}"
 
 
 # ---------------- time sync (FT8 needs clock within ~1s) ----------------
@@ -644,6 +675,7 @@ def sysinfo_text(engine):
            f"UTC {utcnow().isoformat()}  radio={engine.radio.status} freq={engine.radio.freq} mode={engine.radio.mode}",
            f"log_db={engine.log_path} count={engine.log.count()} settings={engine.settings_path}",
            f"audio in={engine.audio_in} ({engine.audio_in_label}) out={engine.audio_out} ({engine.audio_out_label})",
+           f"ptt={engine.radio.ptt_method} tx_enabled={engine.tx_enabled} auto={engine.auto} df={engine.df} tx_level={engine.settings.get('tx_level')} last_tx={getattr(engine,'last_tx','')}",
            f"time_sync={time_sync_status()}",
            f"pskreporter={engine.pskreporter.status()}",
            "radio diag:\n" + "\n".join(engine.radio.diag or ["(none)"]),
@@ -675,6 +707,7 @@ def collect_log(engine, name):
                 f"\nstatus={engine.radio.status}\nserial ports: {', '.join(Radio.find_ports()) or 'none'}"
                 f"\naudio in={engine.audio_in} ({engine.audio_in_label})"
                 f"\naudio out={engine.audio_out} ({engine.audio_out_label})"
+                f"\nptt={engine.radio.ptt_method} tx_enabled={engine.tx_enabled} auto={engine.auto} tx_level={engine.settings.get('tx_level')} last_tx={getattr(engine,'last_tx','')}"
                 f"\ncapture devices: {list_audio_devices('capture',force=True)}"
                 f"\nplayback devices: {list_audio_devices('playback',force=True)}")
     if name in ("activity","diagnostics"): return "\n".join(engine.activity)
@@ -682,10 +715,11 @@ def collect_log(engine, name):
     if name=="settings": return json.dumps(_redact(engine.settings),indent=1,default=str)
     if name=="logbook": return engine.adif()
     if name=="all":
+        # Diagnostics bundle only; QSO logbook lives in its own Logbook tab.
         return "\n\n".join(f"===== {n} =====\n"+collect_log(engine,n)
-                           for n in ["sysinfo","radio","time","setup"]+LOG_UNITS+["activity","decodes","settings","logbook"])
+                           for n in ["sysinfo","radio","time","setup"]+LOG_UNITS+["diagnostics","activity","decodes","settings"])
     return None
-LOG_NAMES=["all","setup"]+LOG_UNITS+["journal","sysinfo","radio","time","diagnostics","activity","decodes","settings","logbook"]
+LOG_NAMES=["all","setup"]+LOG_UNITS+["journal","sysinfo","radio","time","diagnostics","activity","decodes","settings"]  # logbook separate tab, not diagnostics
 def pw_hash(pw): return hashlib.sha256(("rigdeck-web:"+pw).encode()).hexdigest()
 def session_token(engine):
     return hashlib.sha256(("session:"+engine.settings.get("web_password_hash","")).encode()).hexdigest()[:40]
@@ -1420,7 +1454,7 @@ class Engine:
         self.decoder=Decoder(demo=False, decoder_cmd=args.decoder_cmd or self.settings.get("decoder_cmd") or None)
         self.band=(band_for_freq(_cat_freq) if _cat_freq else
                    _saved_band if _saved_band in dict(ALL_BANDS) else band_for_freq(self.radio.freq))
-        self.tx_enabled=False; self.auto="manual"
+        self.tx_enabled=False; self.auto="manual"; self.last_tx=""; self._tx_lock=threading.Lock()
         try: self.df=max(0,min(3000,int(self.settings.get("last_df") or 1500)))
         except Exception: self.df=1500
         self._persisted_state=None; self._persist_at=0
@@ -1640,6 +1674,9 @@ class Engine:
                               f"{'' if ts['offset_s'] is None else f", NTP offset {ts['offset_s']:.3f}s"})")
                     if dt is not None and abs(dt)>0.7:
                         self.note(f"DT offset {dt:.1f}s: check NTP sync; adjust Settings capture_offset_s if clock is synced")
+                    # Auto CQ/hunt/QSO advance on REAL decodes too (was only
+                    # in non-real branch: Auto CQ never transmitted on Pi).
+                    self.auto_step(lines)
                 except Exception as e: self.note(f"jt9 decode failed: {e}")
                 finally: self._decoding=False
             threading.Thread(target=run,daemon=True).start(); return
@@ -1654,42 +1691,107 @@ class Engine:
             self.pskreporter.add_decodes(lines,self.radio.mode,self.radio.freq,
                                          int(time.time()//period*period))
         except Exception as ex: self.note(f"PSK Reporter queue failed: {ex}")
-        if self.auto=="autocq" and self.tx_enabled and not self.qso:
-            self.start_qso(None)
-        elif self.auto=="autohunt" and self.tx_enabled and not self.qso:
-            for l in lines:
-                m=re.search(r"CQ (?:\w+ )?([A-Z0-9/]{3,})",l)
-                if m and not self.worked(m.group(1),self.band):
-                    self.start_qso(m.group(1)); break
-        elif self.qso:
-            self.advance_qso()
+        self.auto_step(lines)
     def worked(self,call,band):
         r=self.log.db.execute("SELECT COUNT(*) FROM qso WHERE call=? AND band=?",(call.upper(),band)).fetchone()
         return r[0]>0 or self.worked_list.worked(call,band)
+    def tx_audio(self,wav,label,slot_align=False):
+        """Key PTT (VOX=audio trips SignaLink), play on USB codec at tx_level,
+        log send-side diagnostics to Operate + Logs/Diag. Returns ok."""
+        self.resolve_audio()
+        level=self.settings.get("tx_level",50)
+        diag=(f"TX {label} ptt={self.radio.ptt_method} audio_out={self.audio_out or 'NONE'} "
+              f"({self.audio_out_label}) tx_level={level}% df={self.df}Hz "
+              f"dur={wav_seconds(wav):.1f}s radio={self.radio.status}")
+        self.note(diag,operate=True); self.last_tx=diag
+        if slot_align and self.radio.mode in ("FT8","FT4"):
+            period=7.5 if self.radio.mode=="FT4" else 15.0
+            wait=period-(time.time()%period)
+            if wait>0.3:
+                self.note(f"TX waiting {wait:.1f}s for next {self.radio.mode} slot",operate=True)
+                time.sleep(wait)
+        with self._tx_lock:
+            try:
+                self.radio.ptt(True)
+                if self.radio.ptt_method!="vox": time.sleep(0.2)
+                ok,detail=play_wav(wav,self.audio_out,level_pct=level)
+            finally:
+                self.radio.ptt(False)
+        msg=f"TX {'sent' if ok else 'FAILED'}: {label} — {detail}"
+        self.note(msg,operate=True); self.last_tx=msg
+        if not ok:
+            self.note("TX check: SignaLink PTT LED, TX knob/level, Audio Out = USB codec, "
+                      "PTT=VOX in Settings>Radio, radio mode USB-D/PKT, power/ALC",operate=True)
+        return ok
+    def auto_step(self,lines):
+        if not self.tx_enabled:
+            if self.auto in ("autocq","autohunt"):
+                pass
+            return
+        if self.qso:
+            self.advance_qso(lines); return
+        if self.auto=="autocq":
+            self.start_qso(None)
+        elif self.auto=="autohunt":
+            for l in lines:
+                m=re.search(r"CQ (?:\w+ )?([A-Z0-9/]{3,})",l)
+                if m and m.group(1)!=self.settings.get("call") and not self.worked(m.group(1),self.band):
+                    self.start_qso(m.group(1)); break
+    def _tx_msg(self,msg):
+        def tx():
+            try:
+                if self.radio.mode in ("FT8","FT4"):
+                    tones=ft8_tones(msg,self.radio.mode)
+                    self.tx_audio(ft8_wav(tones,self.df,self.radio.mode),msg,slot_align=True)
+                else:
+                    self.tx_audio(tone_wav(self.df,2),msg)
+            except Exception as e:
+                self.note(f"TX encode FAILED: {e}",operate=True); self.last_tx=f"TX encode FAILED: {e}"
+        threading.Thread(target=tx,daemon=True).start()
     def start_qso(self,call):
-        self.qso={"call":call or "","step":0,"rst_s":"-10","rst_r":"-12"}
-        msg=(f"CQ {self.settings.get('directed_cq','')} {self.settings['call']} {self.settings['grid']}".replace("  "," ")
-             if not call else f"{call} {self.settings['call']} {self.settings['grid']}")
-        if self.radio.mode=="FT-CW": msg+=f" {ftcw_check(msg)}"
-        self.note(f"TX {msg} [df {self.df} Hz{' NO RADIO' if self.radio.demo else ''}]",operate=True)
-        if self.tx_enabled:
-            def tx():
-                try:
-                    if self.radio.mode in ("FT8","FT4"):
-                        tones=ft8_tones(msg,self.radio.mode)
-                        self.radio.ptt(True); play_wav(ft8_wav(tones,self.df,self.radio.mode),self.audio_out)
-                    else:
-                        self.radio.ptt(True); play_wav(tone_wav(self.df,2),self.audio_out)
-                except Exception as e: self.note(f"TX encode failed: {e}")
-                finally: self.radio.ptt(False)
-            threading.Thread(target=tx,daemon=True).start()
-    def advance_qso(self):
-        # No fake RX: without a real decoded reply the QSO times out.
+        self.qso={"call":call or "","step":0,"rst_s":"-10","rst_r":"-12","repeats":0,
+                  "msg":(f"CQ {self.settings.get('directed_cq','')} {self.settings['call']} {self.settings['grid']}".replace("  "," ")
+                         if not call else f"{call} {self.settings['call']} {self.settings['grid']}")}
+        msg=self.qso["msg"]
+        if self.radio.mode=="FT-CW": msg+=f" {ftcw_check(msg)}"; self.qso["msg"]=msg
+        self.note(f"TX {msg} [df {self.df} Hz{' NO RADIO' if self.radio.demo else ''} ptt={self.radio.ptt_method}]",operate=True)
+        if self.tx_enabled: self._tx_msg(msg)
+        else: self.note("TX not sent: TX disabled (Enable TX)",operate=True)
+    def advance_qso(self,lines=None):
+        # Real replies only. Repeat current msg up to 4 cycles, then timeout
+        # (Auto CQ then restarts). RR73/73 from partner logs the QSO.
         if not self.qso: return
-        self.qso["step"]+=1
-        if self.qso["step"]>=4:
-            self.note(f"QSO timeout: no real reply from {self.qso.get('call') or 'CQ'}",operate=True)
-            self.qso=None
+        me=self.settings.get("call",""); partner=self.qso.get("call","")
+        reply=None
+        for l in (lines or []):
+            toks=l.split("~")[-1].split()
+            if len(toks)>=2 and toks[0].strip("<>")==me:
+                if partner and toks[1].strip("<>")!=partner: continue
+                reply=toks; break
+        if reply:
+            partner=reply[1].strip("<>"); self.qso["call"]=partner
+            rest=reply[2] if len(reply)>2 else ""
+            self.note(f"RX reply from {partner}: {' '.join(reply)}",operate=True)
+            if rest in ("RR73","73","RRR"):
+                self.log_qso(partner,self.band,self.radio.mode,self.radio.freq,
+                             self.qso["rst_s"],self.qso["rst_r"],"")
+                self.note(f"LOGGED {partner}",operate=True); self.qso=None; return
+            if re.match(r"R?[+-]\d\d$",rest or ""):
+                self.qso["rst_r"]=rest.lstrip("R")
+                msg=f"{partner} {me} RR73"
+            elif re.match(r"^[A-R]{2}\d\d$",rest or ""):
+                msg=f"{partner} {me} {self.qso['rst_s']}"
+            else:
+                msg=f"{partner} {me} {self.qso['rst_s']}"
+            self.qso["msg"]=msg; self.qso["repeats"]=0; self.qso["step"]+=1
+            if self.tx_enabled: self._tx_msg(msg)
+            return
+        self.qso["repeats"]=self.qso.get("repeats",0)+1
+        if self.qso["repeats"]>=4:
+            self.note(f"QSO timeout: no real reply from {partner or 'CQ'}",operate=True)
+            self.qso=None; return
+        if self.tx_enabled and self.qso.get("msg"):
+            self._tx_msg(self.qso["msg"])
     def log_qso(self,call,band,mode,freq,rst_s,rst_r,grid,name="",comment=""):
         self.log.add(call,band,mode,freq,rst_s,rst_r,grid,comment or "RigDeck Web")
         rid=self.log.db.execute("SELECT MAX(id) FROM qso").fetchone()[0]
@@ -1750,7 +1852,7 @@ class Engine:
           "freq_mhz":f"{self.radio.freq/1e6:.6f}","band":self.band,"mode":self.radio.mode,
           "utc":utcnow().strftime("%H:%M:%S"),"demo":False,"no_radio":self.radio.demo,"radio":self.radio.name,
           "radio_status":self.radio.status,"port":self.radio.port,"tx":self.radio.tx,
-          "tx_enabled":self.tx_enabled,"auto":self.auto,"df":self.df,"log_count":self.log.count(),
+          "tx_enabled":self.tx_enabled,"auto":self.auto,"df":self.df,"last_tx":self.last_tx,"log_count":self.log.count(),
           "decodes":self.decodes[-60:],"activity":self.activity[-60:],"diagnostics":self.activity[-60:],
           "output":list(reversed(self.output[-120:])),"qso":self.qso,
           "settings":_redact(self.settings),"bbs":self.bbs.msgs[-50:],"conn":self.conn,"psk_rx":self.psk_rx,"radios":[{"id":r[0],"name":r[1],"family":r[2],"baud":r[3],"note":r[5]} for r in RADIOS],
@@ -2062,7 +2164,10 @@ def make_handler(engine):
                     e.tx_enabled=True; e.start_qso(b.get("call",""))
                 elif action=="clear": e.decodes=[]; e.output=[]  # diagnostics kept in Logs
                 elif action=="tune":
-                    r.ptt(True); play_wav(tone_wav(e.df,2),e.audio_out); r.ptt(False); e.note("Tune carrier done")
+                    e.tx_enabled=True
+                    threading.Thread(target=lambda:e.tx_audio(tone_wav(e.df,5),
+                        f"TUNE {e.df}Hz (watch SignaLink PTT LED + radio TX/power)"),daemon=True).start()
+                    e.note("Tune started 5s",operate=True)
                 elif action=="log_current":
                     if e.qso and e.qso.get("call"):
                         e.log_qso(e.qso["call"],e.band,r.mode,r.freq,e.qso["rst_s"],e.qso["rst_r"],"")
@@ -2092,12 +2197,12 @@ def make_handler(engine):
                       .replace("{MYCALL}",e.settings["call"]).replace("{GRID}",e.settings["grid"][:4])
                       .replace("{REF}",e.settings.get("my_sig_info","")))
                 sent=r.cw_text(text, e.settings.get("key_wpm"))
-                if not sent: play_wav(tone_wav(700,morse=text,wpm=int(e.settings.get("key_wpm",20))),e.audio_out)
+                if not sent: e.tx_audio(tone_wav(700,morse=text,wpm=int(e.settings.get("key_wpm",20))),f"CW {text}")
                 e.note(f"CW macro: {text}")
                 return {"ok":True,"text":text,"via":"radio keyer" if sent else "audio tone"}
             if path=="/api/psk_send":
                 bits=psk_encode_bits(b.get("text",""))
-                r.ptt(True); play_wav(psk31_wav(b.get("text","")),e.audio_out); r.ptt(False)
+                e.tx_audio(psk31_wav(b.get("text","")),f"PSK31 {b.get('text','')}")
                 e.note(f"PSK31 TX: {b.get('text','')} ({len(bits)} bits)")
                 return {"ok":True,"bits":bits}
             if path=="/api/aprs_beacon":
@@ -2106,7 +2211,7 @@ def make_handler(engine):
                 info=aprs_position(e.settings["call"],lat,lon,e.settings.get("aprs_comment","RigDeck Web"))
                 frame=ax25_frame(e.settings["call"],"APRDCK",info,("WIDE1-1","WIDE2-1"))
                 r.set_freq(int(e.settings.get("aprs_freq",144390000))); r.set_mode("FM")
-                r.ptt(True); play_wav(afsk1200_wav(frame),e.audio_out); r.ptt(False)
+                e.tx_audio(afsk1200_wav(frame),"AFSK1200/APRS")
                 e.aprs_stations[e.settings["call"]]={"call":e.settings["call"],"info":info,"utc":utcnow().strftime("%H:%M:%S")}
                 return {"ok":True,"info":info,"frame_hex":frame.hex()}
             if path=="/api/aprs_message":
@@ -2204,7 +2309,7 @@ def make_handler(engine):
                     frame=ax25_ctrl_frame(e.settings["call"],peer,0x63)  # UA
                     e.conn={"state":"connected","peer":peer,"ns":0,"nr":0}
                 else: return {"ok":False,"error":"unknown packet action"}
-                r.ptt(True); play_wav(afsk1200_wav(frame),e.audio_out); r.ptt(False)
+                e.tx_audio(afsk1200_wav(frame),"AFSK1200/APRS")
                 e.packet_log.append(ax25_parse_ctrl(frame))
                 return {"ok":True,"conn":e.conn,"frame_hex":frame.hex()}
             if path=="/api/alc":
@@ -2364,7 +2469,7 @@ table{border-collapse:collapse} td,th{border:1px solid #3a5a7a;padding:4px 8px}
 <button onclick="checkTrainer()">Check</button><span id=trmsg></span>
 <p>Played with browser audio. Send practice: type below, hear it back.</p>
 <input id=trsend placeholder="Text to hear"><button onclick="playMorse(trsend.value)">Play text</button></div>
-<div class=tab id=tab-radio><h3>Radio / control head</h3>
+<div class=tab id=tab-radio data-settings-sub="radio"><h3>Radio / control head</h3>
 <select id=rsel onchange="radioDirty=1"></select>
 <label>Port <select id=rport onchange="radioDirty=1"></select></label>
 <label>Baud <input id=rbaud onchange="radioDirty=1" placeholder="blank=default (TS-2000: 9600)" size=22></label>
@@ -2391,14 +2496,17 @@ table{border-collapse:collapse} td,th{border:1px solid #3a5a7a;padding:4px 8px}
 <button onclick="packetConn('accept')">Accept (UA)</button>
 <input id=conntext placeholder="Text"><button onclick="packetConn('send')">Send I-frame</button>
 <button onclick="packetConn('disconnect')">Disconnect</button><span id=connstat></span></div>
-<div class=tab id=tab-logs><h3>Logs / Diagnostics</h3><p>Debug/diagnostic messages (CAT, audio, jt9 stats, peers, errors) live here — Operate shows decodes/QSO only. Open <b>diagnostics</b> for the activity feed.</p><div id=loglinks></div><button onclick="copyText(document.getElementById('logview').textContent,this)">Copy log</button>
+<div class=tab id=tab-logs data-settings-sub="logs"><h3>Logs / Diagnostics</h3><p>Debug/diagnostic messages (CAT, audio, jt9 stats, peers, errors) live here — Operate shows decodes/QSO only. Open <b>diagnostics</b> for the activity feed.</p><div><button onclick="copyAllLogs(this)">Copy All Logs</button>
+<a href="/logs/all.txt?download=1"><button>Download All Logs</button></a>
+<button onclick="copyText(document.getElementById('logview').textContent,this)">Copy log</button></div>
+<div id=loglinks></div>
 <pre id=logview style="white-space:pre-wrap;max-height:500px;overflow:auto;background:#0c141c;padding:6px"></pre>
 <h3>SSH / SCP</h3><pre>ssh pi@rigdeck.local
 scp pi@rigdeck.local:/boot/firmware/rigdeck-setup.log .
 scp pi@rigdeck.local:/home/pi/rigdeck-log.db .
 scp pi@rigdeck.local:/home/pi/.rigdeck-web.json .
 ssh pi@rigdeck.local journalctl -u rigdeck-web -n 500 --no-pager</pre></div>
-<div class=tab id=tab-settings><h3>Settings</h3><div id=setform></div>
+<div class=tab id=tab-settings><h3>Settings</h3><div class=row id=setsub></div><div id=setform></div>
 <div><label><input type=checkbox id=pskrep onchange="post('/api/settings',{pskreporter:this.checked?1:0}).then(()=>refresh())">
 PSK Reporter spotting (FT8/FT4 decodes uploaded as receiver call/grid above)</label>
 <span id=pskrepstat></span></div>
@@ -2425,9 +2533,23 @@ async function doPower(a){if(!confirm(a=='reboot'?'Reboot the Pi now?':'Shut dow
 async function doUpdate(){if(!confirm('Download latest RigDeck-Surface from GitHub and restart?'))return;
  $('updstat').textContent='Updating…';let r=await post('/api/update',{});$('updstat').textContent=r.message;
  if(r.ok)setTimeout(()=>location.reload(),6000)}
-const TABS=[['operate','Operate'],['logger','SSB/CW Log'],['logbook','Logbook'],['psk','PSK31'],['aprs','Packet/APRS'],['trainer','CW Trainer'],['radio','Radio'],['map','Map'],['bbs','BBS/Packet'],['logs','Logs/Diag'],['settings','Settings']];
+const TABS=[['operate','Operate'],['logger','SSB/CW Log'],['logbook','Logbook'],['psk','PSK31'],['aprs','Packet/APRS'],['trainer','CW Trainer'],['map','Map'],['bbs','BBS/Packet'],['settings','Settings']];
+const SETSUB=[['general','General'],['radio','Radio'],['logs','Logs/Diag'],['power','Power']];
 $('tabs').innerHTML=TABS.map(t=>`<button id="tabbtn-${t[0]}" class="${t[0]=='operate'?'on':''}" onclick="showTab('${t[0]}')">${t[1]}</button>`).join('');
-function showTab(t){document.querySelectorAll('.tab').forEach(x=>x.classList.remove('on'));$('tab-'+t).classList.add('on');TABS.forEach(x=>$('tabbtn-'+x[0]).className=x[0]==t?'on':'');if(t=='logbook')loadLog();if(t=='logs')loadLogs();if(t=='map')loadMap()}
+$('setsub').innerHTML=SETSUB.map(t=>`<button id="setbtn-${t[0]}" onclick="showSettings('${t[0]}')">${t[1]}</button>`).join('');
+function showTab(t){if(t=='radio'||t=='logs'){showSettings(t);return}
+ document.querySelectorAll('.tab').forEach(x=>x.classList.remove('on'));$('tab-'+t).classList.add('on');
+ TABS.forEach(x=>$('tabbtn-'+x[0]).className=x[0]==t?'on':'');
+ if(t=='logbook')loadLog();if(t=='map')loadMap();if(t=='settings')showSettings('general')}
+function showSettings(sub){document.querySelectorAll('.tab').forEach(x=>x.classList.remove('on'));
+ TABS.forEach(x=>$('tabbtn-'+x[0]).className=x[0]=='settings'?'on':'');
+ SETSUB.forEach(x=>$('setbtn-'+x[0]).className=x[0]==sub?'on':'');
+ if(sub=='radio'){$('tab-radio').classList.add('on')}
+ else if(sub=='logs'){$('tab-logs').classList.add('on');loadLogs()}
+ else{$('tab-settings').classList.add('on');
+  if(sub=='power')document.querySelector('#tab-settings h3').scrollIntoView()}}
+async function copyAllLogs(btn){let t=await (await fetch('/logs/all.txt')).text();
+ $('logview').textContent=t;copyText(t,btn)}
 function render(s){S=s;
  $('hdr').textContent=`${s.freq_mhz} MHz  ${s.band}  ${s.mode}   ${s.utc} UTC   ${s.no_radio?'NO RADIO — '+s.radio_status:s.radio_status}   Log: ${s.log_count}   ${s.version}${s.commit?' @'+s.commit:''}`+
   (s.time_sync&&!s.time_sync.synced?'   ⚠ CLOCK NOT NTP-SYNCED':'')+
@@ -2889,6 +3011,25 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
     assert any("Restored 40m FT8 7.074000 MHz from saved settings" in l for l in _e2.activity), _e2.activity
     _e2.radio.freq=14074000; _e2.sync_from_cat()  # CAT says 20m: band follows CAT
     assert _e2.band=="20m" and json.load(open(a.settings))["last_band"]=="20m"
+    # TX path: mock aplay, level scaling, auto CQ on real-decode path, logs bundle, settings submenus
+    assert "Copy All Logs" in html and "Download All Logs" in html and "/logs/all.txt?download=1" in html
+    assert "SETSUB" in html and "['radio','Radio']" in html and "['logs','Logs/Diag']" in html
+    assert "['radio','Radio']" not in html.split("const TABS=")[1].split(";")[0]
+    assert "logbook" not in LOG_NAMES
+    _all=get("/logs/all.txt").read().decode()
+    assert "diagnostics" in _all and "ptt=" in _all and "tx_level" in _all
+    _scaled=scale_wav(tone_wav(1500,0.1),50); _r,_s=wav_samples(_scaled)
+    assert 0.4<max(abs(x) for x in _s)<0.6, max(abs(x) for x in _s)
+    _ok,_detail=play_wav(tone_wav(1500,0.05),"plughw:9,0",level_pct=50)
+    assert isinstance(_ok,bool) and "aplay" in _detail  # mock/failure reported, never silent default
+    e.tx_enabled=True; e.auto="autocq"; e.qso=None; _tx=[]
+    e._tx_msg=lambda m:_tx.append(m)
+    e.auto_step(["000000 -10 0.1 1000 ~ CQ W1AW FN31"])
+    assert e.qso and _tx and _tx[0].startswith("CQ AC9HP EM69"), _tx
+    e.auto_step(["000000 -10 0.1 1000 ~ AC9HP W1AW FN31"])
+    assert _tx[-1].startswith("W1AW AC9HP -"), _tx
+    e.auto_step(["000000 -10 0.1 1000 ~ AC9HP W1AW RR73"])
+    assert e.qso is None
     print("SELFTEST OK: codecs, radios pty, HTTP+login, logs, PSK31/AFSK RX roundtrip, BBS/connected, map/ALC/GPS guard, power buttons, QRZ mock, FT8 tones mock-ft8code, shared DB, update failure-safe")
     return 0
 
