@@ -1028,8 +1028,13 @@ def wf_normalize(powers):
     floor sits near black and +35 dB is white. powers: linear bin powers."""
     if not powers: return []
     floor=sorted(powers)[len(powers)>>2] or 1e-12
-    return [round(max(0.0,min(1.0,(2*(10*math.log10(max(p,1e-12)/floor))+4)/70.0)),3)
+    return [round(max(0.0,min(1.0,(2*(10*math.log10(max(p,1e-12)/floor))+4)/70.0)),2)
             for p in powers]
+_hann=None
+def _hann1024():
+    global _hann
+    if _hann is None: _hann=[math.sin(math.pi*i/1024)**2 for i in range(1024)]
+    return _hann
 def spectrum_rows_from_wav(data,width=256,rows=None):
     """Waterfall rows (0..1) matching RigDeck (components/core/dsp.cpp
     Spectrum + web drawSpec): 1024-pt FFT at 12 kHz, 256 bins 0-3 kHz
@@ -1052,11 +1057,11 @@ def spectrum_rows_from_wav(data,width=256,rows=None):
     step=max(seg//4,int(rate/4))  # 4 rows/sec like RigDeck
     starts=list(range(0,len(s)-seg+1,step))
     if rows: starts=starts[-rows:]
-    win=[(math.sin(math.pi*i/seg)**2) for i in range(seg)]
+    win=_hann1024()
     out=[]
     for st in starts:
         chunk=s[st:st+seg]
-        x=[complex(chunk[i]*win[i],0) for i in range(seg)]
+        x=[chunk[i]*win[i] for i in range(seg)]
         spec=_fft(x)
         # bin b = b*rate/seg Hz; at 12 kHz/1024 that is RigDeck's 0-3kHz/256
         powers=[]
@@ -1086,11 +1091,29 @@ def capture_wav_aligned(mode="FT8",device="",lead=2.0,offset=0.0,skip=None,on_sk
         if wait<=0: break
         time.sleep(min(wait,0.25))  # re-check skip: TX may be scheduled meanwhile
     started={}
-    wav=capture_wav(int(lead+dur),device,_started=started,
+    # Positive offset (manual or auto-DT) trims extra lead-in; capture that
+    # much longer so the post-boundary file still holds the full 12.64s FT8
+    # signal (trimming 1.5s off a 13s file truncates late symbols).
+    _extra=max(0.0,offset)
+    wav=capture_wav(int(math.ceil(lead+dur+_extra)),device,_started=started,
                     _abort=(lambda: skip(boundary)) if skip is not None else None)
     t0=started.get("t",time.time())
     start_err=t0-(boundary-lead)
     return wav_trim(wav,lead-start_err+offset), boundary, start_err
+_GRID_RE=re.compile(r"^[A-R]{2}\d\d([A-X]{2})?$")
+def parse_cq_call(line):
+    """Callsign calling CQ in a jt9 decode line, or None. Token-based:
+    'CQ KD4UWU EL96' -> KD4UWU (old regex took EL96, the grid, as the
+    call); 'CQ DX KD4UWU EL96' / 'CQ POTA KD4UWU' -> KD4UWU."""
+    toks=str(line).split("~")[-1].split()
+    if not toks or toks[0]!="CQ": return None
+    rest=[t.strip("<>") for t in toks[1:]]
+    if not rest: return None
+    if len(rest)>=2 and _GRID_RE.match(rest[-1]): rest=rest[:-1]
+    if not rest: return None
+    call=rest[-1]  # directed token (DX/POTA/...) precedes the call
+    if _GRID_RE.match(call) or not re.search(r"\d",call): return None
+    return call
 def dt_median(lines):
     dts=[]
     for l in lines:
@@ -1098,13 +1121,20 @@ def dt_median(lines):
         if m: dts.append(float(m.group(1)))
     if not dts: return None
     dts.sort(); return dts[len(dts)//2]
-def jt9_decode_wav(data,mode="FT8"):
+def jt9_decode_wav(data,mode="FT8",depth=2):
+    """jt9 decode. Depth 3 (deep) on a busy 40m slot took seconds on the
+    Pi 400 and decodes landed well into the next slot (Wayne: decode too
+    slow); depth 2 is WSJT-X normal and much faster. Settings>FT8 decode
+    depth 1=fast/2=normal/3=deep. Temp wav in /dev/shm (RAM) not SD."""
     exe=shutil.which("jt9")
     if not exe: raise RuntimeError("jt9 not installed (firstboot installs wsjtx)")
-    with tempfile.NamedTemporaryFile(suffix=".wav",delete=False) as f:
+    try: depth=max(1,min(3,int(depth)))
+    except Exception: depth=2
+    _dir="/dev/shm" if os.path.isdir("/dev/shm") and os.access("/dev/shm",os.W_OK) else None
+    with tempfile.NamedTemporaryFile(suffix=".wav",delete=False,dir=_dir) as f:
         f.write(data); path=f.name
     try:
-        p=subprocess.run([exe,"-4" if mode=="FT4" else "-8","-d","3",path],
+        p=subprocess.run([exe,"-4" if mode=="FT4" else "-8","-d",str(depth),path],
                          capture_output=True,text=True,timeout=60)
         lines=[]
         for l in p.stdout.splitlines():
@@ -1215,7 +1245,7 @@ DEFAULT_SETTINGS = {
  "watchdog_min":6,"tx_level":50,"directed_cq":"","ftcw_wpm":40,"key_wpm":20,
  "aprs_freq":144390000,"aprs_comment":"RigDeck Web","lat":0,"lon":0,
  "log_host":"","log_port":2237,"log_proto":"udp-adif","decoder_cmd":"",
- "gps_port":"","kiss_port":0,"rig_name":"RigDeck Pi","wl_role":"standalone","wl_master":"","qrz_user":"","qrz_pass":"","alc_target":120,"audio_device":"","audio_in":"","audio_out":"","capture_offset_s":0,"pskreporter":1,"last_band":"","last_freq":0,"last_mode":"","last_df":1500,
+ "gps_port":"","kiss_port":0,"rig_name":"RigDeck Pi","wl_role":"standalone","wl_master":"","qrz_user":"","qrz_pass":"","alc_target":120,"audio_device":"","audio_in":"","audio_out":"","capture_offset_s":0,"decode_depth":2,"pskreporter":1,"last_band":"","last_freq":0,"last_mode":"","last_df":1500,
  "web_password_hash":"7b21ae9de782889c5bb23d46925f4cbe88e4cfee90601dfd9670b1d3bb2250f9",
  "macros":[["CQ","CQ {MYCALL} {GRID}"],["His call","{CALL} {MYCALL}"],["Report","{CALL} {RST} {RST}"],
            ["TU 73","TU 73 {MYCALL}"],["My call","{MYCALL}"],["AGN?","AGN? {MYCALL}"]],
@@ -1371,6 +1401,8 @@ class WorkedList:
     def __init__(self,engine):
         self.e=engine; self.path=os.path.join(os.path.dirname(os.path.abspath(engine.log_path)),"rigdeck-worked.txt")
         self.epoch=int(time.time()); self.seq=0; self.entries={}; self.claims={}
+        self._cb=set()  # (call,band) index: worked() was a linear scan over
+        # ~133k entries per CQ decode in auto hunt (seconds on the Pi)
         self._lock=threading.RLock()  # background + manual sync must not race seq/entries
         self.last_sync_at=0; self.last_result="never synced"; self.last_error=""
         self.last_reply=""  # raw master reply snippet, for diagnostics
@@ -1382,8 +1414,9 @@ class WorkedList:
                     m=re.match(r"(\d+),([^,]+),([^,]+),([^,]+),(\d+)",ln)
                     if m:
                         self.seq=max(self.seq,int(m.group(1)))
-                        self.entries[(m.group(2).upper(),m.group(3),m.group(4).upper())]=max(
-                            int(m.group(5)),self.entries.get((m.group(2).upper(),m.group(3),m.group(4).upper()),0))
+                        _k=(m.group(2).upper(),m.group(3).lower(),m.group(4).upper())
+                        self.entries[_k]=max(int(m.group(5)),self.entries.get(_k,0))
+                        self._cb.add((_k[0],_k[1]))
         except Exception: pass
     def _save_header(self):
         if not os.path.exists(self.path):
@@ -1391,7 +1424,7 @@ class WorkedList:
     def _reset(self,epoch):
         """Master started a new list: drop ours and rewrite the file header
         (appending onto the old file would resurrect old entries on reboot)."""
-        self.epoch=int(epoch) or 1; self.seq=0; self.entries={}
+        self.epoch=int(epoch) or 1; self.seq=0; self.entries={}; self._cb=set()
         with open(self.path,"w") as f:
             f.write(f"#RIGDECK-WORKED {self.epoch} {self.e.settings.get('call','')}\n")
     def master_err(self,call):
@@ -1421,7 +1454,7 @@ class WorkedList:
             if not (19000101<=date<=21001231): continue
             k=(call,band,mode)
             if date>self.entries.get(k,0):
-                self.entries[k]=date; n+=1
+                self.entries[k]=date; self._cb.add((call,band)); n+=1
                 if seq is None: self.seq+=1; seq=self.seq
                 out.append(f"{seq},{call},{band},{mode},{date}")
         if out:
@@ -1442,8 +1475,9 @@ class WorkedList:
         return f"OK {self.epoch} {last}\n" + ("\n".join(rows)+"\n" if rows else "")
     def worked(self,call,band,mode=None):
         mode="SSB" if str(mode or "").upper() in ("USB","LSB") else mode
-        return any(k[0]==call.upper() and k[1]==str(band).lower()
-                   and (mode is None or k[2]==mode.upper()) for k in self.entries)
+        call=call.upper(); band=str(band).lower()
+        if mode: return (call,band,mode.upper()) in self.entries
+        return (call,band) in self._cb
     def claim(self,unit,key):
         now=time.time()
         self.claims={u:v for u,v in self.claims.items() if now-v[1]<120}
@@ -1811,7 +1845,7 @@ class Engine:
         self.conn={"state":"disconnected","peer":"","ns":0,"nr":0}
         self.psk_rx=""; self._decoding=False; self._capturing=0; self.dt_median=None
         self._tx_slots=set(); self._tx_active_until=0; self._tx_started_at=0
-        self._decode_attempted_boundary=0; self._last_rx_boundary=0
+        self._decode_attempted_boundary=0; self._last_rx_boundary=0; self._dt_auto=0.0
         self._auto_lock=threading.Lock(); self._auto_tick_at=0; self._auto_why_at=0; self._last_auto_step_at=0
         self.version_commit=self._read_commit(); self.bound_ports=[]
         self.spec_row=[0.0]*256; self.spec_rows=[]; self.spec_at=0
@@ -1938,6 +1972,15 @@ class Engine:
             self.decodes=(self.decodes+list(lines))[-200:]
             self.output=[l for l in self.output if "[DEMO]" not in l]
             self.output=(self.output+list(lines))[-300:]
+    def spec_json(self):
+        """Cached /api/spec payload: 220x256 floats re-serialized every UI
+        poll (2s) stole Pi CPU from jt9. Rebuild only when rows/df change."""
+        key=(self.spec_at,self.df,len(self.spec_rows))
+        if getattr(self,"_spec_cache_key",None)!=key:
+            self._spec_cache_key=key
+            self._spec_cache=json.dumps({"row":self.spec_row,"rows":self.spec_rows[-220:],
+                                         "df":self.df,"at":self.spec_at}).encode()
+        return self._spec_cache
     def _add_spec_rows(self,rows):
         """Append waterfall rows, dropping all-zero (silence/TX) rows that
         flooded history black and pushed real rows out (thin-row screenshot)."""
@@ -2017,12 +2060,12 @@ class Engine:
                 if time.time()-self._auto_tick_at>1.0:
                     self._auto_tick_at=time.time(); self.auto_tick()
                 if self.radio.mode in ("FT8","FT4"):
-                    # Slot-scheduled decode: trigger 3.5s before boundary so
-                    # capture lead-in (boundary-2s) is never missed. Old
+                    # Slot-scheduled decode: trigger 4.5s before boundary so
+                    # capture lead-in (boundary-2.5s) is never missed. Old
                     # fixed 7s timer phase drifted and skipped whole slots.
                     period=7.5 if self.radio.mode=="FT4" else 15.0
                     boundary=math.ceil((time.time()+0.2)/period)*period
-                    if boundary-time.time()<=3.5 and int(boundary)!=self._decode_attempted_boundary:
+                    if boundary-time.time()<=4.5 and int(boundary)!=self._decode_attempted_boundary:
                         self._decode_attempted_boundary=int(boundary)
                         self.decode_cycle()
                 elif time.time()-last_decode>3.5:
@@ -2044,21 +2087,37 @@ class Engine:
             self._capturing+=1; self._decoding=True
             def process(wav,boundary,start_err,ts):
                 try:
-                    lines=jt9_decode_wav(wav,self.radio.mode)
+                    _depth=self.settings.get("decode_depth",2)
+                    _t0=time.time(); lines=jt9_decode_wav(wav,self.radio.mode,_depth)
+                    _jt9_s=time.time()-_t0
                     self._last_rx_boundary=int(boundary)
-                    self.add_decodes(lines)
+                    self.add_decodes(lines)  # UI first, then TX decision
+                    _posted=time.time()-(boundary+(6.0 if self.radio.mode=="FT4" else 13.0))
+                    self.auto_step(lines)  # TX decision before PSK/waterfall
                     try: self.pskreporter.add_decodes(lines,self.radio.mode,self.radio.freq,boundary)
                     except Exception as ex: self.note(f"PSK Reporter queue failed: {ex}")
                     dt=dt_median(lines); self.dt_median=dt
-                    self.note(f"jt9 decoded {len(lines)} (RX slot {int(boundary)%86400}, slot-aligned capture, audio {self.audio_in}, "
-                              f"DT median {dt if dt is None else round(dt,2)}, start err {start_err:.2f}s, "
+                    # Auto DT alignment: signals consistently late/early
+                    # (USB codec + ALSA plug latency, DT +1.4..1.7 seen)
+                    # shift next capture trim by the median DT; capture
+                    # length grows to match so signal is not truncated.
+                    if dt is not None and len(lines)>=5 and abs(dt)>0.25:
+                        _new=max(-3.0,min(3.0,self._dt_auto+dt))
+                        if abs(_new-self._dt_auto)>0.05:
+                            self.note(f"DT auto-align: median {dt:+.2f}s, capture offset "
+                                      f"{self._dt_auto:+.2f} -> {_new:+.2f}s")
+                            self._dt_auto=_new
+                    self.note(f"jt9 decoded {len(lines)} in {_jt9_s:.2f}s depth {_depth} "
+                              f"(posted {_posted:+.2f}s vs capture end, RX slot {int(boundary)%86400}, "
+                              f"audio {self.audio_in}, DT median {dt if dt is None else round(dt,2)}, "
+                              f"dt_auto {self._dt_auto:+.2f}s, start err {start_err:.2f}s, "
                               f"clock {'synced' if ts['synced'] else 'NOT synced'}"
                               f"{'' if ts['offset_s'] is None else f", NTP offset {ts['offset_s']:.3f}s"})")
-                    if dt is not None and abs(dt)>0.7:
-                        self.note(f"DT offset {dt:.1f}s: check NTP sync; adjust Settings capture_offset_s if clock is synced")
-                    self.auto_step(lines)  # TX decision before waterfall FFT
+                    _t1=time.time()
                     try: self._add_spec_rows(spectrum_rows_from_wav(wav))
                     except Exception as ex: self.note(f"waterfall spectrum failed: {ex}")
+                    if time.time()-_t1>0.5:
+                        self.note(f"waterfall spectrum took {time.time()-_t1:.2f}s")
                 except Exception as e: self.note(f"jt9 decode failed: {e}")
             def run_capture():
                 try:
@@ -2076,8 +2135,8 @@ class Engine:
                         self._ntp_wait_noted=False
                         self.note(f"Clock NTP-synced (offset {ts['offset_s']}s, server {ts['server']})")
                     wav,boundary,start_err=capture_wav_aligned(
-                        self.radio.mode,self.audio_in,
-                        offset=float(self.settings.get("capture_offset_s",0) or 0),
+                        self.radio.mode,self.audio_in,lead=2.5,
+                        offset=float(self.settings.get("capture_offset_s",0) or 0)+self._dt_auto,
                         skip=self._is_tx_slot,
                         on_skip=lambda b: self.note(
                             f"RX capture skipped TX slot {int(b)%86400} (Auto CQ TX; next RX slot captured)"))
@@ -2204,9 +2263,9 @@ class Engine:
                 self.start_qso(None)
             elif self.auto=="autohunt":
                 for l in lines:
-                    m=re.search(r"CQ (?:\w+ )?([A-Z0-9/]{3,})",l)
-                    if m and m.group(1)!=self.settings.get("call") and not self.worked(m.group(1),self.band):
-                        self.start_qso(m.group(1)); break
+                    _call=parse_cq_call(l)
+                    if _call and _call!=self.settings.get("call") and not self.worked(_call,self.band):
+                        self.start_qso(_call); break
     def _tx_msg(self,msg,mode=None):
         # Operating mode captured at QSO start: if the operator clicked the
         # USB hardware-mode button (radio.mode="USB") while Auto CQ ran, the
@@ -2650,7 +2709,7 @@ def make_handler(engine):
                     except Exception: pass
                 return self._send(200,{"points":pts,"home":grid_to_latlon(engine.settings.get("grid","EM69"))})
             if u.path=="/api/state": return self._send(200, engine.state())
-            if u.path=="/api/spec": return self._send(200, {"row":engine.spec_row,"rows":engine.spec_rows[-220:],"df":engine.df,"at":engine.spec_at})
+            if u.path=="/api/spec": return self._send(200, engine.spec_json())
             if u.path=="/log.adi": return self._send(200, engine.adif(0), "text/plain")
             if u.path=="/archive.adi": return self._send(200, engine.adif(), "text/plain")
             if u.path=="/api/log":
@@ -3239,9 +3298,9 @@ function render(s){S=s;
    alc_target:[60,80,100,120,140,160,180,200],
    civ_addr:[[-1,'Auto (radio default)'],[0x94,'0x94 IC-7300'],[0x98,'0x98 IC-7610'],[0xa2,'0xA2 IC-9700'],[0xa4,'0xA4 IC-705'],[0x88,'0x88 IC-7100']],
    audio_device:[['','Auto (USB codec)']].concat([...(s.audio?.capture||[]),...(s.audio?.playback||[])].map(d=>[d.device,d.device+' '+d.name])),
-   capture_offset_s:[-2,-1.5,-1,-0.5,0,0.5,1,1.5,2],last_df:[500,800,1000,1298,1500,1800,2000,2400],
+   capture_offset_s:[-2,-1.5,-1,-0.5,0,0.5,1,1.5,2],decode_depth:[[1,'1 fast'],[2,'2 normal'],[3,'3 deep (slow)']],last_df:[500,800,1000,1298,1500,1800,2000,2400],
    last_band:[['','(from radio)']].concat(s.bands),last_mode:[['','(from radio)']].concat(s.modes)};
-  const LABEL={call:'Callsign',grid:'Grid',operator:'Operator',rig_name:'Rig name (multi)',lat:'Latitude (0=from grid)',lon:'Longitude (0=from grid)',aprs_comment:'APRS comment',aprs_freq:'APRS frequency',my_sig:'My SIG (POTA etc)',my_sig_info:'My SIG info',civ_addr:'Icom CI-V address',audio_device:'Audio device (legacy/shared)',capture_offset_s:'FT8 capture offset (s)',tx_level:'TX level %',watchdog_min:'TX watchdog (min)',alc_target:'ALC target',key_wpm:'CW key WPM',ftcw_wpm:'FT-CW WPM',directed_cq:'Directed CQ',decoder_cmd:'Decoder command (blank=jt9)',last_band:'Band (saved/restored)',last_mode:'Mode (saved/restored)',last_freq:'Frequency Hz (saved/restored)',last_df:'TX df Hz (saved/restored)',log_host:'Network log host',log_port:'Network log port',log_proto:'Network log protocol',qrz_user:'QRZ user',qrz_pass:'QRZ password (blank=keep saved)',kiss_port:'KISS TNC TCP port',gps_port:'GPS serial port',web_password:'Web password (blank=keep; rigdeck=login off)'};
+  const LABEL={call:'Callsign',grid:'Grid',operator:'Operator',rig_name:'Rig name (multi)',lat:'Latitude (0=from grid)',lon:'Longitude (0=from grid)',aprs_comment:'APRS comment',aprs_freq:'APRS frequency',my_sig:'My SIG (POTA etc)',my_sig_info:'My SIG info',civ_addr:'Icom CI-V address',audio_device:'Audio device (legacy/shared)',capture_offset_s:'FT8 capture offset (s)',tx_level:'TX level %',watchdog_min:'TX watchdog (min)',alc_target:'ALC target',key_wpm:'CW key WPM',ftcw_wpm:'FT-CW WPM',directed_cq:'Directed CQ',decoder_cmd:'Decoder command (blank=jt9)',decode_depth:'FT8 decode depth (jt9)',last_band:'Band (saved/restored)',last_mode:'Mode (saved/restored)',last_freq:'Frequency Hz (saved/restored)',last_df:'TX df Hz (saved/restored)',log_host:'Network log host',log_port:'Network log port',log_proto:'Network log protocol',qrz_user:'QRZ user',qrz_pass:'QRZ password (blank=keep saved)',kiss_port:'KISS TNC TCP port',gps_port:'GPS serial port',web_password:'Web password (blank=keep; rigdeck=login off)'};
   const optHtml=(k,cur)=>{let opts=SETOPTS[k].map(o=>Array.isArray(o)?o:[o,o]);
    if(!opts.some(o=>String(o[0])==String(cur)))opts.push([cur,cur+' (current)']);
    return `<select id=set_${k}>`+opts.map(o=>`<option value="${o[0]}"${String(o[0])==String(cur)?' selected':''}>${o[1]}</option>`).join('')+'</select>'};
@@ -3249,7 +3308,7 @@ function render(s){S=s;
      `<input id=set_${k} ${k=='qrz_pass'||k=='web_password'?'type=password placeholder="(saved; blank=keep)"':''} value="${(k=='qrz_pass'||k=='web_password')?'':(s.settings[k]??'').toString().replace(/"/g,'&quot;')}">`}</label>`;
   const GROUPS={general:['call','grid','operator','lat','lon','aprs_comment','aprs_freq','my_sig','my_sig_info'],
    audio:['audio_device','capture_offset_s'],tx:['tx_level','watchdog_min','alc_target','key_wpm','ftcw_wpm'],
-   ft8:['directed_cq','decoder_cmd','last_band','last_mode','last_freq','last_df'],
+   ft8:['directed_cq','decoder_cmd','decode_depth','last_band','last_mode','last_freq','last_df'],
    logbook:['log_host','log_port','log_proto','qrz_user','qrz_pass'],
    network:['rig_name','kiss_port','gps_port','web_password']};
   $('setform').innerHTML=Object.entries(GROUPS).map(([g,ks])=>
@@ -3280,7 +3339,10 @@ function pick(el){let m=el.textContent.match(/\b([A-Z0-9]{1,2}\d[A-Z0-9/]{1,})\b
 function wfColor(v){const s=[[0,0,0],[10,20,110],[20,150,190],[240,220,60],[255,255,255]],
  t=Math.max(0,Math.min(.999,v))*4,i=t|0,f=t-i;
  return `rgb(${s[i].map((c,k)=>Math.round(c+(s[i+1][k]-c)*f)).join(',')})`}
-async function drawSpec(){let r=await (await fetch('/api/spec')).json();let c=$('wf'),x=c.getContext('2d');
+let _specAt=-1,_specDf=-1;
+async function drawSpec(){let r=await (await fetch('/api/spec')).json();
+ if(r.at===_specAt&&r.df===_specDf)return;_specAt=r.at;_specDf=r.df;
+ let c=$('wf'),x=c.getContext('2d');
  x.fillStyle='#000';x.fillRect(0,0,c.width,c.height);
  let rows=((r.rows&&r.rows.length)?r.rows:[r.row]).slice().reverse();
  // Fill canvas height with available history (fixed /110 left a single
@@ -3370,7 +3432,7 @@ async function qrzLookup(force){let call=lcall.value.trim().toUpperCase();lcall.
  finally{_qrzBusy=0}}
 async function alcAuto(){let r=await post('/api/alc',{});alert(JSON.stringify(r))}
 async function gpsClock(){let r=await post('/api/gps_clock',{});alert(JSON.stringify(r))}
-refresh();setInterval(refresh,2000);
+refresh();setInterval(refresh,1000);
 document.addEventListener('click',()=>post('/api/cmd',{action:'present'}));
 </script></body></html>"""
 
@@ -3393,7 +3455,7 @@ def selftest():
     _rows=spectrum_rows_from_wav(_tone); assert len(_rows)>=12 and len(_rows[0])==256,_rows and len(_rows[0])
     _peak=max(range(256),key=lambda i:_rows[-1][i]); assert 125<=_peak<=131,_peak
     assert _rows[-1][_peak]>0.7 and _rows[-1][10]<0.2,_rows[-1][10]
-    assert wf_normalize([1.0]*256)==[round(4/70,3)]*256  # floor = near black
+    assert wf_normalize([1.0]*256)==[round(4/70,2)]*256  # floor = near black
     _sil=spectrum_rows_from_wav(samples_wav([0.0]*48000)); assert max(max(r) for r in _sil)==0.0
     assert "wfColor" in HTML and "3000 Hz" in HTML and "reverse()" in HTML
     assert "Math.max(20,Math.min(110,rows.length))" in HTML  # waterfall fills height, no thin row
@@ -4072,6 +4134,19 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
     post("/api/cmd",{"action":"auto","auto":"autocq"})  # HTTP path, no decodes fed
     assert e.tx_enabled and e.auto=="autocq" and e.qso, (e.tx_enabled,e.auto,e.qso)
     e.set_auto("manual"); e.tx_enabled=False; e.qso=None
+    # Decode speed + DT auto-align + CQ partner parse regressions
+    assert parse_cq_call("000000 -10 0.1 1000 ~ CQ KD4UWU EL96")=="KD4UWU"
+    assert parse_cq_call("000000 -10 0.1 1000 ~ CQ DX KD4UWU EL96")=="KD4UWU"
+    assert parse_cq_call("000000 -10 0.1 1000 ~ CQ POTA KD4UWU")=="KD4UWU"
+    assert parse_cq_call("000000 -10 0.1 1000 ~ CQ KD4UWU")=="KD4UWU"
+    assert parse_cq_call("000000 -10 0.1 1000 ~ KD4UWU AC9HP EL96") is None
+    assert DEFAULT_SETTINGS["decode_depth"]==2 and "decode_depth" in html
+    assert "dt_auto" in _src and "DT auto-align" in _src and "jt9 decoded" in _src
+    assert e.worked_list.worked("ZZ9ZZ","40m") is False
+    e.worked_list.add_lines("W1AW,40m,FT8,20261229")
+    assert e.worked_list.worked("W1AW","40m") and e.worked_list.worked("W1AW","40m","FT8")
+    assert not e.worked_list.worked("W1AW","20m")
+    _sj=e.spec_json(); assert json.loads(_sj)["rows"] and e.spec_json() is _sj
     print("SELFTEST OK: codecs, radios pty, HTTP+login, logs, PSK31/AFSK RX roundtrip, BBS/connected, map/ALC/GPS guard, power buttons, QRZ mock, FT8 tones mock-ft8code, shared DB, update failure-safe")
     return 0
 
