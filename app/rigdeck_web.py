@@ -1372,6 +1372,7 @@ class Engine:
         try: self.df=max(0,min(3000,int(self.settings.get("last_df") or 1500)))
         except Exception: self.df=1500
         self._persisted_state=None; self._persist_at=0
+        self.persist_state(force=True)  # save CAT-derived/saved state for next boot
         self.decodes=[]; self.activity=[f"RigDeck Web {VERSION} ready — {self.radio.status}",
             f"Audio in {self.audio_in or 'NONE'} ({self.audio_in_label}); out {self.audio_out or 'default'} ({self.audio_out_label})"]
         self.activity += [f"CAT {d}" for d in self.radio.diag]
