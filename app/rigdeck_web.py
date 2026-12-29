@@ -2284,6 +2284,14 @@ def pskreporter_packet(receiver_call,receiver_grid,software,spots,sequence=0,
     return hdr+desc+rx+tx
 _PSK_GRID_RE=re.compile(r"^[A-R]{2}\d{2}([A-X]{2})?$")
 _PSK_CALL_RE=re.compile(r"^(?=.*\d)(?=.*[A-Z])[A-Z0-9/]{3,}$")
+def stamp_decode_lines(lines,slot_time):
+    """Replace jt9's HHMMSS field with the actual UTC slot time.
+    jt9 decodes a sliced ring-buffer wav whose start is not wall-clock
+    aligned, so it prints 000000 (Wayne photo); the slot boundary is
+    the true receive time. Non-jt9 lines pass through unchanged."""
+    if slot_time is None: return list(lines or [])
+    stamp=time.strftime("%H%M%S",time.gmtime(slot_time))
+    return [re.sub(r"^\d{6}(?=\s)",stamp,str(l),count=1) for l in lines or []]
 def parse_ft_decode(line):
     """jt9 line -> dict(snr,df,message) or None."""
     m=re.match(r"\d{6}\s+([+-]?\d+)\s+[+-]?[0-9.]+\s+(\d+)\s+[~+]\s+(.+)$",str(line).strip())
@@ -2658,8 +2666,9 @@ class Engine:
             if sent:
                 self.output=(self.output+[msg])[-300:]
                 self._output_at=time.time()
-    def add_decodes(self,lines):
+    def add_decodes(self,lines,slot_time=None):
         if not lines: return
+        lines=stamp_decode_lines(lines,slot_time)
         with self.lock:
             self.decodes=[l for l in self.decodes if "[DEMO]" not in l]
             self.decodes=(self.decodes+list(lines))[-200:]
@@ -2966,7 +2975,7 @@ class Engine:
                 jt9_s=time.time()-t0
                 self._ft_note_jt9_time(jt9_s,mode,depth)
                 self._last_rx_boundary=int(boundary)
-                self.add_decodes(lines)  # UI first, then TX decision
+                self.add_decodes(lines,boundary)  # UI first, then TX decision
                 posted=time.time()-(boundary+ft_period(mode))
                 self.auto_step(lines)
                 try: self.pskreporter.add_decodes(
@@ -3008,7 +3017,7 @@ class Engine:
             self._last_noradio_note=time.time()
             self.note(f"No decodes: {self.radio.status}; audio in {self.audio_in or 'NONE'} "
                       f"({self.audio_in_label}); jt9 {'found' if shutil.which('jt9') else 'NOT installed'}")
-        self.add_decodes(lines)
+        self.add_decodes(lines,time.time())
         try:
             period=ft_period(self.radio.mode)
             self.pskreporter.add_decodes(lines,self.radio.mode,self.radio.freq,
@@ -5419,6 +5428,14 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
           for c in ("NEWER1","OLDER1","OLDER2")]
     assert _idx[0]<_idx[1] and _idx[0]<_idx[2], st["output"][:6]  # newest slot first
     assert st["output_at"]>0 and st["decode_total"]>=3 and st["last_decode_count"]>=1 and "decode_total" in html and "No decodes yet" in html
+    # jt9 sliced-wav lines carry 000000; Operate/copy show actual UTC slot time
+    assert stamp_decode_lines(["000000 -17 0.1 1550 ~ CQ STAMP1 EM69"],3661)==["010101 -17 0.1 1550 ~ CQ STAMP1 EM69"]
+    assert stamp_decode_lines(["not a jt9 line"],3661)==["not a jt9 line"]
+    e.add_decodes(["000000 -17 0.1 1550 ~ CQ STAMP1 EM69"],3661)
+    st=json.load(get("/api/state"))
+    assert st["output"][0].startswith("010101 ") and "CQ STAMP1" in st["output"][0], st["output"][:3]
+    assert any(l.startswith("010101 ") for l in st["decodes"])
+    assert "010101 -17 0.1 1550 ~ CQ STAMP1 EM69" in collect_log(e,"decodes")
     assert "pollRefresh" in html and "_refreshBusy" in html and "AbortController" in html
     assert "visibilitychange" in html and "_listSig" in html
     assert "refresh();setInterval(refresh" not in html
