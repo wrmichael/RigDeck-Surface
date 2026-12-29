@@ -17,19 +17,40 @@ DEMO_CALLS = ["W1AW","K3LR","N8IE","KB9BVN","W0EB","KG5ZID","DL7ABC","JA1XYZ","G
 def utcnow(): return datetime.datetime.now(datetime.timezone.utc)
 
 class Log:
+    """SQLite QSO log shared by every HTTP/engine/GUI thread.
+
+    One connection, check_same_thread=False, so EVERY access must hold
+    self._lock: unlocked, concurrent statements on the shared connection
+    reset each other's cursors -- COUNT(*) fetchone() returned None and
+    /api/state crashed in bursts (Wayne log 2026-12-29, several clients
+    polling while clear/archive ran). Use query()/query1()/write() for
+    ad-hoc SQL; never touch self.db directly outside this class.
+    """
     def __init__(self, path):
+        self._lock = threading.RLock()
         self.db = sqlite3.connect(path, check_same_thread=False)
-        self.db.execute("""CREATE TABLE IF NOT EXISTS qso(
-          id INTEGER PRIMARY KEY, call TEXT, band TEXT, mode TEXT, freq_hz INTEGER,
-          rst_sent TEXT, rst_rcvd TEXT, grid TEXT, qso_date TEXT, time_on TEXT, comment TEXT)""")
-        self.db.commit()
+        with self._lock:
+            self.db.execute("""CREATE TABLE IF NOT EXISTS qso(
+              id INTEGER PRIMARY KEY, call TEXT, band TEXT, mode TEXT, freq_hz INTEGER,
+              rst_sent TEXT, rst_rcvd TEXT, grid TEXT, qso_date TEXT, time_on TEXT, comment TEXT)""")
+            self.db.commit()
+    def query(self, sql, params=()):
+        with self._lock: return self.db.execute(sql, params).fetchall()
+    def query1(self, sql, params=()):
+        with self._lock: return self.db.execute(sql, params).fetchone()
+    def write(self, sql, params=()):
+        """Execute + commit under the lock; returns cursor lastrowid."""
+        with self._lock:
+            cur = self.db.execute(sql, params); self.db.commit()
+            return cur.lastrowid
     def add(self, call, band, mode, freq, rst_s="-10", rst_r="-12", grid="", comment=""):
         n = utcnow()
-        self.db.execute("INSERT INTO qso(call,band,mode,freq_hz,rst_sent,rst_rcvd,grid,qso_date,time_on,comment) VALUES(?,?,?,?,?,?,?,?,?,?)",
+        return self.write("INSERT INTO qso(call,band,mode,freq_hz,rst_sent,rst_rcvd,grid,qso_date,time_on,comment) VALUES(?,?,?,?,?,?,?,?,?,?)",
             (call.upper(), band, mode, int(freq), rst_s, rst_r, grid, n.strftime("%Y%m%d"), n.strftime("%H%M%S"), comment))
-        self.db.commit()
-    def count(self): return self.db.execute("SELECT COUNT(*) FROM qso").fetchone()[0]
-    def rows(self): return self.db.execute("SELECT call,band,mode,freq_hz,rst_sent,rst_rcvd,grid,qso_date,time_on FROM qso ORDER BY id").fetchall()
+    def count(self):
+        row = self.query1("SELECT COUNT(*) FROM qso")
+        return int(row[0]) if row and row[0] is not None else 0
+    def rows(self): return self.query("SELECT call,band,mode,freq_hz,rst_sent,rst_rcvd,grid,qso_date,time_on FROM qso ORDER BY id")
     def adif(self):
         out = ["RigDeck Surface ADIF export", "<ADIF_VER:5>3.1.0", "<PROGRAMID:15>RigDeck-Surface", "<EOH>"]
         for call,band,mode,freq,rs,rr,grid,date,ton in self.rows():
@@ -166,6 +187,21 @@ def selftest():
     import tempfile
     log=Log(os.path.join(tempfile.mkdtemp(),"t.db")); log.add("w8pig","20m","FT8",14074000,grid="EM78")
     assert log.count()==1 and "W8PIG" in log.adif() and "<EOR>" in log.adif()
+    # Regression: shared connection across threads -- count() fetchone()
+    # returned None and crashed /api/state when polls raced clear/add.
+    _errs=[]
+    def _hammer(fn):
+        try:
+            for _ in range(300): fn()
+        except Exception as e: _errs.append(repr(e))
+    _ths=[threading.Thread(target=_hammer,args=(f,)) for f in (
+        lambda: log.count(),
+        lambda: log.query1("SELECT COUNT(*) FROM qso WHERE call=?",("W8PIG",)),
+        lambda: log.write("UPDATE qso SET comment=comment"),  # clear/archive-style write
+        lambda: log.rows())]
+    [t.start() for t in _ths]; [t.join() for t in _ths]
+    assert not _errs, _errs
+    assert log.count()==1
     cat=CAT(); cat.set_freq(7074000); assert cat.poll()==7074000
     assert "VOX audio only" in cat.ptt(True) and "no CAT TX;" in cat.ptt(False)
     d=Decoder(); assert d.cycle() and "DEMO" in d.cycle()[0]
@@ -277,7 +313,7 @@ def gui(args):
             for lat in range(-60,61,30):
                 y=(90-lat)/180*H; c.create_line(0,y,W,y,fill="#224455")
             try:
-                rows=log.db.execute("SELECT call,grid FROM qso WHERE grid!='' ORDER BY id DESC LIMIT 500").fetchall()
+                rows=log.query("SELECT call,grid FROM qso WHERE grid!='' ORDER BY id DESC LIMIT 500")
             except Exception: rows=[]
             for call,grid in rows:
                 g=(grid+"00")[:4].upper()

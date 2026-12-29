@@ -25,20 +25,31 @@ except Exception:  # standalone fallback (same schema/conventions)
              ("12m",24915000),("10m",28074000),("6m",50313000)]
     MODES = ["FT8","FT4","CW","SSB","PSK31"]
     def utcnow(): return datetime.datetime.now(datetime.timezone.utc)
-    class Log:
+    class Log:  # fallback copy of rigdeck_surface.Log -- keep lock in sync
         def __init__(self, path):
+            self._lock = threading.RLock()
             self.db = sqlite3.connect(path, check_same_thread=False)
-            self.db.execute("""CREATE TABLE IF NOT EXISTS qso(
-              id INTEGER PRIMARY KEY, call TEXT, band TEXT, mode TEXT, freq_hz INTEGER,
-              rst_sent TEXT, rst_rcvd TEXT, grid TEXT, qso_date TEXT, time_on TEXT, comment TEXT)""")
-            self.db.commit()
+            with self._lock:
+                self.db.execute("""CREATE TABLE IF NOT EXISTS qso(
+                  id INTEGER PRIMARY KEY, call TEXT, band TEXT, mode TEXT, freq_hz INTEGER,
+                  rst_sent TEXT, rst_rcvd TEXT, grid TEXT, qso_date TEXT, time_on TEXT, comment TEXT)""")
+                self.db.commit()
+        def query(self, sql, params=()):
+            with self._lock: return self.db.execute(sql, params).fetchall()
+        def query1(self, sql, params=()):
+            with self._lock: return self.db.execute(sql, params).fetchone()
+        def write(self, sql, params=()):
+            with self._lock:
+                cur = self.db.execute(sql, params); self.db.commit()
+                return cur.lastrowid
         def add(self, call, band, mode, freq, rst_s="-10", rst_r="-12", grid="", comment=""):
             n = utcnow()
-            self.db.execute("INSERT INTO qso(call,band,mode,freq_hz,rst_sent,rst_rcvd,grid,qso_date,time_on,comment) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            return self.write("INSERT INTO qso(call,band,mode,freq_hz,rst_sent,rst_rcvd,grid,qso_date,time_on,comment) VALUES(?,?,?,?,?,?,?,?,?,?)",
                 (call.upper(), band, mode, int(freq), rst_s, rst_r, grid, n.strftime("%Y%m%d"), n.strftime("%H%M%S"), comment))
-            self.db.commit()
-        def count(self): return self.db.execute("SELECT COUNT(*) FROM qso").fetchone()[0]
-        def rows(self): return self.db.execute("SELECT call,band,mode,freq_hz,rst_sent,rst_rcvd,grid,qso_date,time_on FROM qso ORDER BY id").fetchall()
+        def count(self):
+            row = self.query1("SELECT COUNT(*) FROM qso")
+            return int(row[0]) if row and row[0] is not None else 0
+        def rows(self): return self.query("SELECT call,band,mode,freq_hz,rst_sent,rst_rcvd,grid,qso_date,time_on FROM qso ORDER BY id")
         def adif(self):
             out = ["RigDeck Surface ADIF export", "<ADIF_VER:5>3.1.0", "<PROGRAMID:15>RigDeck-Surface", "<EOH>"]
             for call,band,mode,freq,rs,rr,grid,date,ton in self.rows():
@@ -2195,7 +2206,7 @@ class WorkedList:
         # 1) send own log entries (deduped, valid RigDeck lines only, chunked
         #    under the master's 512KB POST limit), checking the OK/ERR reply
         own={}
-        for c,b,m,d in self.e.log.db.execute("SELECT call,band,mode,qso_date FROM qso"):
+        for c,b,m,d in self.e.log.query("SELECT call,band,mode,qso_date FROM qso"):
             d=str(d or "").strip()
             if not re.fullmatch(r"\d{8}",d) or not (19000101<=int(d)<=21001231): continue
             mode=str(m or "").upper(); mode="SSB" if mode in ("USB","LSB") else mode
@@ -2609,10 +2620,9 @@ class Engine:
         return ""
     def _migrate(self):
         # Extra columns/tables only; tkinter app ignores them, schema compatible.
-        cols=[r[1] for r in self.log.db.execute("PRAGMA table_info(qso)")]
+        cols=[r[1] for r in self.log.query("PRAGMA table_info(qso)")]
         for c,typ in (("name","TEXT"),("archived","INTEGER DEFAULT 0"),("operator","TEXT"),("my_sig_info","TEXT")):
-            if c not in cols: self.log.db.execute(f"ALTER TABLE qso ADD COLUMN {c} {typ}")
-        self.log.db.commit()
+            if c not in cols: self.log.write(f"ALTER TABLE qso ADD COLUMN {c} {typ}")
     def set_ptt(self,method,source):
         """Only way PTT changes. Logs old->new + who asked, so a revert to
         CAT is traceable (stale page, radio connect, GUI, reboot...)."""
@@ -3057,8 +3067,8 @@ class Engine:
         self.note(f"JTTY TX: {text} ({frames} frames, {frames*1.888:.1f}s)")
         return {"ok":bool(ok),"text":text,"frames":frames}
     def worked(self,call,band):
-        r=self.log.db.execute("SELECT COUNT(*) FROM qso WHERE call=? AND band=?",(call.upper(),band)).fetchone()
-        return r[0]>0 or self.worked_list.worked(call,band)
+        r=self.log.query1("SELECT COUNT(*) FROM qso WHERE call=? AND band=?",(call.upper(),band))
+        return bool(r and r[0]) or self.worked_list.worked(call,band)
     def cancel_queued_tx(self,reason=""):
         """Cancel any queued (not yet keyed) FT TX. Every path that
         ends a QSO/CQ -- HALT, Manual, mode/band change, timeout,
@@ -3495,17 +3505,15 @@ class Engine:
                        str(comment or "").strip()):
             if _extra and _extra not in _parts and _extra not in "; ".join(_parts):
                 _parts.append(_extra)
-        self.log.add(call,band,mode,freq,rst_s,rst_r,grid,"; ".join(_parts) or "RigDeck Web")
-        rid=self.log.db.execute("SELECT MAX(id) FROM qso").fetchone()[0]
-        self.log.db.execute("UPDATE qso SET name=?,operator=?,my_sig_info=? WHERE id=?",
+        rid=self.log.add(call,band,mode,freq,rst_s,rst_r,grid,"; ".join(_parts) or "RigDeck Web")
+        self.log.write("UPDATE qso SET name=?,operator=?,my_sig_info=? WHERE id=?",
             (name,self.settings.get("operator",""),self.settings.get("my_sig_info",""),rid))
         when_dt=None
         if when:
             when_dt=(datetime.datetime.fromtimestamp(when,datetime.timezone.utc)
                      if isinstance(when,(int,float)) else when)
-            self.log.db.execute("UPDATE qso SET qso_date=?,time_on=? WHERE id=?",
+            self.log.write("UPDATE qso SET qso_date=?,time_on=? WHERE id=?",
                 (when_dt.strftime("%Y%m%d"),when_dt.strftime("%H%M%S"),rid))
-        self.log.db.commit()
         self.worked_list.add_lines(
             f"{call.upper()},{band},{mode.upper()},{(when_dt or utcnow()):%Y%m%d}")
         self.send_netlog(call,band,mode,freq,rst_s,rst_r,grid,df=df)
@@ -3514,7 +3522,7 @@ class Engine:
         q="SELECT call,band,mode,freq_hz,rst_sent,rst_rcvd,grid,qso_date,time_on,comment,name,operator,my_sig_info FROM qso"
         if archived is not None: q+=f" WHERE COALESCE(archived,0)={int(archived)}"
         out=["RigDeck Web ADIF export","<ADIF_VER:5>3.1.0","<PROGRAMID:11>RigDeck-Web","<EOH>"]
-        for row in self.log.db.execute(q+" ORDER BY id"):
+        for row in self.log.query(q+" ORDER BY id"):
             call,band,mode,freq,rs,rr,grid,date,ton,comment,name,op,sig=row
             def f(n,v): return f"<{n}:{len(str(v))}>{v}" if v not in ("",None) else ""
             _mode,_sub=("MFSK",mode) if str(mode).upper() in ("FT2","JTTY") else (mode,"")
@@ -3549,7 +3557,7 @@ class Engine:
             elif proto=="udp-wsjtx":
                 # name/comment/operator/time from the row just logged, so the
                 # type 5 and the type 12 ADIF describe the same record
-                row=self.log.db.execute("SELECT qso_date,time_on,comment,name,operator FROM qso ORDER BY id DESC LIMIT 1").fetchone()
+                row=self.log.query1("SELECT qso_date,time_on,comment,name,operator FROM qso ORDER BY id DESC LIMIT 1")
                 when=utcnow(); comment=""; name=""; operator=self.settings.get("operator","")
                 if row:
                     try: when=datetime.datetime.strptime(row[0]+row[1],"%Y%m%d%H%M%S").replace(tzinfo=datetime.timezone.utc)
@@ -3621,6 +3629,12 @@ class Engine:
                 "repeats_left":(None if stage=="cq" and not partner
                                 else max(0,4-q.get("repeats",0))),
                 "elapsed_s":int(now-q["started_at"]) if q.get("started_at") else None}
+    def _log_count(self):
+        # /api/state must never crash on the log (count() fetchone None
+        # bursts, Wayne 2026-12-29): report -1 instead of raising.
+        try: return self.log.count()
+        except Exception as e:
+            self.note(f"log count failed: {e!r}"); return -1
     def state(self):
         return {"version":VERSION,"commit":self.version_commit,"freq":self.radio.freq,
           "freq_mhz":f"{self.radio.freq/1e6:.6f}","band":self.band,"mode":self.radio.mode,
@@ -3628,7 +3642,7 @@ class Engine:
           "radio_status":self.radio.status,"port":self.radio.port,"tx":self.radio.tx,
           "radio_hw_mode":self.radio.hw_mode_name,"radio_hw_mode_code":self.radio.hw_mode_code,
           "radio_mode_warning":self.radio.mode_warning,
-          "tx_enabled":self.tx_enabled,"auto":self.auto,"df":self.df,"last_tx":self.last_tx,"log_count":self.log.count(),
+          "tx_enabled":self.tx_enabled,"auto":self.auto,"df":self.df,"last_tx":self.last_tx,"log_count":self._log_count(),
           "decodes":self.decodes[-60:],"activity":self.activity[-60:],"diagnostics":self.activity[-60:],
           "output":list(reversed(self.output[-120:])),"output_at":self._output_at,"decode_total":self._decode_total,"last_decode_at":self._last_decode_at,"last_decode_count":self._last_decode_count,"output_len":len(self.output),"qso":self.qso,"qso_status":self.qso_status(),
           "settings":_redact(self.settings),"bbs":self.bbs.msgs[-50:],"conn":self.conn,"psk_rx":self.psk_rx,"jtty_rx":self.jtty_rx[-50:],"radios":[{"id":r[0],"name":r[1],"family":r[2],"baud":r[3],"note":r[5]} for r in RADIOS],
@@ -3873,7 +3887,7 @@ def make_handler(engine):
                 for st in engine.aprs_stations.values():
                     pos=aprs_parse_position(st.get("info",""))
                     if pos: pts.append({"call":st.get("call"),**pos,"kind":"aprs"})
-                for call,grid in engine.log.db.execute("SELECT call,grid FROM qso WHERE grid!='' ORDER BY id DESC LIMIT 500"):
+                for call,grid in engine.log.query("SELECT call,grid FROM qso WHERE grid!='' ORDER BY id DESC LIMIT 500"):
                     try:
                         lat,lon=grid_to_latlon(grid); pts.append({"call":call,"lat":lat,"lon":lon,"grid":grid,"kind":"log"})
                     except Exception: pass
@@ -3883,8 +3897,8 @@ def make_handler(engine):
             if u.path=="/log.adi": return self._send(200, engine.adif(0), "text/plain")
             if u.path=="/archive.adi": return self._send(200, engine.adif(), "text/plain")
             if u.path=="/api/log":
-                rows=engine.log.db.execute(
-                  "SELECT id,call,band,mode,freq_hz,rst_sent,rst_rcvd,grid,qso_date,time_on,comment,name FROM qso ORDER BY id DESC LIMIT 500").fetchall()
+                rows=engine.log.query(
+                  "SELECT id,call,band,mode,freq_hz,rst_sent,rst_rcvd,grid,qso_date,time_on,comment,name FROM qso ORDER BY id DESC LIMIT 500")
                 keys="id call band mode freq_hz rst_sent rst_rcvd grid qso_date time_on comment name".split()
                 return self._send(200,[dict(zip(keys,r)) for r in rows])
             if u.path=="/api/spacewx":
@@ -3997,10 +4011,10 @@ def make_handler(engine):
                               b.get("grid",""),b.get("name",""),b.get("comment",""))
                 return {"ok":True,"id":rid,"dupe":dupe,"log_count":e.log.count()}
             if path=="/api/log_delete":
-                e.log.db.execute("DELETE FROM qso WHERE id=?",(int(b["id"]),)); e.log.db.commit()
+                e.log.write("DELETE FROM qso WHERE id=?",(int(b["id"]),))
                 return {"ok":True,"log_count":e.log.count()}
             if path=="/api/log_clear_current":
-                e.log.db.execute("UPDATE qso SET archived=1 WHERE COALESCE(archived,0)=0"); e.log.db.commit()
+                e.log.write("UPDATE qso SET archived=1 WHERE COALESCE(archived,0)=0")
                 return {"ok":True}
             if path=="/api/import_adif":
                 return {"ok":True,"imported":e.import_adif(b.get("text","")),"log_count":e.log.count()}
@@ -4808,7 +4822,7 @@ def sim_two_units(seed=20261229,count=24,verbose=False,mode="FT8"):
             df=rng.randrange(600,2401,10)
             # B is a brand-new station: fresh log/worked list, new call.
             B.settings.update({"call":dx,"grid":grid})
-            B.log.db.execute("DELETE FROM qso"); B.log.db.commit()
+            B.log.write("DELETE FROM qso")
             B.worked_list.entries={}; B.worked_list._cb=set()
             B.worked_list._reset(B.worked_list.epoch+1)
             for e in (A,B):
@@ -4960,13 +4974,13 @@ def sim_two_units(seed=20261229,count=24,verbose=False,mode="FT8"):
             assert frag in _joined,frag
         assert struct.pack(">Q",14074000+830) in _pkts[1][0]  # freq incl df
         # COMMENT = signal reports + APRS comment, in row, ADIF and netlog
-        _cmt=A.log.db.execute("SELECT comment FROM qso ORDER BY id DESC LIMIT 1").fetchone()[0]
+        _cmt=A.log.query1("SELECT comment FROM qso ORDER BY id DESC LIMIT 1")[0]
         assert _cmt=="RST sent -07 rcvd -12; RigDeck Web",_cmt
         assert f"<COMMENT:{len(_cmt)}>{_cmt}" in A.adif()
         assert _cmt.encode() in _pkts[1][0] and _cmt.encode() in _pkts[2][0]
         A.settings["aprs_comment"]="AC9HP RigDeck"
         A.log_qso("DL2XYZ","20m","SSB",14250000,"59","57","JO62",comment="nice chat")
-        _cmt=A.log.db.execute("SELECT comment FROM qso ORDER BY id DESC LIMIT 1").fetchone()[0]
+        _cmt=A.log.query1("SELECT comment FROM qso ORDER BY id DESC LIMIT 1")[0]
         assert _cmt=="RST sent 59 rcvd 57; AC9HP RigDeck; nice chat",_cmt
         A.settings["aprs_comment"]="RigDeck Web"
         # PSK Reporter packet carries sender/grid/receiver
@@ -6037,7 +6051,7 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
     assert "<MODE:4>MFSK" in e.adif() and "<SUBMODE:4>JTTY" in e.adif()
     assert post("/api/import_adif",{"text":"<CALL:5>W1AWX <BAND:3>20m <MODE:4>MFSK <SUBMODE:3>FT2 <FREQ:6>14.084 <EOR> garbage <EOR>"})["imported"]==1
     assert e.log.rows()[-1][2]=="FT2"
-    _rid=e.log.db.execute("SELECT MAX(id) FROM qso").fetchone()[0]
+    _rid=e.log.query1("SELECT MAX(id) FROM qso")[0]
     assert post("/api/log_delete",{"id":_rid})["log_count"]==_n0+1
     # SSB manual log defaults + dupe flag
     _sr=post("/api/log_manual",{"call":"K1ABC","mode":"SSB","mhz":"7.200"})
