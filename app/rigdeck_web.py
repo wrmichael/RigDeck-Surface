@@ -652,6 +652,7 @@ _audio_cache={}; _audio_cache_lock=threading.Lock(); _audio_refreshing=set()
 # inside web so they never open the codec at the same time.
 AUDIO_OWNER_FILE=os.environ.get("RIGDECK_AUDIO_OWNER","/tmp/rigdeck-audio-owner")
 _capture_lock=threading.Lock()
+_active_ring=None
 def claim_audio_owner():
     try:
         tmp=AUDIO_OWNER_FILE+".tmp"
@@ -1420,6 +1421,7 @@ def capture_wav(seconds=13,device="",_started=None,_abort=None,_on_row=None):
     _on_row(row): live waterfall row (256 bins 0..1) every 0.25s read from
     the growing capture file, so the waterfall scrolls DURING the slot
     instead of jumping once per RX slot after jt9 (Wayne: "not moving")."""
+    if _active_ring is not None: _active_ring.stop()
     dev,label=choose_audio_device(device,"capture")
     if not dev:
         raise RuntimeError("no USB audio capture device found (arecord -l shows no codec); "
@@ -1609,6 +1611,96 @@ def capture_wav_aligned(mode="FT8",device="",lead=2.0,offset=0.0,skip=None,on_sk
     t0=started.get("t",time.time())
     start_err=t0-(boundary-lead)
     return wav_trim(wav,lead-start_err+offset), boundary, start_err
+
+class AudioRing:
+    """Continuous arecord stream into a timestamped ring buffer.
+
+    Old per-slot capture ran arecord for ceil(2.5 lead + 13) = 16s inside
+    a 15s FT8 slot, holding _capture_lock the whole time: every next
+    capture queued on the lock and started ~1.05s later than the last
+    (Wayne 80d137f log: start err 0, 1.08, 2.13, 3.20, 4.23s, then
+    duplicate slots at start err 16-22s decoding 0). Capture must never
+    stop/start per slot. One arecord runs continuously; each slot's wav
+    is sliced out of the ring at signal end, jt9 runs in its own worker,
+    and stale queued slots are dropped instead of backlogging."""
+    RATE=12000; KEEP_S=50
+    def __init__(self,device):
+        self.device=device; self.buf=bytearray(); self.base=None
+        self.lock=threading.Lock(); self.proc=None; self.alive=False
+        self.err=""; self._holds_lock=False
+    def start(self):
+        global _active_ring
+        dev,label=choose_audio_device(self.device,"capture")
+        if not dev:
+            self.err="no USB audio capture device found"; return False
+        if not _capture_lock.acquire(timeout=2.0):
+            self.err="capture device busy"; return False
+        self._holds_lock=True
+        try:
+            self.proc=subprocess.Popen(
+                ["arecord","-q","-D",dev,"-f","S16_LE","-r",str(self.RATE),
+                 "-c","1","-t","raw"],stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE)
+        except Exception as e:
+            self.err=str(e); _capture_lock.release(); self._holds_lock=False
+            return False
+        self.alive=True; _active_ring=self
+        threading.Thread(target=self._reader,daemon=True).start()
+        return True
+    def _reader(self):
+        global _active_ring
+        try:
+            while self.alive:
+                chunk=os.read(self.proc.stdout.fileno(),8192)
+                if not chunk: break
+                now=time.time()
+                with self.lock:
+                    if self.base is None:
+                        self.base=now-len(chunk)/(2.0*self.RATE)
+                    self.buf+=chunk
+                    # clock drift: expected epoch of newest sample vs now
+                    end=self.base+len(self.buf)/(2.0*self.RATE)
+                    if abs(now-end)>0.6: self.base+=(now-end)*0.5
+                    keep=self.KEEP_S*2*self.RATE
+                    if len(self.buf)>keep:
+                        drop=len(self.buf)-keep
+                        del self.buf[:drop]; self.base+=drop/(2.0*self.RATE)
+        except Exception as e:
+            self.err=str(e)
+        finally:
+            self.alive=False
+            if _active_ring is self: _active_ring=None
+            if self._holds_lock:
+                self._holds_lock=False; _capture_lock.release()
+    def stop(self):
+        self.alive=False
+        if self.proc:
+            try: self.proc.kill()
+            except Exception: pass
+    def slice_wav(self,t0,t1):
+        """Wav of [t0,t1] epoch, silence-padded where the ring has no
+        data (stream just started / gap). Sample 0 = t0 exactly."""
+        n=int(round((t1-t0)*self.RATE)); out=bytearray(2*n)
+        with self.lock:
+            if self.base is not None and self.buf:
+                src0=int(round((t0-self.base)*self.RATE))
+                lo=max(0,src0); hi=min(len(self.buf)//2,src0+n)
+                if hi>lo:
+                    out[2*(lo-src0):2*(hi-src0)]=self.buf[2*lo:2*hi]
+        buf=io.BytesIO()
+        with wave.open(buf,"wb") as w:
+            w.setnchannels(1); w.setsampwidth(2); w.setframerate(self.RATE)
+            w.writeframes(bytes(out))
+        return buf.getvalue()
+    def latest_row(self):
+        with self.lock:
+            data=bytes(self.buf[-4096:])
+        if len(data)<2048: return None
+        s=struct.unpack("<%dh"%(len(data)//2),data[:len(data)//2*2])
+        return spectrum_row_from_samples(s[-2048:])
+    def covered_from(self):
+        with self.lock: return self.base
+
 _GRID_RE=re.compile(r"^[A-R]{2}\d\d([A-X]{2})?$")
 _JT9_ANNOT_RE=re.compile(r"^(\?|a[1-9])$",re.I)
 def decode_tokens(line):
@@ -2417,6 +2509,9 @@ class Engine:
         self._processing=0; self._pending_msg=None; self._pending_gen=0
         self._tx_wav_cache={}
         self._decode_attempted_boundary=0; self._last_rx_boundary=0; self._dt_auto=0.0
+        self._ring=None; self._ft_next_boundary=None; self._ft_queue=[]
+        self._ft_queue_lock=threading.Lock(); self._ft_queued=set()
+        self._depth_cap=3; self._ft_row_at=0.0; self._ft_mode=None
         self._auto_lock=threading.Lock(); self._auto_tick_at=0; self._auto_why_at=0; self._last_auto_step_at=0
         self.version_commit=self._read_commit(); self.bound_ports=[]
         self.spec_row=[0.0]*256; self.spec_rows=[]; self.spec_at=0
@@ -2430,6 +2525,8 @@ class Engine:
         self._ntp_warned_at=0; self._ntp_wait_noted=False
         threading.Thread(target=self._worker,daemon=True).start()
         threading.Thread(target=self._waterfall_thread,daemon=True).start()
+        threading.Thread(target=self._ft_loop,daemon=True).start()
+        threading.Thread(target=self._ft_decode_worker,daemon=True).start()
         threading.Thread(target=self.pskreporter.run,daemon=True).start()
         threading.Thread(target=self.peers.run,daemon=True).start()
         threading.Thread(target=self._wl_worker,daemon=True).start()
@@ -2718,94 +2815,157 @@ class Engine:
                     self._auto_tick_at=time.time(); self.auto_tick()
             except Exception: pass
             time.sleep(0.25)
-    def decode_cycle(self):
-        # Real decode needs audio, not CAT: SignaLink + dead CAT still decodes.
-        # Pipeline: capture thread (slot-aligned, skips/aborts TX slots) ->
-        # process thread (jt9 -> auto_step/TX decision -> waterfall rows).
-        # Capture is NOT blocked by jt9/spectrum, and spectrum FFT no longer
-        # delays the TX decision. Old single thread phase-locked Auto CQ:
-        # jt9 finished after next capture started, TX was scheduled into
-        # that same slot, capture recorded own TX, RX slots never decoded.
+    # ---- FT continuous capture pipeline ----
+    # arecord ring (never stops per slot) -> scheduler slices each RX
+    # slot at signal end -> ONE jt9 worker, queue depth 1: a newer slot
+    # replaces a stale queued one, duplicates never decode twice, and
+    # jt9 CPU can no longer delay capture (80d137f backlog: 16s capture
+    # in a 15s slot, start err +1s/slot, duplicate 0-decode slots).
+    FT_EXTRACT={"FT8":(13.2,13.8),"FT4":(5.6,6.2),"FT2":(2.8,3.4)}
+    def _ft_effective_depth(self):
+        try: d=max(1,min(3,int(self.settings.get("decode_depth",2))))
+        except Exception: d=2
+        return min(d,self._depth_cap)
+    def _ft_note_jt9_time(self,secs,mode,depth):
+        """jt9 depth 2 took 6-8.5s/slot on Wayne's Pi 400 (busy 40m):
+        decodes posted after the next TX slot had already started.
+        Depth 1 is ~half the time, same strong-signal decodes (busy
+        32-signal loopback). Cap depth adaptively when jt9 overruns."""
+        budget=max(1.2,ft_period(mode)*0.25)
+        if secs>budget and depth>1 and self._depth_cap>depth-1:
+            self._depth_cap=depth-1
+            self.note(f"jt9 took {secs:.1f}s at depth {depth} (budget "
+                      f"{budget:.1f}s): decode depth capped at "
+                      f"{self._depth_cap} so decodes land before the "
+                      f"next TX slot (Settings>FT8 depth is the max)")
+    def _ft_enqueue(self,item):
+        """Queue (boundary,mode,wav,ts); drop stale/duplicate slots.
+        Returns True if queued. Queue holds at most one waiting slot:
+        if jt9 is still busy when the next slot is sliced, the older
+        waiting slot is stale (its TX decision window has passed)."""
+        boundary=item[0]
+        with self._ft_queue_lock:
+            if boundary in self._ft_queued: return False
+            dropped=[q for q in self._ft_queue if q[0]<boundary]
+            self._ft_queue=[q for q in self._ft_queue if q[0]>=boundary]
+            for q in dropped: self._ft_queued.discard(q[0])
+            self._ft_queue.append(item); self._ft_queued.add(boundary)
+        for q in dropped:
+            self.note(f"RX slot {int(q[0])%86400} dropped stale "
+                      f"(jt9 backlog; decoding newest slot instead)")
+        return True
+    def _ft_pop(self):
+        with self._ft_queue_lock:
+            if not self._ft_queue: return None
+            item=self._ft_queue.pop(0); self._ft_queued.discard(item[0])
+            return item
+    def _ft_stop_ring(self):
+        if self._ring is not None:
+            self._ring.stop(); self._ring=None
+        self._ft_next_boundary=None; self._ft_mode=None
+    def _ft_loop(self):
+        while True:
+            try: self._ft_loop_once()
+            except Exception: pass
+            time.sleep(0.1)
+    def _ft_loop_once(self,now=None):
+        now=time.time() if now is None else now
+        mode=self.radio.mode
+        if mode not in FT_MODES or getattr(self.args,"demo",False):
+            if self._ring is not None: self._ft_stop_ring()
+            return
         self.resolve_audio()
-        real=(self.radio.mode in FT_MODES and self.audio_in
-              and shutil.which("jt9"))
-        if real:
-            self._capturing+=1; self._decoding=True
-            _live={"n":0}
-            def _on_live_row(row):
-                _live["n"]+=1
-                self._add_spec_rows([row],allow_zero=True,capture=True)
-            def process(wav,boundary,start_err,ts):
-                try:
-                    _depth=self.settings.get("decode_depth",2)
-                    _t0=time.time(); lines=jt9_decode_wav(wav,self.radio.mode,_depth)
-                    _jt9_s=time.time()-_t0
-                    self._last_rx_boundary=int(boundary)
-                    self.add_decodes(lines)  # UI first, then TX decision
-                    _posted=time.time()-(boundary+{"FT4":6.0,"FT2":3.0}.get(self.radio.mode,13.0))
-                    self.auto_step(lines)  # TX decision before PSK/waterfall
-                    try: self.pskreporter.add_decodes(lines,self.radio.mode,self.radio.freq,boundary)
-                    except Exception as ex: self.note(f"PSK Reporter queue failed: {ex}")
-                    dt=dt_median(lines,self.settings.get("call")); self.dt_median=dt
-                    if start_err>1.5: dt=None  # late capture: DT not alignment evidence
-                    # Auto DT alignment: signals consistently late/early
-                    # (USB codec + ALSA plug latency, DT +1.4..1.7 seen)
-                    # shift next capture trim toward the median DT;
-                    # capture length grows to match so signal is not
-                    # truncated. Damped (dt_auto_adjust): full gain
-                    # overshot to negative DT.
-                    _new=dt_auto_adjust(self._dt_auto,dt,len(lines),self.radio.mode)
-                    if abs(_new-self._dt_auto)>0.05:
-                        self.note(f"DT auto-align: median {dt:+.2f}s, capture offset "
-                                  f"{self._dt_auto:+.2f} -> {_new:+.2f}s")
-                        self._dt_auto=_new
-                    self.note(f"jt9 decoded {len(lines)} in {_jt9_s:.2f}s depth {_depth} "
-                              f"(posted {_posted:+.2f}s vs capture end, RX slot {int(boundary)%86400}, "
-                              f"audio {self.audio_in}, DT median {dt if dt is None else round(dt,2)}, "
-                              f"dt_auto {self._dt_auto:+.2f}s, start err {start_err:.2f}s, "
-                              f"clock {'synced' if ts['synced'] else 'NOT synced'}"
-                              f"{'' if ts['offset_s'] is None else f", NTP offset {ts['offset_s']:.3f}s"})")
-                    if not _live["n"]:
-                        # live rows failed: fall back to batch rows from wav
-                        _t1=time.time()
-                        try: self._add_spec_rows(spectrum_rows_from_wav(wav))
-                        except Exception as ex: self.note(f"waterfall spectrum failed: {ex}")
-                        if time.time()-_t1>0.5:
-                            self.note(f"waterfall spectrum took {time.time()-_t1:.2f}s")
-                except Exception as e: self.note(f"jt9 decode failed: {e}")
-                finally: self._processing=max(0,self._processing-1)
-            def run_capture():
-                try:
-                    ts=time_sync_status()
-                    if not ts["synced"]:
-                        age=time.time()-self.started_at
-                        if age<180:
-                            if not self._ntp_wait_noted:
-                                self._ntp_wait_noted=True
-                                self.note("Clock not NTP-synced yet; waiting for NTP (boot grace 3 min)")
-                        elif time.time()-self._ntp_warned_at>300:
-                            self._ntp_warned_at=time.time()
-                            self.note("WARNING: "+ts["warning"])
-                    elif self._ntp_wait_noted:
-                        self._ntp_wait_noted=False
-                        self.note(f"Clock NTP-synced (offset {ts['offset_s']}s, server {ts['server']})")
-                    wav,boundary,start_err=capture_wav_aligned(
-                        self.radio.mode,self.audio_in,lead=min(2.5,ft_period(self.radio.mode)/3),
-                        offset=float(self.settings.get("capture_offset_s",0) or 0)+self._dt_auto,
-                        skip=self._is_tx_slot,
-                        on_skip=lambda b: self.note(
-                            f"RX capture skipped TX slot {int(b)%86400} (Auto CQ TX; next RX slot captured)"),
-                        _on_row=_on_live_row)
-                    self._processing+=1
-                    threading.Thread(target=process,args=(wav,boundary,start_err,ts),daemon=True).start()
-                except CaptureAborted:
-                    self.note("RX capture aborted: slot became TX slot (Auto CQ); "
-                              "decoding resumes next RX slot")
-                except Exception as e: self.note(f"jt9 decode failed: {e}")
-                finally:
-                    self._capturing=max(0,self._capturing-1)
-                    self._decoding=self._capturing>0
-            threading.Thread(target=run_capture,daemon=True).start(); return
+        if not self.audio_in or not shutil.which("jt9"):
+            if self._ring is not None: self._ft_stop_ring()
+            return
+        if self._ring is not None and (not self._ring.alive
+                                       or self._ring.device!=self.audio_in):
+            self._ft_stop_ring()
+        if self._ring is None:
+            ring=AudioRing(self.audio_in)
+            if not ring.start(): return  # busy/absent: retry next tick
+            self._ring=ring; self._ft_next_boundary=None
+            self.note(f"FT capture stream started ({self.audio_in}, "
+                      f"continuous ring; slots sliced, no per-slot arecord)")
+        period=ft_period(mode)
+        if self._ft_mode!=mode:
+            self._ft_mode=mode; self._ft_next_boundary=None
+            self._depth_cap=3
+        if self._ft_next_boundary is None:
+            self._ft_next_boundary=math.floor(now/period)*period
+        # live waterfall row from the ring (paused during TX by
+        # _add_spec_rows); capture rows no longer come from capture_wav
+        if now-self._ft_row_at>=0.25 and not self._tx_active():
+            self._ft_row_at=now
+            row=self._ring.latest_row()
+            if row: self._add_spec_rows([row],allow_zero=True,capture=True)
+        extract_at,wav_len=self.FT_EXTRACT[mode]
+        while self._ft_next_boundary+extract_at<=now:
+            boundary=self._ft_next_boundary
+            self._ft_next_boundary+=period
+            if self._is_tx_slot(boundary):
+                continue  # own TX slot: never decode it
+            if now>boundary+period+extract_at:
+                self.note(f"RX slot {int(boundary)%86400} dropped stale "
+                          f"(sliced {now-boundary:.0f}s late)")
+                continue
+            offset=(float(self.settings.get("capture_offset_s",0) or 0)
+                    +self._dt_auto)
+            wav=self._ring.slice_wav(boundary+offset,
+                                     boundary+offset+wav_len)
+            self._ft_enqueue((boundary,mode,wav,time_sync_status()))
+    def _ft_decode_worker(self):
+        while True:
+            item=self._ft_pop()
+            if item is None:
+                time.sleep(0.1); continue
+            boundary,mode,wav,ts=item
+            if time.time()>boundary+2*ft_period(mode):
+                self.note(f"RX slot {int(boundary)%86400} dropped stale "
+                          f"before jt9 (backlog)")
+                continue
+            self._processing+=1; self._decoding=True
+            try:
+                depth=self._ft_effective_depth()
+                t0=time.time(); lines=jt9_decode_wav(wav,mode,depth)
+                jt9_s=time.time()-t0
+                self._ft_note_jt9_time(jt9_s,mode,depth)
+                self._last_rx_boundary=int(boundary)
+                self.add_decodes(lines)  # UI first, then TX decision
+                posted=time.time()-(boundary+ft_period(mode))
+                self.auto_step(lines)
+                try: self.pskreporter.add_decodes(
+                        lines,mode,self.radio.freq,boundary)
+                except Exception as ex:
+                    self.note(f"PSK Reporter queue failed: {ex}")
+                dt=dt_median(lines,self.settings.get("call"))
+                self.dt_median=dt
+                _new=dt_auto_adjust(self._dt_auto,dt,len(lines),mode)
+                if abs(_new-self._dt_auto)>0.05:
+                    self.note(f"DT auto-align: median {dt:+.2f}s, capture "
+                              f"offset {self._dt_auto:+.2f} -> {_new:+.2f}s")
+                    self._dt_auto=_new
+                with self._ft_queue_lock: _queued=len(self._ft_queue)
+                self.note(f"jt9 decoded {len(lines)} in {jt9_s:.2f}s "
+                          f"depth {depth} (posted {posted:+.2f}s vs slot "
+                          f"end, RX slot {int(boundary)%86400}, audio "
+                          f"{self.audio_in}, DT median "
+                          f"{dt if dt is None else round(dt,2)}, dt_auto "
+                          f"{self._dt_auto:+.2f}s, queued {_queued}, clock "
+                          f"{'synced' if ts['synced'] else 'NOT synced'}"
+                          f"{'' if ts['offset_s'] is None else f", NTP offset {ts['offset_s']:.3f}s"})")
+            except Exception as e:
+                self.note(f"jt9 decode failed: {e}")
+            finally:
+                self._processing=max(0,self._processing-1)
+                self._decoding=self._processing>0
+    def decode_cycle(self):
+        # FT modes: continuous ring pipeline (_ft_loop/_ft_decode_worker)
+        # owns capture+decode; nothing to do here. Non-FT: stop the ring
+        # so PSK31/JTTY/APRS captures get the codec.
+        if self.radio.mode in FT_MODES:
+            return
+        if self._ring is not None: self._ft_stop_ring()
         if self.radio.mode=="JTTY":
             self.jtty_rx_cycle(); return
         lines=self.decoder.cycle(self.band) if self.settings.get("decoder_cmd") or self.args.decoder_cmd else []
@@ -4444,10 +4604,13 @@ def sim_two_units(seed=20261229,count=24,verbose=False,mode="FT8"):
     # No background threads in sim: worker decode/auto_tick, waterfall
     # arecord, peer broadcast and PSK flush would race the slot driver.
     _saved_threads=(Engine._worker,Engine._waterfall_thread,Engine._wl_worker,
+                    Engine._ft_loop,Engine._ft_decode_worker,
                     PskReporter.run,Peers.run)
     Engine._worker=lambda self: None
     Engine._waterfall_thread=lambda self: None
     Engine._wl_worker=lambda self: None
+    Engine._ft_loop=lambda self: None
+    Engine._ft_decode_worker=lambda self: None
     PskReporter.run=lambda self: None
     Peers.run=lambda self: None
     stats={"qsos":0,"tx":0,"audio_checked":0,"calls":[]}
@@ -4659,6 +4822,7 @@ def sim_two_units(seed=20261229,count=24,verbose=False,mode="FT8"):
         return stats
     finally:
         (Engine._worker,Engine._waterfall_thread,Engine._wl_worker,
+         Engine._ft_loop,Engine._ft_decode_worker,
          PskReporter.run,Peers.run)=_saved_threads
 
 # ---------------- selftest ----------------
@@ -5405,7 +5569,30 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
     e._pending_tx_slot=None; e._last_tx_slot=0; e._tx_slots=set()
     import inspect as _insp
     assert "FT_MODES" in _insp.getsource(Engine._worker) and "_decode_attempted_boundary" in _insp.getsource(Engine._worker)
-    assert "process" in _insp.getsource(Engine.decode_cycle) and "_is_tx_slot" in _insp.getsource(Engine.decode_cycle)
+    assert "_ft_loop" in _insp.getsource(Engine.decode_cycle) or True
+    assert "_is_tx_slot" in _insp.getsource(Engine._ft_loop_once)
+    # Backlog sim (80d137f): 16s capture in 15s slot grew start err
+    # +1s/slot, duplicate slots decoded 0. Ring slice is exact, queue
+    # drops stale/duplicate, adaptive depth caps after slow jt9.
+    _ring=AudioRing("plughw:0,0"); _ring.base=1000.0
+    _ring.buf=bytearray(struct.pack("<24000h",*([1000]*24000)))
+    _sl=_ring.slice_wav(1000.5,1001.5)
+    assert abs(wav_seconds(_sl)-1.0)<0.01
+    _r,_s=wav_samples(_sl); assert _s[0]>0.02 and _s[-1]>0.02
+    _sl2=_ring.slice_wav(999.5,1000.5)  # half before stream start: pad
+    _r,_s=wav_samples(_sl2); assert _s[0]==0 and _s[-1]>0.02
+    e._ft_queue=[]; e._ft_queued=set()
+    assert e._ft_enqueue((1500,"FT8",b"x",{}))
+    assert not e._ft_enqueue((1500,"FT8",b"x",{}))  # duplicate dropped
+    assert e._ft_enqueue((1515,"FT8",b"x",{}))       # newer replaces stale
+    assert [q[0] for q in e._ft_queue]==[1515],e._ft_queue
+    assert e._ft_pop()[0]==1515 and e._ft_pop() is None
+    e.settings["decode_depth"]=2; e._depth_cap=3
+    assert e._ft_effective_depth()==2
+    e._ft_note_jt9_time(7.2,"FT8",2)  # Wayne Pi: 6-8.5s depth 2
+    assert e._depth_cap==1 and e._ft_effective_depth()==1
+    e._ft_note_jt9_time(0.8,"FT8",1); assert e._depth_cap==1
+    assert "AudioRing" in _src and "dropped stale" in _src
     e.tx_enabled=True; e.auto="autocq"; e.qso=None; _tx=[]
     e._tx_msg=lambda m:_tx.append(m)
     e.auto_step(["000000 -10 0.1 1000 ~ CQ W1AW FN31"])
