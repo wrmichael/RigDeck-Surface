@@ -41,8 +41,9 @@ class Log:
 
 class CAT:
     """Kenwood-style CAT over USB serial using termios (no pyserial needed)."""
-    def __init__(self, port=None, baud=38400):
+    def __init__(self, port=None, baud=38400, ptt_method="vox"):
         self.port, self.baud, self.fd, self.demo = port, baud, None, port is None
+        self.ptt_method = ptt_method; self.last_ptt_action = ""
         self.freq, self.mode = 14074000, "FT8"
         if port: self.open()
     @staticmethod
@@ -70,8 +71,25 @@ class CAT:
     def set_freq(self, hz):
         self.freq=int(hz); self.cmd(f"FA{self.freq:011d}")
     def set_mode(self, m):
-        self.mode=m; self.cmd("MD"+{"SSB":"2","CW":"3","FT8":"6","FT4":"6","PSK31":"6"}.get(m,"6"))
-    def ptt(self, on): self.cmd("TX" if on else "RX")
+        # Digital audio modes = USB MD2 (MD6=FSK put TS-2000 in FSR, no power)
+        self.mode=m; self.cmd("MD"+{"SSB":"2","CW":"3","FT8":"2","FT4":"2","PSK31":"2"}.get(m,"2"))
+    def ptt(self, on):
+        """VOX: no CAT TX;/RX;, no RTS/DTR -- audio trips SignaLink.
+        Only explicit CAT PTT sends TX;. Returns/logs the action."""
+        if self.ptt_method == "cat" and not self.demo:
+            self.cmd("TX" if on else "RX")
+            self.last_ptt_action = f"PTT {'ON' if on else 'OFF'} via CAT {'TX' if on else 'RX'};"
+        elif self.ptt_method in ("rts","dtr") and not self.demo and self.fd is not None:
+            import fcntl, struct
+            bit = 0x004 if self.ptt_method=="rts" else 0x002
+            try: fcntl.ioctl(self.fd, 0x5416 if on else 0x5417, struct.pack("I", bit))
+            except Exception: pass
+            self.last_ptt_action = f"PTT {'ON' if on else 'OFF'} via {self.ptt_method.upper()} line (no CAT TX;)"
+        else:
+            self.last_ptt_action = (f"PTT {'ON' if on else 'OFF'} via VOX audio only "
+                                    f"(no CAT TX;, no RTS/DTR toggle)")
+        print(self.last_ptt_action, flush=True)
+        return self.last_ptt_action
     def poll(self):
         if self.demo: return self.freq
         r=self.cmd("FA")
@@ -149,6 +167,7 @@ def selftest():
     log=Log(os.path.join(tempfile.mkdtemp(),"t.db")); log.add("w8pig","20m","FT8",14074000,grid="EM78")
     assert log.count()==1 and "W8PIG" in log.adif() and "<EOR>" in log.adif()
     cat=CAT(); cat.set_freq(7074000); assert cat.poll()==7074000
+    assert "VOX audio only" in cat.ptt(True) and "no CAT TX;" in cat.ptt(False)
     d=Decoder(); assert d.cycle() and "DEMO" in d.cycle()[0]
     assert len(waterfall_row())==96
     assert web_owns_audio() in (True,False)
@@ -176,7 +195,7 @@ def gui(args):
     ports=CAT.find_ports()
     # Web owns CAT+audiocapture when running; GUI is display/log only then.
     web_owns=web_owns_audio()
-    cat=CAT(None if web_owns else (args.port or (ports[0] if ports and not args.demo else None)))
+    cat=CAT(None if web_owns else (args.port or (ports[0] if ports and not args.demo else None)), ptt_method=settings.get("ptt_method","vox"))
     dec=Decoder(demo=cat.demo, decoder_cmd=args.decoder_cmd)
     state={"band":"20m","tx":False,"auto":False,"df":1200}
     hdr=tk.Label(root,bg="#101820",fg="#ffd75e",font=("DejaVu Sans",19,"bold")); hdr.pack(fill="x",pady=6)

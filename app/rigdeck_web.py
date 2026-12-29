@@ -189,6 +189,7 @@ class Radio:
         self.baud = baud or r[3]; self.addr = civ_addr if civ_addr is not None else r[4]
         self.explicit_baud = bool(baud)
         self.port, self.ptt_method = port, ptt_method
+        self.last_ptt_action = ""
         self.ser = None; self.demo = True; self.diag = []
         self.freq, self.mode, self.tx = 14074000, "FT8", False
         self.status = "NO RADIO (not connected)"; self.meter = {}
@@ -278,8 +279,17 @@ class Radio:
                 except Exception: continue
         return None
     # -- low level --
+    _CAT_PTT_CMDS = ("TX","RX","TX0","TX1","TQ0","TQ1")
     def _ascii(self, cmd, timeout=0.4):
         if self.demo or not self.ser: return ""
+        # VOX/RTS/DTR PTT must NEVER send a CAT TX command: with SignaLink
+        # VOX the radio keying via CAT TX; means ACC2 audio/PTT is bypassed
+        # (radio in TX, SignaLink LED off, no power). Block + log any path
+        # that tries, whatever called it.
+        if cmd.rstrip(";").upper() in self._CAT_PTT_CMDS and self.ptt_method != "cat":
+            self.diag.append(f"PTT BLOCKED: CAT {cmd.rstrip(';')}; not sent "
+                             f"(ptt={self.ptt_method}; audio/line PTT only)")
+            return ""
         with self.ser.lock:
             self.ser.write(cmd if cmd.endswith(";") else cmd+";")
             return self.ser.read_until(b";", timeout).decode(errors="ignore")
@@ -396,14 +406,35 @@ class Radio:
         if self.mode_warning: self.diag.append(self.mode_warning)
         return False
     def ptt(self, on):
+        """Key/unkey per ptt_method; returns + logs exactly what was done.
+        VOX: NO CAT TX;, NO RTS/DTR toggle -- audio trips the SignaLink,
+        which keys the radio via ACC2. (RTS stays asserted as the TS-2000
+        CAT handshake from connect; it is never toggled for PTT in VOX.)"""
         self.tx = bool(on)
         if self.ptt_method in ("rts","dtr") and self.ser:
-            self.ser.set_line(self.ptt_method, on); return
-        if self.demo or self.family=="nocat" or self.ptt_method=="vox": return
-        if self.family in ("civ","xiegu"): self._civ([0x1C,0x00,0x01 if on else 0x00])
-        elif self.family == "qmx": self._ascii("TQ1" if on else "TQ0")
-        elif self.family == "yaesu": self._ascii("TX1" if on else "TX0")
-        else: self._ascii("TX" if on else "RX")
+            self.ser.set_line(self.ptt_method, on)
+            action = f"PTT {'ON' if on else 'OFF'} via {self.ptt_method.upper()} line (no CAT TX;)"
+        elif self.ptt_method == "vox":
+            action = (f"PTT {'ON' if on else 'OFF'} via VOX audio only "
+                      f"(no CAT TX;, no RTS/DTR toggle)")
+        elif self.demo or self.family=="nocat":
+            action = f"PTT {'ON' if on else 'OFF'}: no radio (nothing sent)"
+        elif self.family in ("civ","xiegu"):
+            self._civ([0x1C,0x00,0x01 if on else 0x00])
+            action = f"PTT {'ON' if on else 'OFF'} via CAT CI-V 1C00"
+        elif self.family == "qmx":
+            self._ascii("TQ1" if on else "TQ0")
+            action = f"PTT {'ON' if on else 'OFF'} via CAT TQ{1 if on else 0};"
+        elif self.family == "yaesu":
+            self._ascii("TX1" if on else "TX0")
+            action = f"PTT {'ON' if on else 'OFF'} via CAT TX{1 if on else 0};"
+        else:
+            self._ascii("TX" if on else "RX")
+            action = f"PTT {'ON' if on else 'OFF'} via CAT {'TX' if on else 'RX'};"
+        self.last_ptt_action = action
+        self.diag.append(action)
+        if len(self.diag) > 200: del self.diag[:-200]
+        return action
     def cw_text(self, text, wpm=None):
         """Send CW via radio keyer where RigDeck does (QMX KY, Yaesu keyer, Kenwood KY)."""
         text = re.sub(r"[^A-Za-z0-9 /?.-]", "", text.upper())[:200]
@@ -2068,11 +2099,11 @@ class Engine:
             self._tx_started_at=time.time()
             self._tx_active_until=self._tx_started_at+wav_seconds(wav)+1
             try:
-                self.radio.ptt(True)
+                self.note(self.radio.ptt(True),operate=True)
                 if self.radio.ptt_method!="vox": time.sleep(0.2)
                 ok,detail=play_wav(wav,self.audio_out,level_pct=level)
             finally:
-                self.radio.ptt(False); self._tx_active_until=time.time()
+                self.note(self.radio.ptt(False)); self._tx_active_until=time.time()
         msg=f"TX {'sent' if ok else 'FAILED'}: {label} — {detail}"
         self.note(msg,operate=True); self.last_tx=msg
         if not ok:
@@ -3314,6 +3345,31 @@ def selftest():
             if c=="FA": out+=b"FA014074000;"
             elif c=="ID": out+=b"ID0761;"
         return out,buf
+    # PTT audit: VOX must send NO CAT TX;/RX; (SignaLink keys via audio);
+    # CAT PTT does; stray _ascii TX; in VOX is blocked + logged.
+    seen=[]
+    def ken2(buf):
+        out=b""
+        while b";" in buf:
+            c,buf=buf.split(b";",1); c=c.decode(); seen.append(c)
+            if c=="FA": out+=b"FA00007074000;"
+            elif c=="ID": out+=b"ID019;"
+            elif c=="MD": out+=b"MD2;"
+        return out,buf
+    port,stop=fake(ken2)
+    r=Radio("ts2000",port,ptt_method="vox"); assert r.connect(), r.status
+    seen.clear()
+    a=r.ptt(True); assert "VOX audio only" in a and "no CAT TX;" in a, a
+    a=r.ptt(False); assert "VOX" in a
+    r._ascii("TX")  # stray path must be blocked in VOX
+    time.sleep(0.2)
+    assert "TX" not in seen and "RX" not in seen, seen
+    assert any("PTT BLOCKED" in d for d in r.diag), r.diag
+    assert any("PTT ON via VOX" in d for d in r.diag)
+    r.ptt_method="cat"; seen.clear()
+    a=r.ptt(True); assert "CAT TX;" in a; r.ptt(False); time.sleep(0.2)
+    assert "TX" in seen and "RX" in seen, seen
+    stop.set()
     port,stop=fake(yae)
     r=Radio("ftx1",port); assert r.connect() and r.freq==14074000
     r.set_freq(7074000); r.set_mode("FT8"); r.ptt(True); r.ptt(False); stop.set()
