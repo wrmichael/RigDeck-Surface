@@ -649,7 +649,7 @@ def collect_log(engine, name):
                 f"\naudio out={engine.audio_out} ({engine.audio_out_label})"
                 f"\ncapture devices: {list_audio_devices('capture',force=True)}"
                 f"\nplayback devices: {list_audio_devices('playback',force=True)}")
-    if name=="activity": return "\n".join(engine.activity)
+    if name in ("activity","diagnostics"): return "\n".join(engine.activity)
     if name=="decodes": return "\n".join(engine.decodes)
     if name=="settings": return json.dumps(_redact(engine.settings),indent=1,default=str)
     if name=="logbook": return engine.adif()
@@ -657,7 +657,7 @@ def collect_log(engine, name):
         return "\n\n".join(f"===== {n} =====\n"+collect_log(engine,n)
                            for n in ["sysinfo","radio","time","setup"]+LOG_UNITS+["activity","decodes","settings","logbook"])
     return None
-LOG_NAMES=["all","setup"]+LOG_UNITS+["journal","sysinfo","radio","time","activity","decodes","settings","logbook"]
+LOG_NAMES=["all","setup"]+LOG_UNITS+["journal","sysinfo","radio","time","diagnostics","activity","decodes","settings","logbook"]
 def pw_hash(pw): return hashlib.sha256(("rigdeck-web:"+pw).encode()).hexdigest()
 def session_token(engine):
     return hashlib.sha256(("session:"+engine.settings.get("web_password_hash","")).encode()).hexdigest()[:40]
@@ -1105,7 +1105,9 @@ class Engine:
         self.decodes=[]; self.activity=[f"RigDeck Web {VERSION} ready — {self.radio.status}",
             f"Audio in {self.audio_in or 'NONE'} ({self.audio_in_label}); out {self.audio_out or 'default'} ({self.audio_out_label})"]
         self.activity += [f"CAT {d}" for d in self.radio.diag]
-        self.output=list(self.activity)  # unified decodes+activity, chronological; UI shows newest first
+        self.output=[]  # Operate feed ONLY: decodes + QSO lines, newest first in UI.
+        # activity = diagnostics/debug (CAT, audio, jt9 stats, peers, errors);
+        # shown in Logs/Diagnostics tab, never on Operate.
         self.qso=None; self.last_present=time.time(); self.lock=threading.Lock()
         self.aprs_stations={}; self.packet_log=[]; self.gps=None; self.update_status=""
         self.bbs=BBS(os.path.join(os.path.dirname(os.path.abspath(args.log)),"rigdeck-bbs.json"))
@@ -1159,10 +1161,13 @@ class Engine:
     def save_settings(self):
         os.makedirs(os.path.dirname(os.path.abspath(self.settings_path)),exist_ok=True)
         tmp=self.settings_path+".tmp"; json.dump(self.settings,open(tmp,"w"),indent=1); os.replace(tmp,self.settings_path)
-    def note(self,msg):
+    def note(self,msg,operate=False):
+        """Diagnostics by default (Logs/Diagnostics tab). operate=True only for
+        QSO lines the operator needs on Operate (TX message, LOGGED, timeout)."""
         with self.lock:
             self.activity.append(msg); self.activity=self.activity[-200:]
-            self.output.append(msg); self.output=self.output[-300:]
+            if operate:
+                self.output.append(msg); self.output=self.output[-300:]
     def add_decodes(self,lines):
         if not lines: return
         with self.lock:
@@ -1242,7 +1247,7 @@ class Engine:
         msg=(f"CQ {self.settings.get('directed_cq','')} {self.settings['call']} {self.settings['grid']}".replace("  "," ")
              if not call else f"{call} {self.settings['call']} {self.settings['grid']}")
         if self.radio.mode=="FT-CW": msg+=f" {ftcw_check(msg)}"
-        self.note(f"TX {msg} [df {self.df} Hz{' NO RADIO' if self.radio.demo else ''}]")
+        self.note(f"TX {msg} [df {self.df} Hz{' NO RADIO' if self.radio.demo else ''}]",operate=True)
         if self.tx_enabled:
             def tx():
                 try:
@@ -1259,7 +1264,7 @@ class Engine:
         if not self.qso: return
         self.qso["step"]+=1
         if self.qso["step"]>=4:
-            self.note(f"QSO timeout: no real reply from {self.qso.get('call') or 'CQ'}")
+            self.note(f"QSO timeout: no real reply from {self.qso.get('call') or 'CQ'}",operate=True)
             self.qso=None
     def log_qso(self,call,band,mode,freq,rst_s,rst_r,grid,name="",comment=""):
         self.log.add(call,band,mode,freq,rst_s,rst_r,grid,comment or "RigDeck Web")
@@ -1322,7 +1327,7 @@ class Engine:
           "utc":utcnow().strftime("%H:%M:%S"),"demo":False,"no_radio":self.radio.demo,"radio":self.radio.name,
           "radio_status":self.radio.status,"port":self.radio.port,"tx":self.radio.tx,
           "tx_enabled":self.tx_enabled,"auto":self.auto,"df":self.df,"log_count":self.log.count(),
-          "decodes":self.decodes[-60:],"activity":self.activity[-60:],
+          "decodes":self.decodes[-60:],"activity":self.activity[-60:],"diagnostics":self.activity[-60:],
           "output":list(reversed(self.output[-120:])),"qso":self.qso,
           "settings":_redact(self.settings),"bbs":self.bbs.msgs[-50:],"conn":self.conn,"psk_rx":self.psk_rx,"radios":[{"id":r[0],"name":r[1],"family":r[2],"baud":r[3],"note":r[5]} for r in RADIOS],
           "ports":Radio.find_ports(),"bands":[b[0] for b in ALL_BANDS],"modes":ALL_MODES,
@@ -1571,13 +1576,13 @@ def make_handler(engine):
                     e.tx_enabled=True; e.start_qso(None)
                 elif action=="work":
                     e.tx_enabled=True; e.start_qso(b.get("call",""))
-                elif action=="clear": e.decodes=[]; e.activity=[]; e.output=[]
+                elif action=="clear": e.decodes=[]; e.output=[]  # diagnostics kept in Logs
                 elif action=="tune":
                     r.ptt(True); play_wav(tone_wav(e.df,2),e.audio_out); r.ptt(False); e.note("Tune carrier done")
                 elif action=="log_current":
                     if e.qso and e.qso.get("call"):
                         e.log_qso(e.qso["call"],e.band,r.mode,r.freq,e.qso["rst_s"],e.qso["rst_r"],"")
-                        e.note(f"LOGGED {e.qso['call']}"); e.qso=None
+                        e.note(f"LOGGED {e.qso['call']}",operate=True); e.qso=None
                 elif action=="decode_now": e.decode_cycle()
                 else: return {"ok":False,"error":f"unknown action {action}"}
                 return {"ok":True,"state":e.state()}
@@ -1811,7 +1816,7 @@ table{border-collapse:collapse} td,th{border:1px solid #3a5a7a;padding:4px 8px}
 <div class=row id=tabs></div>
 <div class="tab on" id=tab-operate>
 <canvas id=wf width=1200 height=180></canvas>
-<button onclick="copyText(document.getElementById('list').innerText,this)">Copy decodes/activity</button><div id=list></div>
+<button onclick="copyText(document.getElementById('list').innerText,this)">Copy decodes</button><div id=list></div>
 <div class=row>
 <button id=txbtn onclick="cmd('tx')">Enable TX</button>
 <button onclick="cmd('cq')">CQ</button>
@@ -1892,7 +1897,7 @@ table{border-collapse:collapse} td,th{border:1px solid #3a5a7a;padding:4px 8px}
 <button onclick="packetConn('accept')">Accept (UA)</button>
 <input id=conntext placeholder="Text"><button onclick="packetConn('send')">Send I-frame</button>
 <button onclick="packetConn('disconnect')">Disconnect</button><span id=connstat></span></div>
-<div class=tab id=tab-logs><h3>Logs</h3><div id=loglinks></div><button onclick="copyText(document.getElementById('logview').textContent,this)">Copy log</button>
+<div class=tab id=tab-logs><h3>Logs / Diagnostics</h3><p>Debug/diagnostic messages (CAT, audio, jt9 stats, peers, errors) live here — Operate shows decodes/QSO only. Open <b>diagnostics</b> for the activity feed.</p><div id=loglinks></div><button onclick="copyText(document.getElementById('logview').textContent,this)">Copy log</button>
 <pre id=logview style="white-space:pre-wrap;max-height:500px;overflow:auto;background:#0c141c;padding:6px"></pre>
 <h3>SSH / SCP</h3><pre>ssh pi@rigdeck.local
 scp pi@rigdeck.local:/boot/firmware/rigdeck-setup.log .
@@ -1918,7 +1923,7 @@ function workSel(){if(selCall)cmd('work',{call:selCall});else alert('Tap a decod
 async function doUpdate(){if(!confirm('Download latest RigDeck-Surface from GitHub and restart?'))return;
  $('updstat').textContent='Updating…';let r=await post('/api/update',{});$('updstat').textContent=r.message;
  if(r.ok)setTimeout(()=>location.reload(),6000)}
-const TABS=[['operate','Operate'],['logger','SSB/CW Log'],['logbook','Logbook'],['psk','PSK31'],['aprs','Packet/APRS'],['trainer','CW Trainer'],['radio','Radio'],['map','Map'],['bbs','BBS/Packet'],['logs','Logs'],['settings','Settings']];
+const TABS=[['operate','Operate'],['logger','SSB/CW Log'],['logbook','Logbook'],['psk','PSK31'],['aprs','Packet/APRS'],['trainer','CW Trainer'],['radio','Radio'],['map','Map'],['bbs','BBS/Packet'],['logs','Logs/Diag'],['settings','Settings']];
 $('tabs').innerHTML=TABS.map(t=>`<button id="tabbtn-${t[0]}" class="${t[0]=='operate'?'on':''}" onclick="showTab('${t[0]}')">${t[1]}</button>`).join('');
 function showTab(t){document.querySelectorAll('.tab').forEach(x=>x.classList.remove('on'));$('tab-'+t).classList.add('on');TABS.forEach(x=>$('tabbtn-'+x[0]).className=x[0]==t?'on':'');if(t=='logbook')loadLog();if(t=='logs')loadLogs();if(t=='map')loadMap()}
 function render(s){S=s;
@@ -1931,8 +1936,8 @@ function render(s){S=s;
  ['manual','autocq','autohunt'].forEach(a=>$('auto-'+a).className=s.auto==a?'on':'');
  $('autost').textContent='Mode: '+s.auto+(s.watchdog_left!=null?'  TX watchdog '+Math.ceil(s.watchdog_left/60)+'m':'');
  $('updstat').textContent=s.update_status||'';
- // newest first: latest decode/activity at top, always visible without scrolling
- $('list').innerHTML=(s.output||s.activity.concat(s.decodes).slice().reverse()).map(l=>`<div onclick="pick(this)">${l.replace(/</g,'&lt;')}</div>`).join('');
+ // Operate = decodes/QSO only, newest first; diagnostics are in Logs/Diag
+ $('list').innerHTML=(s.output||s.decodes.slice().reverse()).map(l=>`<div onclick="pick(this)">${l.replace(/</g,'&lt;')}</div>`).join('');
  $('list').scrollTop=0;
  $('bands').innerHTML=s.bands.map(b=>`<button class="${b==s.band?'sel':''}" onclick="cmd('band',{band:'${b}'})">${b}</button>`).join('');
  $('modes').innerHTML=s.modes.map(m=>`<button class="${m==s.mode?'sel':''}" onclick="cmd('mode',{mode:'${m}'})">${m}</button>`).join('');
@@ -2221,14 +2226,17 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
     assert parse_timedatectl("NTPSynchronized=no\n")["warning"]
     assert abs(next_slot_delay("FT8",1700000005.0)-5.0)<1e-6
     assert abs(next_slot_delay("FT4",1700000005.0)-5.0)<1e-6
-    assert "Copy decodes/activity" in html and "Copy log" in html and "copyText" in html
-    # output window: newest first, unified decodes+activity
-    e.note("OLDEST-OUTPUT-TEST"); e.add_decodes(["012200 -10 0.1 1000 ~ CQ NEWEST1 EM78"])
-    e.note("NEWEST-OUTPUT-TEST")
+    assert "Copy decodes</button>" in html and "Logs / Diagnostics" in html and "Copy log" in html and "copyText" in html
+    # Operate output: decodes/QSO only, newest first; debug -> diagnostics
+    e.note("DEBUG-ONLY-TEST jt9 decoded 99 CAT blah")
+    e.add_decodes(["012200 -10 0.1 1000 ~ CQ NEWEST1 EM78"])
+    e.note("TX CQ AC9HP EM78 [df 1500 Hz]",operate=True)
     st=json.load(get("/api/state"))
-    assert st["output"][0]=="NEWEST-OUTPUT-TEST", st["output"][:3]
+    assert st["output"][0].startswith("TX CQ AC9HP"), st["output"][:3]
     assert st["output"][1].endswith("CQ NEWEST1 EM78"), st["output"][:3]
-    assert st["output"].index("OLDEST-OUTPUT-TEST")>1
+    assert not any("DEBUG-ONLY-TEST" in l for l in st["output"]), st["output"][:5]
+    assert any("DEBUG-ONLY-TEST" in l for l in st["diagnostics"])
+    assert "DEBUG-ONLY-TEST" in collect_log(e,"diagnostics")
     assert "s.output" in html and "$('list').scrollTop=0" in html
     assert "time_sync" in json.load(get("/api/state"))
     assert "time" in [l["name"] for l in json.load(get("/api/logs"))["logs"]]
