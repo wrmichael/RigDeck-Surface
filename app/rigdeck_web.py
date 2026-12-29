@@ -1105,6 +1105,7 @@ class Engine:
         self.decodes=[]; self.activity=[f"RigDeck Web {VERSION} ready — {self.radio.status}",
             f"Audio in {self.audio_in or 'NONE'} ({self.audio_in_label}); out {self.audio_out or 'default'} ({self.audio_out_label})"]
         self.activity += [f"CAT {d}" for d in self.radio.diag]
+        self.output=list(self.activity)  # unified decodes+activity, chronological; UI shows newest first
         self.qso=None; self.last_present=time.time(); self.lock=threading.Lock()
         self.aprs_stations={}; self.packet_log=[]; self.gps=None; self.update_status=""
         self.bbs=BBS(os.path.join(os.path.dirname(os.path.abspath(args.log)),"rigdeck-bbs.json"))
@@ -1161,6 +1162,14 @@ class Engine:
     def note(self,msg):
         with self.lock:
             self.activity.append(msg); self.activity=self.activity[-200:]
+            self.output.append(msg); self.output=self.output[-300:]
+    def add_decodes(self,lines):
+        if not lines: return
+        with self.lock:
+            self.decodes=[l for l in self.decodes if "[DEMO]" not in l]
+            self.decodes=(self.decodes+list(lines))[-200:]
+            self.output=[l for l in self.output if "[DEMO]" not in l]
+            self.output=(self.output+list(lines))[-300:]
     def _worker(self):
         last_decode=0; last_poll=0
         while True:
@@ -1198,10 +1207,7 @@ class Engine:
                         self.radio.mode,self.audio_in,
                         offset=float(self.settings.get("capture_offset_s",0) or 0))
                     lines=jt9_decode_wav(wav,self.radio.mode)
-                    with self.lock:
-                        # first real decodes purge any DEMO lines
-                        self.decodes=[l for l in self.decodes if "[DEMO]" not in l]
-                        self.decodes=(self.decodes+lines)[-200:]
+                    self.add_decodes(lines)
                     dt=dt_median(lines)
                     self.dt_median=dt
                     self.note(f"jt9 decoded {len(lines)} (slot-aligned capture, audio {self.audio_in}, "
@@ -1218,8 +1224,7 @@ class Engine:
             self._last_noradio_note=time.time()
             self.note(f"No decodes: {self.radio.status}; audio in {self.audio_in or 'NONE'} "
                       f"({self.audio_in_label}); jt9 {'found' if shutil.which('jt9') else 'NOT installed'}")
-        with self.lock:
-            self.decodes=(self.decodes+lines)[-200:]
+        self.add_decodes(lines)
         if self.auto=="autocq" and self.tx_enabled and not self.qso:
             self.start_qso(None)
         elif self.auto=="autohunt" and self.tx_enabled and not self.qso:
@@ -1317,7 +1322,8 @@ class Engine:
           "utc":utcnow().strftime("%H:%M:%S"),"demo":False,"no_radio":self.radio.demo,"radio":self.radio.name,
           "radio_status":self.radio.status,"port":self.radio.port,"tx":self.radio.tx,
           "tx_enabled":self.tx_enabled,"auto":self.auto,"df":self.df,"log_count":self.log.count(),
-          "decodes":self.decodes[-60:],"activity":self.activity[-60:],"qso":self.qso,
+          "decodes":self.decodes[-60:],"activity":self.activity[-60:],
+          "output":list(reversed(self.output[-120:])),"qso":self.qso,
           "settings":_redact(self.settings),"bbs":self.bbs.msgs[-50:],"conn":self.conn,"psk_rx":self.psk_rx,"radios":[{"id":r[0],"name":r[1],"family":r[2],"baud":r[3],"note":r[5]} for r in RADIOS],
           "ports":Radio.find_ports(),"bands":[b[0] for b in ALL_BANDS],"modes":ALL_MODES,
           "radio_diag":self.radio.diag,"ptt_method":self.radio.ptt_method,
@@ -1565,7 +1571,7 @@ def make_handler(engine):
                     e.tx_enabled=True; e.start_qso(None)
                 elif action=="work":
                     e.tx_enabled=True; e.start_qso(b.get("call",""))
-                elif action=="clear": e.decodes=[]; e.activity=[]
+                elif action=="clear": e.decodes=[]; e.activity=[]; e.output=[]
                 elif action=="tune":
                     r.ptt(True); play_wav(tone_wav(e.df,2),e.audio_out); r.ptt(False); e.note("Tune carrier done")
                 elif action=="log_current":
@@ -1795,6 +1801,7 @@ button.on,button.sel{background:#f6b93b;border-color:#f6b93b;color:#1a1300} butt
 canvas{width:100%;height:180px;background:#081018;display:block}
 #list{background:#0c141c;height:220px;overflow:auto;font-family:monospace;font-size:14px;padding:6px;white-space:pre-wrap}
 #list div{cursor:pointer;padding:1px} #list div:hover{background:#1d3a52}
+#list div:first-child{color:#ffd75e;font-weight:bold}
 .row{display:flex;flex-wrap:wrap} .row button{flex:1}
 input,select,textarea{background:#0c141c;color:#cfe8ff;border:1px solid #3a5a7a;padding:8px;margin:3px;font-size:15px}
 .tab{display:none} .tab.on{display:block} h3{color:#ffd75e;margin:10px 0 4px}
@@ -1924,8 +1931,9 @@ function render(s){S=s;
  ['manual','autocq','autohunt'].forEach(a=>$('auto-'+a).className=s.auto==a?'on':'');
  $('autost').textContent='Mode: '+s.auto+(s.watchdog_left!=null?'  TX watchdog '+Math.ceil(s.watchdog_left/60)+'m':'');
  $('updstat').textContent=s.update_status||'';
- $('list').innerHTML=s.decodes.concat(s.activity).map(l=>`<div onclick="pick(this)">${l.replace(/</g,'&lt;')}</div>`).join('');
- $('list').scrollTop=1e9;
+ // newest first: latest decode/activity at top, always visible without scrolling
+ $('list').innerHTML=(s.output||s.activity.concat(s.decodes).slice().reverse()).map(l=>`<div onclick="pick(this)">${l.replace(/</g,'&lt;')}</div>`).join('');
+ $('list').scrollTop=0;
  $('bands').innerHTML=s.bands.map(b=>`<button class="${b==s.band?'sel':''}" onclick="cmd('band',{band:'${b}'})">${b}</button>`).join('');
  $('modes').innerHTML=s.modes.map(m=>`<button class="${m==s.mode?'sel':''}" onclick="cmd('mode',{mode:'${m}'})">${m}</button>`).join('');
  $('macros').innerHTML=(s.settings.macros||[]).map(m=>`<button onclick="sendMacro('${m[1].replace(/'/g,"")}')">${m[0]}</button>`).join('');
@@ -2214,6 +2222,14 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
     assert abs(next_slot_delay("FT8",1700000005.0)-5.0)<1e-6
     assert abs(next_slot_delay("FT4",1700000005.0)-5.0)<1e-6
     assert "Copy decodes/activity" in html and "Copy log" in html and "copyText" in html
+    # output window: newest first, unified decodes+activity
+    e.note("OLDEST-OUTPUT-TEST"); e.add_decodes(["012200 -10 0.1 1000 ~ CQ NEWEST1 EM78"])
+    e.note("NEWEST-OUTPUT-TEST")
+    st=json.load(get("/api/state"))
+    assert st["output"][0]=="NEWEST-OUTPUT-TEST", st["output"][:3]
+    assert st["output"][1].endswith("CQ NEWEST1 EM78"), st["output"][:3]
+    assert st["output"].index("OLDEST-OUTPUT-TEST")>1
+    assert "s.output" in html and "$('list').scrollTop=0" in html
     assert "time_sync" in json.load(get("/api/state"))
     assert "time" in [l["name"] for l in json.load(get("/api/logs"))["logs"]]
     # DT parse + wav trim + no-DEMO-interleave guard
