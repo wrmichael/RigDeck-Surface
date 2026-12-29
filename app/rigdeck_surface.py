@@ -128,12 +128,17 @@ def audio_row(width=96, seconds=0.25, device=""):
         import struct
         s=struct.unpack("<%dh"%(len(p.stdout)//2), p.stdout[:len(p.stdout)//2*2])
         if len(s)<1024: return None
-        # crude Goertzel-ish bins
-        row=[]
+        rms=math.sqrt(sum(v*v for v in s)/len(s))
+        if rms<20: return [0.02]*width  # silence: flat, no fake signals
+        # Goertzel bins 0-3000 Hz, adaptive noise-floor normalization
+        mags=[]
         for b in range(width):
-            f=200+b*(2800/width); w=2*math.pi*f/12000; re=sum(x*math.cos(w*i) for i,x in enumerate(s[:2048]))
-            im=sum(x*math.sin(w*i) for i,x in enumerate(s[:2048])); row.append(min(1,math.hypot(re,im)/2e6))
-        return row
+            f=(b+0.5)*(3000/width); w=2*math.pi*f/12000
+            re=sum(x*math.cos(w*i) for i,x in enumerate(s[:2048]))
+            im=sum(x*math.sin(w*i) for i,x in enumerate(s[:2048]))
+            mags.append(math.hypot(re,im))
+        floor=max(sorted(mags)[len(mags)//2], max(mags)/56.0, 1.0)  # cap 35dB range
+        return [round(max(0.02,min(1.0,0.08+20*math.log10(max(m,1.0)/floor)/28.0)),3) for m in mags]
     except Exception: return None
 
 def selftest():

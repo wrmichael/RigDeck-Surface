@@ -832,6 +832,48 @@ def wav_trim(data, seconds):
         w.setnchannels(ch); w.setsampwidth(sw); w.setframerate(rate)
         w.writeframes(frames[drop:])
     return buf.getvalue()
+def _fft(x):
+    n=len(x)
+    if n<=1: return x
+    even=_fft(x[0::2]); odd=_fft(x[1::2]); out=[0j]*n
+    for k in range(n//2):
+        t=complex(math.cos(-2*math.pi*k/n),math.sin(-2*math.pi*k/n))*odd[k]
+        out[k]=even[k]+t; out[k+n//2]=even[k]-t
+    return out
+def spectrum_rows_from_wav(data,width=96,rows=24):
+    """Waterfall rows (0..1, 0-3000 Hz) from a captured WAV. This is how the
+    waterfall gets fed during FT8: jt9 capture holds the single-owner audio
+    lock ~15s/slot, so a separate spectrum arecord is starved (blank
+    waterfall on Wayne's Pi) -- derive spectrum from the same capture.
+    Adaptive noise-floor normalization; silence stays flat (no fake signals)."""
+    try:
+        with wave.open(io.BytesIO(data)) as w:
+            rate,ch,sw,n=w.getframerate(),w.getnchannels(),w.getsampwidth(),w.getnframes()
+            frames=w.readframes(n)
+    except Exception: return []
+    if sw!=2 or not frames: return []
+    import struct as _st
+    s=_st.unpack("<%dh"%(len(frames)//2),frames[:len(frames)//2*2])
+    if ch>1: s=s[::ch]
+    if len(s)<4096: return []
+    rms=math.sqrt(sum(v*v for v in s)/len(s))
+    if rms<20: return [[0.02]*width for _ in range(min(rows,4))]
+    seg=4096; out=[]
+    starts=[int(i*(len(s)-seg)/max(1,rows-1)) for i in range(rows)] if len(s)>seg else [0]
+    for st in starts:
+        chunk=s[st:st+seg]
+        x=[complex(chunk[i]*(0.5-0.5*math.cos(2*math.pi*i/(seg-1))),0) for i in range(seg)]
+        spec=_fft(x); mags=[]
+        for b in range(width):
+            f=(b+0.5)*3000/width; k=int(round(f*seg/rate))
+            half=max(1,int(1500/width*seg/rate)); mags.append(max(abs(v) for v in spec[max(0,k-half):k+half+1]))
+        floor=max(sorted(mags)[len(mags)//2], max(mags)/56.0, 1.0)  # cap 35dB range
+        row=[]
+        for m in mags:
+            db=20*math.log10(max(m,1.0)/floor)
+            row.append(round(max(0.02,min(1.0,0.08+db/28.0)),3))
+        out.append(row)
+    return out
 def capture_wav_aligned(mode="FT8",device="",lead=2.0,offset=0.0):
     """Capture starting `lead`s before next slot boundary, trim lead-in so
     sample 0 = boundary (corrects arecord startup latency / DT offset).
@@ -1398,7 +1440,7 @@ class Engine:
         self.conn={"state":"disconnected","peer":"","ns":0,"nr":0}
         self.psk_rx=""; self._decoding=False; self.dt_median=None
         self.version_commit=self._read_commit(); self.bound_ports=[]
-        self.spec_row=[0.02]*96
+        self.spec_row=[0.02]*96; self.spec_rows=[]; self.spec_at=0
         self.peers=Peers(self); self.worked_list=WorkedList(self)
         self.pskreporter=PskReporter(self)
         self.activity.append(f"PSK Reporter spotting {'ON' if self.pskreporter.enabled() else 'OFF'} "
@@ -1534,7 +1576,9 @@ class Engine:
                         try: r=audio_row(device=self.audio_in)
                         except TypeError: r=audio_row()
                     finally: _capture_lock.release()
-                self.spec_row=r or [0.02]*96  # flat: no fake signals
+                if r:  # keep last real row; never blank between captures
+                    self.spec_row=r; self.spec_at=time.time()
+                    self.spec_rows=(self.spec_rows+[r])[-60:]
                 if time.time()-last_poll>2:
                     last_poll=time.time()
                     if not self.radio.demo:
@@ -1578,6 +1622,12 @@ class Engine:
                     wav,boundary,start_err=capture_wav_aligned(
                         self.radio.mode,self.audio_in,
                         offset=float(self.settings.get("capture_offset_s",0) or 0))
+                    try:  # waterfall from same capture (lock starves separate arecord)
+                        rows=spectrum_rows_from_wav(wav)
+                        if rows:
+                            self.spec_rows=(self.spec_rows+rows)[-60:]
+                            self.spec_row=rows[-1]; self.spec_at=time.time()
+                    except Exception as ex: self.note(f"waterfall spectrum failed: {ex}")
                     lines=jt9_decode_wav(wav,self.radio.mode)
                     self.add_decodes(lines)
                     try: self.pskreporter.add_decodes(lines,self.radio.mode,self.radio.freq,boundary)
@@ -1941,7 +1991,7 @@ def make_handler(engine):
                     except Exception: pass
                 return self._send(200,{"points":pts,"home":grid_to_latlon(engine.settings.get("grid","EM69"))})
             if u.path=="/api/state": return self._send(200, engine.state())
-            if u.path=="/api/spec": return self._send(200, {"row":engine.spec_row,"df":engine.df})
+            if u.path=="/api/spec": return self._send(200, {"row":engine.spec_row,"rows":engine.spec_rows[-60:],"df":engine.df,"at":engine.spec_at})
             if u.path=="/log.adi": return self._send(200, engine.adif(0), "text/plain")
             if u.path=="/archive.adi": return self._send(200, engine.adif(), "text/plain")
             if u.path=="/api/log":
@@ -2419,8 +2469,13 @@ function pick(el){let m=el.textContent.match(/\b([A-Z0-9]{1,2}\d[A-Z0-9/]{1,})\b
  document.querySelectorAll('#list div').forEach(d=>d.style.background='');el.style.background='#2a6a9a'}
 async function drawSpec(){let r=await (await fetch('/api/spec')).json();let c=$('wf'),x=c.getContext('2d');
  x.fillStyle='#081018';x.fillRect(0,0,c.width,c.height);
- r.row.forEach((v,i)=>{let w=c.width/r.row.length;x.fillStyle=`rgb(0,${Math.floor(40+v*215)},255)`;
-  x.fillRect(i*w,180-v*170,w,180)});
+ let rows=(r.rows&&r.rows.length)?r.rows:[r.row],rh=180/rows.length;
+ rows.forEach((row,j)=>{let w=c.width/row.length;row.forEach((v,i)=>{
+  x.fillStyle=v<0.15?`rgb(0,${Math.floor(v*300)},${Math.floor(40+v*400)})`:
+   v<0.45?`rgb(0,${Math.floor(80+v*300)},255)`:
+   v<0.75?`rgb(${Math.floor((v-0.45)*700)},255,${Math.floor(255-(v-0.45)*700)})`:
+   `rgb(255,${Math.floor(255-(v-0.75)*800)},0)`;
+  x.fillRect(i*w,j*rh,w+1,rh+1)})});
  x.fillStyle='red';x.fillRect(r.df/3000*c.width,0,2,180)}
 $('wf').onclick=e=>{let r=e.target.getBoundingClientRect();cmd('df',{df:Math.round((e.clientX-r.left)/r.width*3000)})};
 async function refresh(){render(await (await fetch('/api/state')).json())}
@@ -2495,6 +2550,13 @@ def selftest():
     assert kiss_decode(kiss_encode(fr))[0]==fr
     assert parse_nmea("$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*6A")["lat"]>48
     assert len(tone_wav(morse="CQ"))>1000
+    # waterfall from capture wav: 1500 Hz tone peaks near bin 48, silence flat
+    import random as _rnd; _r=_rnd.Random(1)
+    _tone=samples_wav([0.5*math.sin(2*math.pi*1500*i/12000)+_r.uniform(-0.02,0.02) for i in range(12000*4)])
+    _rows=spectrum_rows_from_wav(_tone); assert len(_rows)==24 and len(_rows[0])==96
+    _peak=max(range(96),key=lambda i:_rows[-1][i]); assert 45<=_peak<=51,_peak
+    assert _rows[-1][_peak]>0.7 and _rows[-1][5]<0.35,_rows[-1]
+    _sil=spectrum_rows_from_wav(samples_wav([0.0]*48000)); assert max(max(r) for r in _sil)<=0.02
     # fake radios over pty: kenwood + yaesu + civ
     import pty
     def fake(handler):
