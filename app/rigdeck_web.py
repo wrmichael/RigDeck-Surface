@@ -960,17 +960,23 @@ def capture_wav(seconds=13,device="",_started=None,_abort=None):
         delay=0.3
         for attempt in range(5):
             if _started is not None: _started["t"]=time.time()
-            proc=subprocess.Popen(cmd,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
-            deadline=time.time()+seconds+10
-            while proc.poll() is None:
-                if _abort is not None and _abort():
-                    proc.kill(); proc.communicate()
-                    raise CaptureAborted("RX capture aborted: slot is TX")
-                if time.time()>deadline:
-                    proc.kill(); proc.communicate()
-                    raise RuntimeError(f"arecord -D {dev} ({label}) timed out")
-                time.sleep(0.1)
-            out,errb=proc.communicate()
+            # arecord stdout -> temp file, NOT a pipe: a 15s FT8 capture is
+            # ~360KB, the 64KB pipe buffer fills in ~3s, arecord blocks on
+            # write forever and every RX slot died "timed out" (689be9d log:
+            # decodes empty, PSK sent 0) because the poll loop never drained.
+            with tempfile.TemporaryFile() as outf:
+                proc=subprocess.Popen(cmd,stdout=outf,stderr=subprocess.PIPE)
+                deadline=time.time()+seconds+10
+                while proc.poll() is None:
+                    if _abort is not None and _abort():
+                        proc.kill(); proc.communicate()
+                        raise CaptureAborted("RX capture aborted: slot is TX")
+                    if time.time()>deadline:
+                        proc.kill(); proc.communicate()
+                        raise RuntimeError(f"arecord -D {dev} ({label}) timed out")
+                    time.sleep(0.1)
+                errb=proc.communicate()[1] or b""
+                outf.seek(0); out=outf.read()
             if not proc.returncode and out[:4]==b"RIFF": return out
             err=errb.decode(errors="ignore")
             if "busy" not in err.lower() or attempt==4:
@@ -3365,6 +3371,24 @@ def selftest():
         except CaptureAborted: pass
     finally:
         globals()["capture_wav"]=_orig_capture
+    # capture pipe deadlock regression: fake arecord emits a full 15s FT8
+    # WAV (~360KB >> 64KB pipe buffer); capture_wav must return it, not
+    # block arecord on write and die "timed out" every RX slot.
+    import stat as _stat
+    with tempfile.TemporaryDirectory() as _td:
+        _fake=os.path.join(_td,"arecord")
+        with open(_fake,"w") as _f:
+            _f.write("#!/usr/bin/env python3\nimport sys\n"
+                     "if '-l' in sys.argv: print('card 0: CODEC [USB Audio CODEC], device 0: USB Audio'); sys.exit(0)\n"
+                     "sys.stdout.buffer.write(b'RIFF'+b'\\x00'*360000)\n")
+        os.chmod(_fake,0o755)
+        _oldpath=os.environ.get("PATH","")
+        os.environ["PATH"]=_td+os.pathsep+_oldpath
+        try:
+            _cap=capture_wav(15,"plughw:0,0")
+            assert len(_cap)==360004 and _cap[:4]==b"RIFF",len(_cap)
+        finally:
+            os.environ["PATH"]=_oldpath
     # fake radios over pty: kenwood + yaesu + civ
     import pty
     def fake(handler):
