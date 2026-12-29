@@ -120,6 +120,12 @@ route A gives the identical app.
 ```
 python3 app/rigdeck_surface.py --demo        # demo, no radio
 python3 app/rigdeck_surface.py --selftest    # headless smoke test
+python3 app/rigdeck_web.py --selftest        # web/Pi selftest + 24-QSO two-unit sim
+python3 app/sim_test.py --seed 7 --count 100 # two-unit FT8 sim: AC9HP vs a new
+                                             # random DX call every QSO (prefix/
+                                             # suffix forms), CQ<->hunt, virtual
+                                             # audio loopback, both logs/ADIF/
+                                             # worked-before/PSK/WSJT-X UDP checked
 python3 app/rigdeck_surface.py --port /dev/ttyACM0
 python3 app/rigdeck_surface.py --decoder-cmd "your-decoder-command"
 ```

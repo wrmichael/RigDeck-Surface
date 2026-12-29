@@ -1178,19 +1178,32 @@ def decode_tokens(line):
     toks=str(line).split("~")[-1].split()
     while toks and _JT9_ANNOT_RE.match(toks[-1]): toks.pop()
     return toks
-def parse_cq_call(line):
-    """Callsign calling CQ in a jt9 decode line, or None. Token-based:
-    'CQ KD4UWU EL96' -> KD4UWU (old regex took EL96, the grid, as the
-    call); 'CQ DX KD4UWU EL96' / 'CQ POTA KD4UWU' -> KD4UWU."""
+def parse_cq(line):
+    """(call, grid) calling CQ in a jt9 decode line, or (None,'').
+    Token-based: 'CQ KD4UWU EL96' -> KD4UWU/EL96 (old regex took EL96,
+    the grid, as the call); 'CQ DX DL2XYZ/P JO62' -> DL2XYZ/P/JO62;
+    'CQ POTA K1ABC/P' -> K1ABC/P/''. Grid must survive hunt: dropping it
+    logged every hunted QSO with a blank grid (two-unit sim)."""
     toks=decode_tokens(line)
-    if not toks or toks[0]!="CQ": return None
+    if not toks or toks[0]!="CQ": return None,""
     rest=[t.strip("<>") for t in toks[1:]]
-    if not rest: return None
-    if len(rest)>=2 and _GRID_RE.match(rest[-1]): rest=rest[:-1]
-    if not rest: return None
+    if not rest: return None,""
+    grid=""
+    if len(rest)>=2 and _GRID_RE.match(rest[-1]) and rest[-1] not in ("RR73","RRR"):
+        grid=rest[-1]; rest=rest[:-1]
+    if not rest: return None,""
     call=rest[-1]  # directed token (DX/POTA/...) precedes the call
-    if _GRID_RE.match(call) or not re.search(r"\d",call): return None
-    return call
+    if _GRID_RE.match(call) or not re.search(r"\d",call): return None,""
+    return call,grid
+def parse_cq_call(line):
+    return parse_cq(line)[0]
+def base_call(call):
+    """Base callsign of a compound call: DL2XYZ/P, F/DL2XYZ, PJ4/K1ABC,
+    AC9HP/7 -> DL2XYZ/DL2XYZ/K1ABC/AC9HP. Own-call checks must use this:
+    AC9HP must not hunt/reply to AC9HP/7 (its own other RigDeck)."""
+    parts=[x for x in str(call or "").upper().strip("<>").split("/") if x]
+    cand=[x for x in parts if re.search(r"\d",x) and re.search(r"[A-Z]",x)]
+    return max(cand,key=len) if cand else (parts[0] if parts else "")
 def dt_median(lines):
     dts=[]
     for l in lines:
@@ -1365,9 +1378,10 @@ def _wsjtx_time(dt):
     return struct.pack(">qIB",day+2440588,ms-day*86400000,1)
 def wsjtx_heartbeat(version=VERSION):
     return _wsjtx_msg(0,struct.pack(">I",3)+_wsjtx_str(version)+_wsjtx_str(""))
-def wsjtx_qso_logged(call,grid,freq_hz,mode,rst_s,rst_r,comment,name,when,operator,my_call,my_grid):
+def wsjtx_qso_logged(call,grid,freq_hz,mode,rst_s,rst_r,comment,name,when,operator,my_call,my_grid,when_off=None):
     # type 5 fields in RigDeck/WSJT-X order; TX power/exchange/propagation blank
-    f=_wsjtx_time(when)+_wsjtx_str(call)+_wsjtx_str(grid)+struct.pack(">Q",int(freq_hz))
+    # first QDateTime is time OFF, the later one time ON (QSO start)
+    f=_wsjtx_time(when_off or when)+_wsjtx_str(call)+_wsjtx_str(grid)+struct.pack(">Q",int(freq_hz))
     f+=_wsjtx_str(mode)+_wsjtx_str(rst_s)+_wsjtx_str(rst_r)+_wsjtx_str("")
     f+=_wsjtx_str(comment)+_wsjtx_str(name)+_wsjtx_time(when)+_wsjtx_str(operator)
     f+=_wsjtx_str(my_call)+_wsjtx_str(my_grid)+_wsjtx_str("")+_wsjtx_str("")+_wsjtx_str("")
@@ -1764,7 +1778,7 @@ class PskReporter:
                 d=parse_ft_decode(line)
                 if not d: continue
                 call,loc=ft_sender(d["message"])
-                if not call or call==mycall: continue
+                if not call or base_call(call)==base_call(mycall): continue  # own /P etc too
                 freq=int(base_freq)+d["df"]; band=band_for_freq(freq)
                 key=(call,band,mode)
                 if now-self.last_reported.get(key,0)<300: continue  # once/5min
@@ -2446,15 +2460,18 @@ class Engine:
                 self.note(f"{self.auto} not TX: TX disabled (Enable TX)",operate=True)
             return
         with self._auto_lock:
+            if self.qso and self.qso.get("stage")=="sent_73":
+                self.qso=None  # final 73 was last TX slot; fall through
             if self.qso:
                 self.advance_qso(lines); return
             if self.auto=="autocq":
                 self.start_qso(None)
             elif self.auto=="autohunt":
                 for l in lines:
-                    _call=parse_cq_call(l)
-                    if _call and _call!=self.settings.get("call") and not self.worked(_call,self.band):
-                        self.start_qso(_call); break
+                    _call,_grid=parse_cq(l)
+                    if _call and base_call(_call)!=base_call(self.settings.get("call")) \
+                            and not self.worked(_call,self.band):
+                        self.start_qso(_call,_grid); break
     def _next_tx_slot(self,period,now=None):
         """Next allowable TX slot boundary. FT8/FT4 alternate: never TX in
         the slot right after a TX slot (Wayne: switches to TX too soon
@@ -2513,15 +2530,19 @@ class Engine:
             except Exception as e:
                 self.note(f"TX encode FAILED: {e}",operate=True); self.last_tx=f"TX encode FAILED: {e}"
         threading.Thread(target=tx,daemon=True).start()
-    def start_qso(self,call):
+    def start_qso(self,call,grid=""):
         # stage tracks the exchange on THIS station: cq/hunt -> sent_report
-        # or sent_rreport -> sent_rr73. Logging requires got_report plus a
-        # closing RR73/73 after that (see advance_qso): a station merely
-        # heard (decode / PSK Reporter spot / RR73 to another AC9HP RigDeck)
-        # must never create a logbook QSO.
+        # or sent_rreport -> sent_rr73 -> sent_73. Logging requires
+        # got_report plus a closing RR73/73 after that (see advance_qso):
+        # a station merely heard (decode / PSK Reporter spot / RR73 to
+        # another AC9HP RigDeck) must never create a logbook QSO.
+        # Band/freq/mode/df/start are snapshotted: changing mode/band
+        # mid-QSO (USB button) must not log the QSO as USB/wrong band.
         _op=self.radio.mode if self.radio.mode in ("FT8","FT4","FT-CW") else "FT8"
         self.qso={"call":call or "","step":0,"rst_s":"-10","rst_r":"-12","repeats":0,"mode":_op,"started_at":time.time(),
-                  "stage":"hunt" if call else "cq","got_report":False,"grid":"",
+                  "stage":"hunt" if call else "cq","got_report":False,"grid":(grid or "").upper(),
+                  "band":self.band,"freq":int(self.radio.freq),"df":int(self.df),
+                  "logged":False,"last_rx":"",
                   "msg":(f"CQ {self.settings.get('directed_cq','')} {self.settings['call']} {self.settings['grid']}".replace("  "," ")
                          if not call else f"{call} {self.settings['call']} {self.settings['grid']}")}
         msg=self.qso["msg"]
@@ -2530,61 +2551,106 @@ class Engine:
         if self.tx_enabled: self._tx_msg(msg)
         else: self.note("TX not sent: TX disabled (Enable TX)",operate=True)
     def advance_qso(self,lines=None):
-        # Real replies only. Repeat current msg up to 4 cycles, then timeout
-        # (Auto CQ then restarts). A QSO is logged ONLY after a completed
-        # exchange on this station: partner's report received (got_report)
-        # and our RR73/R-report sent, then partner's RR73/73. A closing
-        # RR73/73 heard with no prior exchange (e.g. N8IE closing with
-        # another AC9HP RigDeck, or a station only heard / PSK-Reported)
+        # Real replies only. Repeat current msg up to 4 no-progress cycles,
+        # then timeout (Auto CQ then restarts). A QSO is logged ONLY after
+        # a completed exchange on this station: partner's report received
+        # (got_report) and our RR73/R-report sent, then partner's RR73/73.
+        # A closing RR73/73 heard with no prior exchange (e.g. N8IE closing
+        # with another AC9HP RigDeck, or a station only heard / PSK-Reported)
         # is noted and ignored -- never logged, never adopted as partner.
+        # On RR73/RRR we log AND send the final 73 (two-unit sim: without
+        # it the other RigDeck repeats RR73, times out, and never logs).
+        # rst_s freezes once our report is sent: the SNR of the closing
+        # 73 must not overwrite the report actually transmitted.
         if not self.qso: return
+        if self.qso.get("stage")=="sent_73":
+            self.qso=None; return  # final 73 already TXed; QSO logged
         me=self.settings.get("call",""); partner=self.qso.get("call","")
         stage=self.qso.get("stage","cq" if not partner else "hunt")
         completable=bool(self.qso.get("got_report")) and stage in ("sent_rr73","sent_rreport")
         reply=None; reply_snr=None
         for l in (lines or []):
             toks=decode_tokens(l)
-            if len(toks)>=2 and toks[0].strip("<>")==me:
-                if partner and toks[1].strip("<>")!=partner: continue
-                rest=toks[2] if len(toks)>2 else ""
-                if rest in ("RR73","73","RRR") and not completable:
-                    self.note(f"Heard {toks[1].strip('<>')} {rest} with no completed "
-                              f"exchange on this station -- not logged",operate=True)
-                    continue  # keep scanning: a real caller may also be here
-                reply=toks
-                m=re.match(r"\d{6}\s+([+-]?\d+)\s",str(l).strip())
-                reply_snr=m.group(1) if m else None
-                break
+            if len(toks)<2 or toks[0].strip("<>")!=me: continue
+            caller=toks[1].strip("<>")
+            if caller in ("...","") or base_call(caller)==base_call(me): continue
+            if partner and caller!=partner: continue
+            rest=toks[2] if len(toks)>2 else ""
+            if rest in ("RR73","73","RRR") and not completable:
+                self.note(f"Heard {caller} {rest} with no completed "
+                          f"exchange on this station -- not logged",operate=True)
+                continue  # keep scanning: a real caller may also be here
+            if stage=="cq" and self.worked(caller,self.qso.get("band") or self.band):
+                # Note it, still answer: caller may need the confirmation.
+                # (Auto hunt is where worked-before selects: it skips dupes.)
+                self.note(f"Dupe caller {caller} on {self.qso.get('band') or self.band} "
+                          f"-- already worked, answering anyway",operate=True)
+            reply=toks
+            m=re.match(r"\d{6}\s+([+-]?\d+)\s",str(l).strip())
+            reply_snr=m.group(1) if m else None
+            break
         if reply:
             partner=reply[1].strip("<>"); self.qso["call"]=partner
             rest=reply[2] if len(reply)>2 else ""
-            if reply_snr: self.qso["rst_s"]=f"{int(reply_snr):+03d}"
             self.note(f"RX reply from {partner}: {' '.join(reply)}",operate=True)
             if rest in ("RR73","73","RRR"):
                 # completable checked above: got_report + RR73/R-report sent
-                self.log_qso(partner,self.band,self.radio.mode,self.radio.freq,
-                             self.qso["rst_s"],self.qso["rst_r"],self.qso.get("grid",""))
-                self.note(f"LOGGED {partner}",operate=True); self.qso=None; return
-            if re.match(r"R?[+-]\d\d$",rest or ""):
+                if not self.qso.get("logged"):
+                    self.qso["logged"]=True
+                    self.log_qso(partner,self.qso.get("band") or self.band,
+                                 self.qso.get("mode") or self.radio.mode,
+                                 self.qso.get("freq") or self.radio.freq,
+                                 self.qso["rst_s"],self.qso["rst_r"],
+                                 self.qso.get("grid",""),
+                                 when=self.qso.get("started_at"),df=self.qso.get("df"))
+                    self.note(f"LOGGED {partner}",operate=True)
+                if rest in ("RR73","RRR") and self.tx_enabled:
+                    msg=f"{partner} {me} 73"
+                    self.qso.update(stage="sent_73",msg=msg,repeats=0,last_rx=rest)
+                    self._tx_msg(msg)
+                else:
+                    self.qso=None
+                return
+            is_report=bool(re.match(r"R?[+-]\d\d$",rest or ""))
+            is_grid=bool(re.match(r"^[A-R]{2}\d\d([A-X]{2})?$",rest or "")) and rest not in ("RR73","RRR")
+            if is_report:
                 self.qso["rst_r"]=rest.lstrip("R"); self.qso["got_report"]=True
-                if stage=="hunt":
-                    msg=f"{partner} {me} R{self.qso['rst_s']}"
-                    self.qso["stage"]="sent_rreport"
-                else:
-                    msg=f"{partner} {me} RR73"
-                    self.qso["stage"]="sent_rr73"
-            elif re.match(r"^[A-R]{2}\d\d$",rest or "") and rest not in ("RR73","RRR"):
+            if is_grid and not self.qso.get("grid"):
                 self.qso["grid"]=rest
-                if stage in ("cq","hunt"):
-                    msg=f"{partner} {me} {self.qso['rst_s']}"
-                    self.qso["stage"]="sent_report"
-                else:
-                    msg=self.qso["msg"]  # partner repeating grid: repeat ours
+            # Next stage / message. Only a stage change is progress: a
+            # partner repeating grid/report (missed our TX) repeats our
+            # current message and counts toward timeout -- resetting the
+            # repeat counter on every repeat looped forever (sim).
+            if is_grid and stage in ("cq","hunt"):
+                new_stage="sent_report"
+                if reply_snr: self.qso["rst_s"]=f"{int(reply_snr):+03d}"
+                msg=f"{partner} {me} {self.qso['rst_s']}"
+            elif is_report and stage in ("cq","hunt"):
+                # Direct report (caller skipped grid) or hunt report:
+                # roger it with OUR report -- RR73 here would log a
+                # report that was never sent.
+                new_stage="sent_rreport"
+                if reply_snr: self.qso["rst_s"]=f"{int(reply_snr):+03d}"
+                msg=f"{partner} {me} R{self.qso['rst_s']}"
+            elif is_report and stage=="sent_report":
+                new_stage="sent_rr73"; msg=f"{partner} {me} RR73"
+            elif not is_report and not is_grid and stage in ("cq","hunt"):
+                new_stage="sent_report"
+                if reply_snr: self.qso["rst_s"]=f"{int(reply_snr):+03d}"
+                msg=f"{partner} {me} {self.qso['rst_s']}"
             else:
-                msg=self.qso["msg"] if stage not in ("cq","hunt") else \
-                    f"{partner} {me} {self.qso['rst_s']}"
-                if stage in ("cq","hunt"): self.qso["stage"]="sent_report"
-            self.qso["msg"]=msg; self.qso["repeats"]=0; self.qso["step"]+=1
+                new_stage=stage; msg=self.qso["msg"]  # repeat: no progress
+            self.qso["last_rx"]=rest
+            if new_stage==stage:
+                self.qso["repeats"]=self.qso.get("repeats",0)+1
+                if self.qso["repeats"]>=4:
+                    self.note(f"QSO timeout: no progress with {partner} "
+                              f"(last RX {rest or '?'})",operate=True)
+                    self.qso=None; return
+                if self.tx_enabled and msg: self._tx_msg(msg)
+                return
+            self.qso["stage"]=new_stage; self.qso["msg"]=msg
+            self.qso["repeats"]=0; self.qso["step"]+=1
             if self.tx_enabled: self._tx_msg(msg)
             return
         self.qso["repeats"]=self.qso.get("repeats",0)+1
@@ -2593,14 +2659,23 @@ class Engine:
             self.qso=None; return
         if self.tx_enabled and self.qso.get("msg"):
             self._tx_msg(self.qso["msg"])
-    def log_qso(self,call,band,mode,freq,rst_s,rst_r,grid,name="",comment=""):
+    def log_qso(self,call,band,mode,freq,rst_s,rst_r,grid,name="",comment="",when=None,df=None):
+        # when = QSO start (epoch or datetime): ADIF QSO_DATE/TIME_ON is
+        # time ON, not the closing-73 time Log.add stamps by default.
         self.log.add(call,band,mode,freq,rst_s,rst_r,grid,comment or "RigDeck Web")
         rid=self.log.db.execute("SELECT MAX(id) FROM qso").fetchone()[0]
         self.log.db.execute("UPDATE qso SET name=?,operator=?,my_sig_info=? WHERE id=?",
             (name,self.settings.get("operator",""),self.settings.get("my_sig_info",""),rid))
+        when_dt=None
+        if when:
+            when_dt=(datetime.datetime.fromtimestamp(when,datetime.timezone.utc)
+                     if isinstance(when,(int,float)) else when)
+            self.log.db.execute("UPDATE qso SET qso_date=?,time_on=? WHERE id=?",
+                (when_dt.strftime("%Y%m%d"),when_dt.strftime("%H%M%S"),rid))
         self.log.db.commit()
-        self.worked_list.add_lines(f"{call.upper()},{band},{mode.upper()},{utcnow():%Y%m%d}")
-        self.send_netlog(call,band,mode,freq,rst_s,rst_r,grid)
+        self.worked_list.add_lines(
+            f"{call.upper()},{band},{mode.upper()},{(when_dt or utcnow()):%Y%m%d}")
+        self.send_netlog(call,band,mode,freq,rst_s,rst_r,grid,df=df)
         return rid
     def adif(self, archived=None):
         q="SELECT call,band,mode,freq_hz,rst_sent,rst_rcvd,grid,qso_date,time_on,comment,name,operator,my_sig_info FROM qso"
@@ -2624,13 +2699,13 @@ class Engine:
                          freq,fields.get("RST_SENT",""),fields.get("RST_RCVD",""),fields.get("GRIDSQUARE",""),
                          fields.get("COMMENT","imported")); n+=1
         return n
-    def send_netlog(self,call,band,mode,freq,rst_s,rst_r,grid):
+    def send_netlog(self,call,band,mode,freq,rst_s,rst_r,grid,df=None):
         proto=self.settings.get("log_proto") or "udp-adif"
         if proto=="none": return "off (file only)"
         host=self.settings.get("log_host")
         if not host: return "not configured"
         port=int(self.settings.get("log_port",2237))
-        rec=self.adif().splitlines()[-2] if self.log.count() else ""
+        rec=self.adif().strip().splitlines()[-1] if self.log.count() else ""
         try:
             if proto=="tcp-adif":
                 with socket.create_connection((host,port),timeout=3) as s:
@@ -2644,11 +2719,12 @@ class Engine:
                     try: when=datetime.datetime.strptime(row[0]+row[1],"%Y%m%d%H%M%S").replace(tzinfo=datetime.timezone.utc)
                     except Exception: pass
                     comment,name,operator=row[2] or "",row[3] or "",row[4] or operator
-                hz=int(freq)+(int(self.df) if str(mode).upper() in ("FT8","FT4") else 0)
+                hz=int(freq)+((int(self.df) if df is None else int(df)) if str(mode).upper() in ("FT8","FT4") else 0)
                 pkts=[wsjtx_heartbeat(),
                       wsjtx_qso_logged(call.upper(),grid,hz,str(mode).upper(),rst_s,rst_r,
                                        comment,name,when,operator,
-                                       self.settings.get("call",""),self.settings.get("grid","")),
+                                       self.settings.get("call",""),self.settings.get("grid",""),
+                                       when_off=utcnow()),
                       wsjtx_logged_adif(rec)]
                 with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as s:
                     for pkt in pkts: s.sendto(pkt,(host,port))
@@ -2697,7 +2773,8 @@ class Engine:
                 "hunt":f"Answering {partner} — sent grid, waiting for report",
                 "sent_report":f"Sent report {q.get('rst_s','')} — waiting for R-report",
                 "sent_rreport":f"Sent R{q.get('rst_s','')} — waiting for RR73",
-                "sent_rr73":"Sent RR73 — waiting for 73"}
+                "sent_rr73":"Sent RR73 — waiting for 73",
+                "sent_73":"Sent 73 — QSO logged"}
         return {**base,"active":True,"partner":partner,"stage":stage,
                 "headline":(f"QSO: {partner}" if partner else "CALLING CQ")
                            +(f" {q['grid']}" if q.get("grid") else ""),
@@ -2734,6 +2811,7 @@ class Engine:
 UPDATE_FILES = [  # repo path -> local path relative to app dir's parent layout on Pi (/opt/rigdeck)
  ("app/rigdeck_surface.py","rigdeck_surface.py"),
  ("app/rigdeck_web.py","rigdeck_web.py"),
+ ("app/sim_test.py","sim_test.py"),
  ("image/pi/firstboot.sh","firstboot.sh"),
  ("image/pi/rigdeck-gui.sh","rigdeck-gui.sh"),
  ("image/pi/rigdeck-wifi-setup.py","rigdeck-wifi-setup.py"),
@@ -3043,7 +3121,7 @@ def make_handler(engine):
                 elif action=="cq":
                     e.tx_enabled=True; e.start_qso(None)
                 elif action=="work":
-                    e.tx_enabled=True; e.start_qso(b.get("call",""))
+                    e.tx_enabled=True; e.start_qso(b.get("call",""),b.get("grid",""))
                 elif action=="clear": e.decodes=[]; e.output=[]  # diagnostics kept in Logs
                 elif action=="tune":
                     e.tx_enabled=True
@@ -3052,7 +3130,10 @@ def make_handler(engine):
                     e.note("Tune started 5s",operate=True)
                 elif action=="log_current":
                     if e.qso and e.qso.get("call"):
-                        e.log_qso(e.qso["call"],e.band,r.mode,r.freq,e.qso["rst_s"],e.qso["rst_r"],"")
+                        e.log_qso(e.qso["call"],e.qso.get("band") or e.band,
+                                  e.qso.get("mode") or r.mode,e.qso.get("freq") or r.freq,
+                                  e.qso["rst_s"],e.qso["rst_r"],e.qso.get("grid",""),
+                                  when=e.qso.get("started_at"),df=e.qso.get("df"))
                         e.note(f"LOGGED {e.qso['call']}",operate=True); e.qso=None
                 elif action=="decode_now": e.decode_cycle()
                 else: return {"ok":False,"error":f"unknown action {action}"}
@@ -3711,6 +3792,268 @@ refresh();setInterval(refresh,1000);setInterval(drawSpec,300);
 document.addEventListener('click',()=>post('/api/cmd',{action:'present'}));
 </script></body></html>"""
 
+# ---------------- two-unit FT8 simulation (dev harness) ----------------
+# Wayne: "setup two units with one randomly changing calls, different
+# countries/suffixes/prefixes, make sure logging is accurate".
+# Unit A is AC9HP/EM69. Unit B is a new random DX station every QSO
+# (prefix/suffix forms: DL2XYZ/P, F/DL2XYZ, PJ4/K1ABC, VK2ABC/MM,
+# AC9HP-style /7, hashed <...> decodes, directed CQ, ? a1 annotations).
+# Roles alternate Auto CQ <-> Auto hunt. TX messages cross a virtual
+# audio loopback: sampled messages are rendered to a real GFSK wav
+# (duration/envelope/spectrum checked, no gaps/pauses), every message
+# becomes a jt9-style decode line for the other unit next slot, and no
+# unit may TX in consecutive slots. Both logs, ADIF, worked-before,
+# banner, PSK Reporter queue and WSJT-X UDP packets are verified.
+# Run long: python3 app/sim_test.py --seed 1 --count 100
+_SIM_DX=[("JA1","PM"),("JA7","QM"),("DL2","JO"),("DJ9","JN"),("G4","IO"),
+ ("M0","IO"),("F5","JN"),("EA7","IM"),("I2","JN"),("PA3","JO"),("ON4","JO"),
+ ("SM6","JO"),("OH8","KP"),("LA5","JO"),("OZ1","JO"),("SP9","JO"),
+ ("OK2","JN"),("HA8","KN"),("YO9","KN"),("LZ2","KN"),("SV1","KM"),
+ ("4X1","KM"),("TA2","KM"),("UA9","MO"),("UR5","KO"),("VE3","FN"),
+ ("VE7","CN"),("XE1","EK"),("PY2","GG"),("LU7","GF"),("CE3","FF"),
+ ("VK2","QF"),("VK6","OF"),("ZL1","RF"),("HS1","OK"),("YB1","OI"),
+ ("VU2","MK"),("ZS6","KG"),("A71","LL"),("9K2","LL"),("TF3","HP"),
+ ("EI9","IO"),("GM4","IO"),("CT1","IN"),("S51","JN"),("9A1","JN"),
+ ("E73","JN"),("YU1","KN"),("Z35","KN"),("3D2","RH"),("FK8","RG"),
+ ("KH6","BL"),("KL7","BP"),("KP4","FK"),("PJ4","FK"),("FG5","FK"),
+ ("OX3","GP"),("JW1","JQ"),("VK9","QF"),("ZL7","RF"),("T32","BJ")]
+_SIM_BANDS=[("40m",7074000),("20m",14074000),("15m",21074000),
+            ("10m",28074000),("30m",10136000),("17m",18100000),("80m",3573000)]
+def _sim_dx_call(rng,used):
+    for _ in range(200):
+        pre,field=rng.choice(_SIM_DX)
+        suf="".join(rng.choice("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+                    for _ in range(rng.choice((2,3,3))))
+        base=pre+suf; form=rng.random()
+        if form<0.45: call=base
+        elif form<0.65: call=base+"/"+rng.choice(("P","M","MM","AM","QRP","LH","A"))
+        elif form<0.80: call=rng.choice(("F","PJ4","KH6","EA8","CT9","TF","OX",
+                                         "JW","SV9","9H","ZB2","TK","DL","G"))+"/"+base
+        elif form<0.90: call=base+"/"+str(rng.randrange(10))
+        else: call=base
+        if call not in used and base_call(call)!="AC9HP":
+            used.add(call)
+            grid=field+str(rng.randrange(10))+str(rng.randrange(10))
+            return call,grid
+    raise AssertionError("sim: could not mint a unique DX call")
+def sim_two_units(seed=20261229,count=24,verbose=False):
+    rng=random.Random(seed); tmp=tempfile.mkdtemp(prefix="rigdeck-sim-")
+    # No background threads in sim: worker decode/auto_tick, waterfall
+    # arecord, peer broadcast and PSK flush would race the slot driver.
+    _saved_threads=(Engine._worker,Engine._waterfall_thread,Engine._wl_worker,
+                    PskReporter.run,Peers.run)
+    Engine._worker=lambda self: None
+    Engine._waterfall_thread=lambda self: None
+    Engine._wl_worker=lambda self: None
+    PskReporter.run=lambda self: None
+    Peers.run=lambda self: None
+    stats={"qsos":0,"tx":0,"audio_checked":0,"calls":[]}
+    try:
+        def unit(name,call,grid):
+            d=os.path.join(tmp,name); os.makedirs(d)
+            class A: pass
+            a=A(); a.log=os.path.join(d,"log.db"); a.settings=os.path.join(d,"s.json")
+            a.call=call; a.grid=grid; a.port=None; a.demo=True; a.decoder_cmd=None
+            e=Engine(a); e.sent=[]
+            e._tx_msg=lambda msg,mode=None: e.sent.append(msg)
+            e.settings.update({"call":call,"grid":grid,"watchdog_min":0,
+                               "log_proto":"none","pskreporter":1})
+            e.tx_enabled=True; e.radio.mode="FT8"
+            return e
+        A=unit("a","AC9HP","EM69"); B=unit("b","DL2XYZ","JO62")
+        def line(msg,snr,df,annot=""):
+            return f"000000 {snr:+d} 0.1 {df} ~  {msg}{annot}"
+        def audio_check(msg,df):
+            # Virtual audio loopback sample: real GFSK wav from sync tones
+            # seeded by the message; constant envelope, no pauses/gaps.
+            h=hashlib.sha256(msg.encode()).digest()
+            tones=[3,1,4,0,6,5,2]+[h[i%32]%8 for i in range(65)]+[3,1,4,0,6,5,2]
+            wav=ft8_wav(tones,df,"FT8",rate=12000)
+            assert abs(wav_seconds(wav)-12.64)<0.05,(msg,wav_seconds(wav))
+            _rate,s=wav_samples(wav); win=_rate//4
+            rms=[math.sqrt(sum(x*x for x in s[i:i+win])/win)
+                 for i in range(0,len(s)-win,win)]
+            assert min(rms)>0.35*max(rms),(msg,min(rms),max(rms))  # no gaps
+            row=spectrum_row_from_samples([x*32768 for x in s[len(s)//2:len(s)//2+2048]])
+            peak=max(range(256),key=lambda i:row[i])*3000/256
+            assert abs(peak-df)<250,(msg,df,peak)
+            stats["audio_checked"]+=1
+        used=set()
+        for qi in range(count):
+            dx,grid=_sim_dx_call(rng,used); stats["calls"].append(dx)
+            band,freq=_SIM_BANDS[qi%len(_SIM_BANDS)]
+            df=rng.randrange(600,2401,10)
+            # B is a brand-new station: fresh log/worked list, new call.
+            B.settings.update({"call":dx,"grid":grid})
+            B.log.db.execute("DELETE FROM qso"); B.log.db.commit()
+            B.worked_list.entries={}; B.worked_list._cb=set()
+            B.worked_list._reset(B.worked_list.epoch+1)
+            for e in (A,B):
+                e.band=band; e.radio.freq=freq; e.radio.mode="FT8"; e.df=df
+                e.qso=None; e.auto="manual"; e.tx_enabled=True; e.sent.clear()
+            cq_unit,hunt_unit=(A,B) if qi%2==0 else (B,A)
+            a_log0=A.log.count()
+            # PSK Reporter: each unit spots the other's CQ (sender+grid)
+            cq_call=cq_unit.settings["call"]; cq_grid=cq_unit.settings["grid"]
+            directed=rng.choice(("","DX ","POTA ","NA ","TEST "))
+            cq_msg=f"CQ {directed}{cq_call} {cq_grid}"
+            assert parse_cq(line(cq_msg,-10,df))==(cq_call,cq_grid),cq_msg
+            assert ft_sender(cq_msg)==(cq_call,cq_grid),cq_msg
+            hunt_unit.pskreporter.add_decodes(
+                [line(cq_msg,-9,df)],"FT8",freq,1700000000+qi*900)
+            _spot=hunt_unit.pskreporter.queue.get((cq_call,band,"FT8"))
+            assert _spot and _spot["locator"]==cq_grid and _spot["freq"]==freq+df,_spot
+            cq_unit.set_auto("autocq"); hunt_unit.set_auto("autohunt")
+            assert cq_unit.sent and cq_unit.sent[-1].startswith("CQ "),cq_unit.sent
+            # Slot driver: TX msg -> decode line for the other unit.
+            # Compound calls sometimes arrive hashed <CALL>; jt9
+            # annotations sometimes trail. Neither may break the QSO.
+            hashed=("/" in dx and rng.random()<0.5)
+            def wire(msg):
+                if hashed:
+                    msg=msg.replace(dx,f"<{dx}>")
+                return msg
+            sender,receiver=cq_unit,hunt_unit
+            last_tx_slot={id(A):-9,id(B):-9}; slot=0; seen=[]
+            while slot<14:
+                assert sender.sent,f"sim QSO {qi} {dx}: {sender.settings['call']} sent nothing slot {slot} seen={seen}"
+                msg=sender.sent.pop(0); seen.append(msg); stats["tx"]+=1
+                assert slot-last_tx_slot[id(sender)]>=2,("consecutive TX slots",qi,dx,seen)
+                last_tx_slot[id(sender)]=slot
+                if qi%3==0 and slot==0: audio_check(msg,df)
+                snr=rng.randrange(-20,11)
+                annot=" ? a1" if rng.random()<0.25 else ""
+                receiver.auto_step([line(wire(msg),snr,df,annot)])
+                if receiver.qso and receiver.qso.get("stage")=="sent_73":
+                    pass  # final 73 still to cross
+                if A.log.count()>a_log0 and B.log.count()>=1 and \
+                        not A.sent and not B.sent:
+                    break
+                if receiver.sent:
+                    sender,receiver=receiver,sender
+                elif sender.sent:
+                    pass  # repeat TX next slot (no reply heard)
+                else:
+                    # Neither TXed: feed an empty RX slot to both so
+                    # repeats/timeouts/sent_73 clearing can progress.
+                    sender.auto_step([]); receiver.auto_step([])
+                    if receiver.sent: sender,receiver=receiver,sender
+                slot+=1
+            assert A.log.count()==a_log0+1,(qi,dx,band,seen,A.log.rows()[-2:],A.qso,B.qso)
+            assert B.log.count()==1,(qi,dx,band,seen,B.log.rows(),A.qso,B.qso)
+            # Logging accuracy, both ends: call/grid/band/mode/freq and
+            # RSTs exactly as exchanged on the wire.
+            arow=A.log.rows()[-1]; brow=B.log.rows()[-1]
+            assert arow[0]==dx and arow[1]==band and arow[2]=="FT8" and arow[3]==freq,arow
+            assert arow[6]==grid,(qi,dx,arow,seen)  # hunt grid must survive
+            assert brow[0]=="AC9HP" and brow[1]==band and brow[6]=="EM69",brow
+            sent_reports=[m for m in seen if re.search(r" R?[+-]\d\d$",m)]
+            assert len(sent_reports)>=2,seen
+            for row,me in ((arow,"AC9HP"),(brow,dx)):
+                mine=[m.split()[-1].lstrip("R") for m in sent_reports
+                      if m.split()[1].strip("<>")==me]
+                theirs=[m.split()[-1].lstrip("R") for m in sent_reports
+                        if m.split()[1].strip("<>")!=me]
+                assert mine and row[4]==mine[0],(qi,dx,row,seen)
+                assert theirs and row[5]==theirs[-1],(qi,dx,row,seen)
+            adif=A.adif().strip().splitlines()[-1]
+            for frag in (f"<CALL:{len(dx)}>{dx}",f"<GRIDSQUARE:{len(grid)}>{grid}",
+                         f"<BAND:{len(band)}>{band}","<MODE:3>FT8",
+                         f"<RST_SENT:{len(arow[4])}>{arow[4]}",
+                         f"<RST_RCVD:{len(arow[5])}>{arow[5]}"):
+                assert frag in adif,(qi,dx,frag,adif)
+            assert A.worked(dx,band) and B.worked("AC9HP",band)
+            # Banner names the partner (checked on a fresh hunt below);
+            # dupe: A must not hunt the same DX again on this band.
+            A.set_auto("manual"); B.set_auto("manual")
+            A.qso=None; B.qso=None; A.sent.clear(); B.sent.clear()
+            A.set_auto("autohunt")
+            A.auto_step([line(f"CQ {dx} {grid}",-10,df)])
+            assert A.qso is None,("dupe hunted",qi,dx,A.qso)
+            A.set_auto("manual")
+            stats["qsos"]+=1
+            if verbose: print(f"sim {qi}: {dx} {grid} {band} df{df} "
+                              f"{'A-CQ' if cq_unit is A else 'B-CQ'} {seen}")
+        # ---- fault injection ----
+        def fresh(e,call="AC9HP",grid="EM69"):
+            e.settings.update({"call":call,"grid":grid,"log_proto":"none"})
+            e.band="20m"; e.radio.freq=14074000; e.radio.mode="FT8"; e.df=1500
+            e.qso=None; e.auto="manual"; e.tx_enabled=True; e.sent.clear()
+            return e
+        # Heard-only / premature closing never logs; own call never hunted
+        fresh(A); n0=A.log.count(); A.set_auto("autocq")
+        A.auto_step([line("AC9HP N8IE RR73",-10,1500)])
+        A.auto_step([line("CQ AC9HP/7 EM69",-10,1500)])
+        assert A.log.count()==n0 and A.qso and not A.qso["call"],A.qso
+        A.set_auto("autohunt"); A.auto_step([line("CQ AC9HP/7 DN70",-10,1500)])
+        assert A.qso is None,"hunted own AC9HP/7"
+        # Partner repeating grid: repeats count, timeout, no infinite loop
+        fresh(A); A.set_auto("autocq")
+        for _ in range(8):
+            if A.qso: A.auto_step([line("AC9HP JA1ABC PM95",-8,1500)])
+        assert A.log.count()==n0
+        # Direct report to CQ: R-report sent (not RR73), then log on RR73+73
+        fresh(A); A.set_auto("autocq")
+        A.auto_step([line("AC9HP DL2XYZ -09",-11,1500)])
+        assert A.sent[-1]=="DL2XYZ AC9HP R-11",A.sent
+        A.auto_step([line("AC9HP DL2XYZ RR73",-5,1500)])
+        assert A.sent[-1]=="DL2XYZ AC9HP 73" and A.log.count()==n0+1,A.sent
+        _r=A.log.rows()[-1]; assert _r[4]=="-11" and _r[5]=="-09",_r
+        A.auto_step([])  # sent_73 clears; Auto CQ starts a fresh CQ
+        assert A.qso and A.qso['stage']=='cq' and not A.qso['call'],A.qso
+        # Timeout: hunt partner never replies -> 4 cycles -> clear
+        fresh(A); A.set_auto("autohunt")
+        A.auto_step([line("CQ F/DL2XYZ JN18",-10,1500)])
+        assert A.qso and A.qso["grid"]=="JN18"
+        _qs=A.qso_status()
+        assert _qs["headline"]=="QSO: F/DL2XYZ JN18" and _qs["next_tx"],_qs
+        for _ in range(6):
+            if A.qso: A.auto_step([])
+        assert A.qso is None and A.log.count()==n0+1
+        # WSJT-X UDP: heartbeat/QSO Logged/Logged ADIF, compound call+grid
+        fresh(A); A.settings.update({"log_proto":"udp-wsjtx",
+                                    "log_host":"127.0.0.1","log_port":2237})
+        _pkts=[]
+        class _FakeSock:
+            def __enter__(self): return self
+            def __exit__(self,*a): pass
+            def sendto(self,data,addr): _pkts.append((data,addr))
+        class _FakeSocketMod:
+            AF_INET=socket.AF_INET; SOCK_DGRAM=socket.SOCK_DGRAM
+            SOCK_STREAM=socket.SOCK_STREAM; SOL_SOCKET=socket.SOL_SOCKET
+            SO_REUSEADDR=socket.SO_REUSEADDR
+            @staticmethod
+            def socket(*a,**k): return _FakeSock()
+        _real_socket=globals()["socket"]; globals()["socket"]=_FakeSocketMod
+        try:
+            A.log_qso("PJ4/K1ABC","20m","FT8",14074000,"-07","-12","FK52",df=830)
+        finally:
+            globals()["socket"]=_real_socket
+        assert [struct.unpack(">I",d[8:12])[0] for d,_ in _pkts]==[0,5,12],_pkts
+        assert all(d[:4]==struct.pack(">I",0xADBCCBDA) for d,_ in _pkts)
+        _joined=b"".join(d for d,_ in _pkts)
+        for frag in (b"PJ4/K1ABC",b"FK52",b"FT8",b"-07",b"-12",b"AC9HP",b"EM69"):
+            assert frag in _joined,frag
+        assert struct.pack(">Q",14074000+830) in _pkts[1][0]  # freq incl df
+        # PSK Reporter packet carries sender/grid/receiver
+        fresh(A); A.pskreporter.queue.clear(); A.pskreporter.last_reported.clear()
+        A.pskreporter.add_decodes([line("CQ VK2ABC/MM QF56",-13,1200)],
+                                  "FT8",14074000,1700001000)
+        _sent=[]; A.pskreporter._send=lambda d: _sent.append(d)
+        assert A.pskreporter.flush(force=True)==1
+        for frag in (b"VK2ABC/MM",b"QF56",b"AC9HP",b"EM69"):
+            assert frag in _sent[0],frag
+        # Slot parity: never consecutive, pending reused for supersede
+        A._tx_slots=set(); A._pending_tx_slot=None; A._last_tx_slot=1500000000
+        assert A._next_tx_slot(15.0,now=1500000001)==1500000030
+        A._pending_tx_slot=1500000030
+        assert A._next_tx_slot(15.0,now=1500000002)==1500000030
+        A._pending_tx_slot=None
+        return stats
+    finally:
+        (Engine._worker,Engine._waterfall_thread,Engine._wl_worker,
+         PskReporter.run,Peers.run)=_saved_threads
+
 # ---------------- selftest ----------------
 def selftest():
     import urllib.request as ur
@@ -4174,7 +4517,7 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
     for repo_path,local in UPDATE_FILES:
         p=os.path.join(src,repo_path); os.makedirs(os.path.dirname(p),exist_ok=True)
         orig=open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                  local if local in ("rigdeck_surface.py","rigdeck_web.py") else "../image/pi/"+local),"rb").read() \
+                  local if local in ("rigdeck_surface.py","rigdeck_web.py","sim_test.py") else "../image/pi/"+local),"rb").read() \
              if os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)),local)) or local.endswith(".sh") or "wifi" in local else b"# mock\n"*50
         open(p,"wb").write(orig)
     # point update at a copy of appdir so real files are not replaced in test:
@@ -4458,7 +4801,10 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
     e.auto_step(["000000 -10 0.1 1000 ~ AC9HP K3LR -08"])
     assert _tx[-1].startswith("K3LR AC9HP R-"), _tx
     e.auto_step(["000000 -10 0.1 1000 ~ AC9HP K3LR RR73"])
-    assert e.qso is None and e.log.count()==_logn+1, (e.qso,e.log.count())
+    # log + final 73 TXed (other end needs it to log); clears next slot
+    assert _tx[-1]=="K3LR AC9HP 73" and e.log.count()==_logn+1, (_tx,e.log.count())
+    assert e.qso and e.qso["stage"]=="sent_73", e.qso
+    e.auto_step([]); assert e.qso is None
     # Auto CQ start regression: button enables TX + TXes with NO decodes;
     # HALT clears auto so tick cannot restart it
     e.auto="manual"; e.tx_enabled=False; e.qso=None; _tx.clear()
@@ -4528,6 +4874,10 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
     assert e.qso and not e.qso["call"]
     e.set_auto("manual"); assert e.auto=="manual" and e.qso is None
     e.tx_enabled=False
+    _sim=sim_two_units(seed=20261229,count=24)
+    assert _sim["qsos"]==24 and _sim["audio_checked"]>=8,_sim
+    print(f"SIM OK: {_sim['qsos']} two-unit QSOs, {_sim['tx']} TX, "
+          f"{_sim['audio_checked']} audio loopbacks, calls {_sim['calls'][:6]}...")
     print("SELFTEST OK: codecs, radios pty, HTTP+login, logs, PSK31/AFSK RX roundtrip, BBS/connected, map/ALC/GPS guard, power buttons, QRZ mock, FT8 tones mock-ft8code, shared DB, update failure-safe")
     return 0
 
