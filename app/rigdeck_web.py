@@ -916,22 +916,35 @@ def afsk1200_decode_wav(data):
 
 # ---------------- FT8/FT4 via WSJT-X jt9/ft8code ----------------
 def ft8_tones(msg,mode="FT8"):
-    """Proper FT8/FT4 message encoding via WSJT-X ft8code (installed by firstboot).
-    Returns tone list (79 FT8 / 105 FT4) or raises with honest reason."""
-    exe=shutil.which("ft8code")
-    if not exe: raise RuntimeError("ft8code not installed (firstboot installs wsjtx); TX encoding unavailable")
-    cmds=[[exe,msg],[exe,"-4",msg]] if mode=="FT4" else [[exe,msg]]
-    last=""
-    for cmd in cmds:
-        p=subprocess.run(cmd,capture_output=True,text=True,timeout=15)
-        last=p.stdout+p.stderr
-        nums=[int(x) for x in re.findall(r"(?<![0-9])([0-7])(?![0-9])",p.stdout)]
-        # ft8code prints tones as digit string lines; prefer long digit runs
-        runs=re.findall(r"[0-7]{50,}",p.stdout.replace(" ",""))
-        if runs: nums=[int(c) for c in max(runs,key=len)]
-        want=105 if mode=="FT4" else 79
-        if len(nums)>=want: return nums[:want]
-    raise RuntimeError(f"ft8code did not return tones for {msg!r}: {last[:300]}")
+    """Proper FT8/FT4 message encoding via WSJT-X ft8code/ft4code (installed
+    by firstboot). Returns tone list (79 FT8 / 105 FT4) or raises.
+
+    Parse ONLY the "Channel symbols" section: ft8code also prints the
+    77-bit source message and 83 parity bits as long 0/1 runs, and the old
+    "longest digit run" parser picked the 83 parity bits, truncated to 79.
+    That TXed 10W of undecodable audio (no 3140652 sync, jt9/PSK Reporter
+    heard nothing) while the old Pi running WSJT-X was spotted fine."""
+    tool="ft4code" if mode=="FT4" else "ft8code"
+    exe=shutil.which(tool)
+    if not exe: raise RuntimeError(f"{tool} not installed (firstboot installs wsjtx); TX encoding unavailable")
+    want=105 if mode=="FT4" else 79
+    p=subprocess.run([exe,msg],capture_output=True,text=True,timeout=15)
+    out=p.stdout or ""
+    m=re.search(r"Channel symbols[^\n]*\n(.*)",out,re.S)
+    if m:
+        # lines after the header: a Sync/Data label line, then the tones
+        nums=[int(c) for c in re.findall(r"[0-7]",m.group(1))]
+    else:
+        # bare digit-run output (mock/old tools): exact-length run only
+        runs=[r for r in re.findall(r"[0-7]{50,}",out.replace(" ","")) if len(r)==want]
+        nums=[int(c) for c in runs[0]] if runs else []
+    if len(nums)!=want:
+        raise RuntimeError(f"{tool} did not return {want} tones for {msg!r} "
+                           f"(got {len(nums)}): {(out+p.stderr)[:300]}")
+    if mode=="FT8" and (nums[:7]!=[3,1,4,0,6,5,2] or nums[36:43]!=[3,1,4,0,6,5,2]
+                        or nums[72:79]!=[3,1,4,0,6,5,2]):
+        raise RuntimeError(f"ft8code tones for {msg!r} lack 3140652 sync — refusing TX")
+    return nums
 def ft8_wav(tones,df=1500,mode="FT8",rate=12000):
     want=105 if mode=="FT4" else 79
     if len(tones)!=want:
@@ -2176,6 +2189,9 @@ class Engine:
               f"{' MD'+self.radio.hw_mode_code if self.radio.hw_mode_code else ''}")
         self.note(diag,operate=True); self.last_tx=diag
         op_mode=mode or (self.qso or {}).get("mode") or self.radio.mode
+        # CAT ensure BEFORE the slot wait: MD2+readback after the wait pushed
+        # actual audio start late by its round-trip time.
+        self.ensure_radio_usb("before TX",mode=op_mode)
         if slot_align and op_mode in ("FT8","FT4"):
             period=7.5 if op_mode=="FT4" else 15.0
             now=time.time()
@@ -2184,11 +2200,12 @@ class Engine:
                 target=math.floor(now/period)*period  # already in slot: TX now
             # Reserve BEFORE waiting so RX capture skips/aborts this slot.
             self._reserve_tx_slot(target)
-            wait=target-time.time()
-            if wait>0.3:
+            # Nominal FT8 start is boundary+0.5s (jt9 DT=0 there; verified
+            # by loopback decode of the saved TX wav, DT=offset-0.5).
+            wait=(target+0.5)-time.time()
+            if wait>0.05:
                 self.note(f"TX waiting {wait:.1f}s for next {op_mode} slot {int(target)%86400}",operate=True)
                 time.sleep(wait)
-        self.ensure_radio_usb("before TX",mode=op_mode)
         if self.radio.mode_warning:
             self.note(self.radio.mode_warning,operate=True)
         with self._tx_lock:
@@ -3687,15 +3704,27 @@ def selftest():
     assert _r["ok"] and _r["result"]["display_name"]=="Flying Pigs" and _r["result"]["grid"]=="EM78", _r
     assert json.load(get("/api/state"))["qrz_configured"]
     qsrv.shutdown()
-    # FT8 tones via mock ft8code on PATH (real one installed by firstboot wsjtx)
+    # FT8/FT4 tones via mock ft8code/ft4code with REAL output shape: the
+    # 83-bit parity run is longer than the 79 tones, and the old parser
+    # TXed parity bits (undecodable, no sync) instead of channel symbols.
     bindir=os.path.join(tmp,"bin"); os.makedirs(bindir)
-    with open(os.path.join(bindir,"ft8code"),"w") as f:
-        f.write("#!/bin/sh\necho '0123456701234567012345670123456701234567012345670123456701234567012345670123456'\n")
-    os.chmod(os.path.join(bindir,"ft8code"),0o755)
+    _ft8out=("83 Parity bits: \n"+"0"*83+"\n\nChannel symbols (79 tones):\n"
+             "  Sync               Data               Sync               Data               Sync\n"
+             "3140652 "+"0"*29+" 3140652 "+"1"*29+" 3140652\n")
+    _ft4out=("83 Parity bits: \n"+"0"*83+"\n\nChannel symbols (105 tones):\n"
+             "R Sync             Data              Sync             Data              Sync             Data              Sync R\n"
+             "0 0132 "+"1"*29+" 1023 "+"2"*29+" 2310 "+"3"*29+" 3201 0\n")
+    for _tool,_out in (("ft8code",_ft8out),("ft4code",_ft4out)):
+        with open(os.path.join(bindir,_tool),"w") as f:
+            f.write("#!/bin/sh\ncat <<'EOF'\n"+_out+"EOF\n")
+        os.chmod(os.path.join(bindir,_tool),0o755)
     oldpath=os.environ.get("PATH",""); os.environ["PATH"]=bindir+":"+oldpath
     try:
-        tones=ft8_tones("CQ AC9HP EM69","FT8"); assert len(tones)==79
+        tones=ft8_tones("CQ AC9HP EM69","FT8")
+        assert len(tones)==79 and tones[:7]==[3,1,4,0,6,5,2] and tones[36:43]==[3,1,4,0,6,5,2], tones
         assert abs(wav_seconds(ft8_wav(tones,1500,"FT8"))-12.64)<0.01
+        tones4=ft8_tones("CQ AC9HP EM69","FT4"); assert len(tones4)==105, tones4
+        assert abs(wav_seconds(ft8_wav(tones4,1500,"FT4"))-5.04)<0.01
     finally: os.environ["PATH"]=oldpath
     # USB audio auto-detect: mock arecord -l / /proc/asound/cards (SignaLink vs HDMI)
     mock_arecord="""**** List of CAPTURE Hardware Devices ****
