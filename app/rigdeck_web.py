@@ -2057,11 +2057,18 @@ class Engine:
                 "rows":[q(r) for r in self.spec_rows[-110:]],
                 "df":self.df,"at":self.spec_at}).encode()
         return self._spec_cache
+    def _tx_active(self):
+        """True while TX audio is actually playing (PTT on), not while
+        merely waiting for the next FT slot."""
+        return time.time()<self._tx_active_until
     def _add_spec_rows(self,rows,allow_zero=False,capture=False):
         """Append waterfall rows. Batch rows drop all-zero (silence) rows
-        that flooded history black; LIVE rows (allow_zero) keep them: a
-        TX-muted receiver scrolling black is truthful and keeps the
-        waterfall moving instead of frozen (Wayne, IC-705)."""
+        that flooded history black; LIVE rows (allow_zero) keep them so
+        RX silence still scrolls. During TX the waterfall PAUSES (Wayne:
+        "when transmitting waterfall can be paused"): rows are dropped
+        and spec_at is untouched, so the display holds the last RX rows
+        instead of scrolling black, then resumes on RX."""
+        if self._tx_active(): return
         rows=[r for r in (rows or []) if r and (allow_zero or any(r))]
         if not rows: return
         with self.lock:
@@ -2070,14 +2077,16 @@ class Engine:
             if capture: self._last_capture_row_at=self.spec_at
     def _waterfall_thread(self):
         """Live waterfall rows whenever the jt9 capture is not producing
-        them: TX slots (capture skipped, receiver muted), between slots,
-        and non-FT modes. Streams arecord raw in 0.25s chunks (FFT row
+        them: between slots and non-FT modes. Paused during TX (no rows,
+        no arecord stream competing with TX playback). Streams arecord
+        raw in 0.25s chunks (FFT row
         each, RigDeck 4 rows/s) under the capture lock, releasing it
         before the next FT slot lead-in so jt9 capture is never delayed.
         During an RX slot the rows come from capture_wav's _on_row."""
         while True:
             try:
                 time.sleep(0.2)
+                if self._tx_active(): continue  # waterfall paused on TX
                 if not self.audio_in: continue
                 if time.time()-self._last_capture_row_at<0.6: continue
                 if self.radio.mode in ("FT8","FT4") and shutil.which("jt9"):
@@ -2104,6 +2113,7 @@ class Engine:
         made=0; buf=b""; t0=time.time()
         try:
             while time.time()-t0<20:
+                if self._tx_active(): break  # TX started: pause waterfall
                 if self.audio_in and choose_audio_device(self.audio_in,"capture")[0]!=dev:
                     break
                 if self.radio.mode in ("FT8","FT4") and shutil.which("jt9"):
@@ -2360,16 +2370,28 @@ class Engine:
         enables TX itself). Auto CQ now enables TX and starts next slot
         immediately, decode or no decode."""
         if a not in ("manual","autocq","autohunt"): a="manual"
-        self.auto=a; self.last_present=time.time()
-        if a=="manual":
-            self.note("Auto off (manual)",operate=True); return
-        self.tx_enabled=True
-        if a=="autocq":
-            self.note("Auto CQ ON: TX enabled, CQ next FT slot (no decode needed)",operate=True)
-            if not self.qso: self.start_qso(None)
-            else: self.note(f"Auto CQ ON: QSO with {self.qso.get('call') or 'CQ'} already in progress",operate=True)
-        else:
-            self.note("Auto hunt ON: TX enabled, waiting for a CQ decode to answer",operate=True)
+        prev=self.auto; self.last_present=time.time()
+        with self._auto_lock:
+            if a!=prev:
+                # Direct switch (Wayne: no HALT first): abandon the old
+                # mode's QSO/CQ and cancel its queued TX, else auto_step
+                # kept advancing it forever and the new mode never ran
+                # (CQ kept CQing in hunt; hunt partner blocked CQ).
+                # A TX already on air finishes; slot parity is kept.
+                if self.qso:
+                    self.note(f"Switching {prev} -> {a}: abandoning "
+                              f"{self.qso.get('call') or 'CQ'}",operate=True)
+                self.qso=None; self._tx_gen+=1; self._pending_tx_slot=None
+            self.auto=a
+            if a=="manual":
+                self.note("Auto off (manual)",operate=True); return
+            self.tx_enabled=True
+            if a=="autocq":
+                self.note("Auto CQ ON: TX enabled, CQ next FT slot (no decode needed)",operate=True)
+                if not self.qso: self.start_qso(None)
+                else: self.note(f"Auto CQ ON: QSO with {self.qso.get('call') or 'CQ'} already in progress",operate=True)
+            else:
+                self.note("Auto hunt ON: TX enabled, waiting for a CQ decode to answer",operate=True)
     def auto_tick(self):
         """Decode-independent Auto CQ driver (worker, 1s). If decodes stop
         (capture/jt9/audio failure, black waterfall) Auto CQ still TXes and
@@ -2478,7 +2500,7 @@ class Engine:
         # heard (decode / PSK Reporter spot / RR73 to another AC9HP RigDeck)
         # must never create a logbook QSO.
         _op=self.radio.mode if self.radio.mode in ("FT8","FT4","FT-CW") else "FT8"
-        self.qso={"call":call or "","step":0,"rst_s":"-10","rst_r":"-12","repeats":0,"mode":_op,
+        self.qso={"call":call or "","step":0,"rst_s":"-10","rst_r":"-12","repeats":0,"mode":_op,"started_at":time.time(),
                   "stage":"hunt" if call else "cq","got_report":False,"grid":"",
                   "msg":(f"CQ {self.settings.get('directed_cq','')} {self.settings['call']} {self.settings['grid']}".replace("  "," ")
                          if not call else f"{call} {self.settings['call']} {self.settings['grid']}")}
@@ -2630,6 +2652,40 @@ class Engine:
                     p=ax25_parse(fr); self.packet_log.append(p); self.note(f"PKT {p['src']}>{p['dst']} {p['info']}")
                 c.close()
         except Exception as e: self.note(f"KISS server failed: {e}")
+    def qso_status(self):
+        """Operate QSO banner data (Wayne: cannot tell who working or if
+        in QSO). Partner, stage in plain words, next TX message + when,
+        and no-reply repeats left before timeout. Always present, idle
+        included, so 'no QSO' is explicit too."""
+        now=time.time(); q=self.qso
+        tx_now=self._tx_active()
+        nxt=None
+        if self._pending_tx_slot and self._pending_tx_slot>now:
+            nxt={"slot_utc":time.strftime("%H:%M:%S",time.gmtime(self._pending_tx_slot)),
+                 "in_s":max(0,round(self._pending_tx_slot+0.5-now))}
+        base={"tx_now":tx_now,"next_slot":nxt,"auto":self.auto,
+              "tx_enabled":self.tx_enabled}
+        if not q:
+            why={"autohunt":"Auto hunt: waiting for a CQ to answer",
+                 "autocq":"Auto CQ: starting CQ",
+                 "manual":"Manual: tap CQ, Auto CQ, Auto hunt, or Work selected"}
+            return {**base,"active":False,"partner":"","stage":"idle",
+                    "headline":"NO QSO","detail":why.get(self.auto,why["manual"]),
+                    "next_tx":"","repeats_left":None,"elapsed_s":None}
+        partner=q.get("call",""); stage=q.get("stage","cq" if not partner else "hunt")
+        labels={"cq":"Calling CQ — waiting for a reply",
+                "hunt":f"Answering {partner} — sent grid, waiting for report",
+                "sent_report":f"Sent report {q.get('rst_s','')} — waiting for R-report",
+                "sent_rreport":f"Sent R{q.get('rst_s','')} — waiting for RR73",
+                "sent_rr73":"Sent RR73 — waiting for 73"}
+        return {**base,"active":True,"partner":partner,"stage":stage,
+                "headline":(f"QSO: {partner}" if partner else "CALLING CQ")
+                           +(f" {q['grid']}" if q.get("grid") else ""),
+                "detail":labels.get(stage,stage),
+                "next_tx":q.get("msg",""),
+                "rst_s":q.get("rst_s",""),"rst_r":q.get("rst_r",""),
+                "repeats_left":max(0,4-q.get("repeats",0)),
+                "elapsed_s":int(now-q["started_at"]) if q.get("started_at") else None}
     def state(self):
         return {"version":VERSION,"commit":self.version_commit,"freq":self.radio.freq,
           "freq_mhz":f"{self.radio.freq/1e6:.6f}","band":self.band,"mode":self.radio.mode,
@@ -2639,7 +2695,7 @@ class Engine:
           "radio_mode_warning":self.radio.mode_warning,
           "tx_enabled":self.tx_enabled,"auto":self.auto,"df":self.df,"last_tx":self.last_tx,"log_count":self.log.count(),
           "decodes":self.decodes[-60:],"activity":self.activity[-60:],"diagnostics":self.activity[-60:],
-          "output":list(reversed(self.output[-120:])),"qso":self.qso,
+          "output":list(reversed(self.output[-120:])),"qso":self.qso,"qso_status":self.qso_status(),
           "settings":_redact(self.settings),"bbs":self.bbs.msgs[-50:],"conn":self.conn,"psk_rx":self.psk_rx,"radios":[{"id":r[0],"name":r[1],"family":r[2],"baud":r[3],"note":r[5]} for r in RADIOS],
           "ports":Radio.find_ports(),"bands":[b[0] for b in ALL_BANDS],"modes":ALL_MODES,
           "radio_diag":self.radio.diag,"ptt_method":self.radio.ptt_method,"bound_ports":self.bound_ports,
@@ -3265,6 +3321,11 @@ body{background:#101820;color:#cfe8ff;font-family:DejaVu Sans,Arial,sans-serif;m
 button{background:#1d3a52;color:#fff;border:1px solid #3a5a7a;padding:12px 14px;margin:3px;font-weight:bold;font-size:15px;cursor:pointer}
 button.on,button.sel{background:#f6b93b;border-color:#f6b93b;color:#1a1300} button.txon{background:#ff5b5b;border-color:#ff5b5b;color:#2a0000}
 canvas{width:100%;height:180px;background:#000;display:block;image-rendering:pixelated;cursor:crosshair}
+#qsost{border:2px solid #3a5a7a;background:#0c141c;padding:8px 12px;margin:4px 0;font-size:17px}
+#qsost .big{font-size:26px;font-weight:bold;color:#ffd75e}
+#qsost.qso{border-color:#f6b93b;background:#241b05}
+#qsost.tx{border-color:#ff5b5b;background:#2a0808}
+#qsost .txnow{color:#ff5b5b;font-weight:bold}
 #list{background:#0c141c;height:220px;overflow:auto;font-family:monospace;font-size:14px;padding:6px;white-space:pre-wrap}
 #list div{cursor:pointer;padding:1px} #list div:hover{background:#1d3a52}
 #list div:first-child{color:#ffd75e;font-weight:bold}
@@ -3277,6 +3338,7 @@ table{border-collapse:collapse} td,th{border:1px solid #3a5a7a;padding:4px 8px}
 <div class=row id=tabs></div>
 <div class=row id=setsub style="display:none"></div>
 <div class="tab on" id=tab-operate>
+<div id=qsost>QSO status loading…</div>
 <canvas id=wf width=1024 height=220 title="Waterfall 0-3000 Hz, newest on top. Click to set TX df"></canvas>
 <div style="display:flex;justify-content:space-between;color:#8498a5;font-size:12px;padding:0 2px"><span>0</span><span>500</span><span>1000</span><span>1500</span><span>2000</span><span>2500</span><span>3000 Hz</span></div>
 <button onclick="copyText(document.getElementById('list').innerText,this)">Copy decodes</button><div id=list></div>
@@ -3456,6 +3518,19 @@ function render(s){S=s;
  $('txbtn').textContent=s.tx_enabled?'HALT TX':'Enable TX';$('txbtn').className=s.tx_enabled?'txon':'';
  ['manual','autocq','autohunt'].forEach(a=>$('auto-'+a).className=s.auto==a?'on':'');
  $('autost').textContent='Mode: '+s.auto+(s.watchdog_left!=null?'  TX watchdog '+Math.ceil(s.watchdog_left/60)+'m':'');
+ {const q=s.qso_status||{},esc=t=>String(t??'').replace(/</g,'&lt;');
+  $('qsost').className=q.tx_now?'tx':(q.active?'qso':'');
+  let h=`<span class=big>${esc(q.headline||'NO QSO')}</span>`;
+  if(q.tx_now)h+=' <span class=txnow>● TX NOW</span>';
+  h+=` — ${esc(q.detail||'')}`;
+  if(q.active){
+   if(q.next_tx)h+=`<br>Next TX: <b>${esc(q.next_tx)}</b>`;
+   if(q.next_slot)h+=` at ${q.next_slot.slot_utc} UTC (in ${q.next_slot.in_s}s)`;
+   else if(!q.tx_now)h+=' (next FT slot)';
+   if(q.repeats_left!=null)h+=`<br>Timeout: gives up after ${q.repeats_left} more no-reply cycle${q.repeats_left==1?'':'s'}`;
+   if(q.elapsed_s!=null)h+=` · in QSO ${Math.floor(q.elapsed_s/60)}:${String(q.elapsed_s%60).padStart(2,'0')}`;
+  } else if(!q.tx_enabled)h+=' · TX disabled';
+  $('qsost').innerHTML=h}
  $('updstat').textContent=s.update_status||'';
  // Operate = decodes/QSO only, newest first; diagnostics are in Logs/Diag
  $('list').innerHTML=(s.output||s.decodes.slice().reverse()).map(l=>`<div onclick="pick(this)">${l.replace(/</g,'&lt;')}</div>`).join('');
@@ -3642,7 +3717,7 @@ def selftest():
     assert "setInterval(drawSpec,300)" in HTML  # live waterfall polling
     _lr=spectrum_row_from_samples([int(16000*math.sin(2*math.pi*1500*i/12000)+_r.uniform(-300,300)) for i in range(2048)])
     assert _lr and 125<=max(range(256),key=lambda i:_lr[i])<=131
-    assert spectrum_row_from_samples([0]*2048)==[0.0]*256  # TX-muted: black row, still scrolls
+    assert spectrum_row_from_samples([0]*2048)==[0.0]*256  # silence: flat black row, never fake signals
     # TX-slot capture skip/abort (Auto CQ phase-lock regression): capture
     # must never record the TX slot; RX slot after it is captured instead.
     _orig_capture=capture_wav; _skipped=[]
@@ -4315,8 +4390,16 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
     assert e._is_tx_slot(_slot) and not e._is_tx_slot(_slot+15)
     e.spec_rows=[]; e._add_spec_rows([[0.0]*256,[0.5]*256,[0.0]*256])
     assert len(e.spec_rows)==1 and e.spec_row[0]==0.5,e.spec_rows
-    e._add_spec_rows([[0.0]*256],allow_zero=True)  # live TX-muted row scrolls
+    e._add_spec_rows([[0.0]*256],allow_zero=True)  # live RX silence row scrolls
     assert len(e.spec_rows)==2 and e.spec_row==[0.0]*256
+    # Waterfall pauses during TX (Wayne): no rows, spec_at frozen, resumes RX
+    _at=e.spec_at; e._tx_active_until=time.time()+30
+    e._add_spec_rows([[0.9]*256],allow_zero=True)
+    e._add_spec_rows([[0.9]*256],allow_zero=True,capture=True)
+    assert len(e.spec_rows)==2 and e.spec_at==_at and e.spec_row==[0.0]*256
+    e._tx_active_until=0
+    e._add_spec_rows([[0.7]*256],allow_zero=True)
+    assert len(e.spec_rows)==3 and e.spec_row[0]==0.7  # resumed
     e._add_spec_rows([[0.4]*256]*300); assert len(e.spec_rows)==220
     _sj0=json.loads(e.spec_json())
     assert len(_sj0["rows"])<=110 and all(isinstance(v,int) for v in _sj0["rows"][-1])
@@ -4383,6 +4466,33 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
     assert e.worked_list.worked("W1AW","40m") and e.worked_list.worked("W1AW","40m","FT8")
     assert not e.worked_list.worked("W1AW","20m")
     _sj=e.spec_json(); assert json.loads(_sj)["rows"] and e.spec_json() is _sj
+    # QSO banner: idle explicit, CQ, partner+stage+next TX+timeout, TX now
+    assert 'id=qsost' in html and 'qso_status' in html and 'Next TX:' in html
+    e.qso=None; e.auto="autohunt"; _qs=e.qso_status()
+    assert not _qs["active"] and _qs["headline"]=="NO QSO" and "waiting for a CQ" in _qs["detail"]
+    e.tx_enabled=True; e.auto="autocq"; e.start_qso(None); _qs=e.qso_status()
+    assert _qs["active"] and _qs["headline"]=="CALLING CQ" and _qs["next_tx"].startswith("CQ AC9HP")
+    assert _qs["repeats_left"]==4 and "waiting for a reply" in _qs["detail"]
+    e.qso.update(call="W1AW",grid="FN31",stage="sent_report",msg="W1AW AC9HP -10",repeats=2)
+    e._pending_tx_slot=int(time.time())+20; _qs=e.qso_status()
+    assert _qs["partner"]=="W1AW" and _qs["headline"]=="QSO: W1AW FN31",_qs
+    assert "Sent report -10" in _qs["detail"] and _qs["next_tx"]=="W1AW AC9HP -10"
+    assert _qs["repeats_left"]==2 and _qs["next_slot"]["in_s"]>=19
+    e._tx_active_until=time.time()+5; assert e.qso_status()["tx_now"]
+    e._tx_active_until=0; e._pending_tx_slot=None; e.qso=None; e.auto="manual"; e.tx_enabled=False
+    # Direct Auto CQ <-> Auto hunt switch, no HALT first (Wayne)
+    _tx.clear(); e.set_auto("autocq")
+    assert e.auto=="autocq" and e.qso and not e.qso["call"] and _tx[-1].startswith("CQ AC9HP")
+    e.set_auto("autohunt")  # CQ abandoned, hunt waits for a CQ decode
+    assert e.auto=="autohunt" and e.qso is None and e.tx_enabled
+    e.auto_step(["000000 -10 0.1 1000 ~ CQ KD4UWU EL96"])  # not worked-before
+    assert e.qso and e.qso["call"]=="KD4UWU" and _tx[-1].startswith("KD4UWU AC9HP"),_tx
+    e.set_auto("autocq")  # hunt partner abandoned, CQ starts at once
+    assert e.auto=="autocq" and e.qso and not e.qso["call"] and _tx[-1].startswith("CQ AC9HP"),_tx
+    e.set_auto("autocq")  # same-mode re-click keeps the CQ, no restart
+    assert e.qso and not e.qso["call"]
+    e.set_auto("manual"); assert e.auto=="manual" and e.qso is None
+    e.tx_enabled=False
     print("SELFTEST OK: codecs, radios pty, HTTP+login, logs, PSK31/AFSK RX roundtrip, BBS/connected, map/ALC/GPS guard, power buttons, QRZ mock, FT8 tones mock-ft8code, shared DB, update failure-safe")
     return 0
 
