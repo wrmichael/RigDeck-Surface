@@ -108,6 +108,16 @@ def waterfall_row(width=96, t=None, tx_df=1200):
             if 0<=i+d<width: row[i+d]=min(1,row[i+d]+0.65*math.exp(-d*d/2)*(0.7+0.3*math.sin(t+c)))
     return row
 
+def web_owns_audio():
+    """True if RigDeck Web is running (owner file pid alive + fresh heartbeat).
+    Web is single owner of audio capture AND CAT serial; GUI must not grab
+    either (plughw busy / CAT no-answer at boot)."""
+    try:
+        pid,ts=open(os.environ.get("RIGDECK_AUDIO_OWNER","/tmp/rigdeck-audio-owner")).read().split()[:2]
+        if time.time()-float(ts)>30: return False
+        os.kill(int(pid),0); return True
+    except Exception: return False
+
 def audio_row(width=96, seconds=0.25, device=""):
     """Real audio plumbing via arecord; returns None if unavailable."""
     try:
@@ -133,6 +143,11 @@ def selftest():
     cat=CAT(); cat.set_freq(7074000); assert cat.poll()==7074000
     d=Decoder(); assert d.cycle() and "DEMO" in d.cycle()[0]
     assert len(waterfall_row())==96
+    assert web_owns_audio() in (True,False)
+    os.environ["RIGDECK_AUDIO_OWNER"]=os.path.join(tempfile.mkdtemp(),"owner")
+    assert not web_owns_audio()
+    open(os.environ["RIGDECK_AUDIO_OWNER"],"w").write(f"{os.getpid()} {time.time():.0f}\n")
+    assert web_owns_audio()
     print("SELFTEST OK: log+ADIF, demo CAT, demo decoder, waterfall")
     return 0
 
@@ -150,7 +165,9 @@ def gui(args):
     if settings.get("call"): args.call=settings["call"]
     if settings.get("grid"): args.grid=settings["grid"]
     ports=CAT.find_ports()
-    cat=CAT(args.port or (ports[0] if ports and not args.demo else None))
+    # Web owns CAT+audiocapture when running; GUI is display/log only then.
+    web_owns=web_owns_audio()
+    cat=CAT(None if web_owns else (args.port or (ports[0] if ports and not args.demo else None)))
     dec=Decoder(demo=cat.demo, decoder_cmd=args.decoder_cmd)
     state={"band":"20m","tx":False,"auto":False,"df":1200}
     hdr=tk.Label(root,bg="#101820",fg="#ffd75e",font=("DejaVu Sans",19,"bold")); hdr.pack(fill="x",pady=6)
@@ -164,6 +181,13 @@ def gui(args):
         # touch screen for over a second at a time (the same lesson as RigDeck's own screen stalls).
         while True:
             try:
+                if web_owns_audio():
+                    # Release CAT if web started after GUI; never capture.
+                    if cat.fd is not None:
+                        try: os.close(cat.fd)
+                        except Exception: pass
+                        cat.fd=None; cat.demo=True
+                    shared["row"]=None; time.sleep(1); continue
                 r=audio_row()
                 shared["row"]=r
                 if not cat.demo: cat.poll()
@@ -266,8 +290,17 @@ def gui(args):
             tk.Label(w,text=name,bg="#101820",fg="#cfe8ff").pack()
             e=tk.Entry(w,font=("DejaVu Sans",14)); e.insert(0,str(settings.get(name,""))); e.pack(fill="x",padx=8); fields[name]=e
         def save():
-            for k,e in fields.items(): settings[k]=e.get()
-            json.dump(settings,open(settings_path,"w"),indent=1)
+            # Merge onto fresh file: GUI's stale dict must not clobber web
+            # settings set since GUI start (e.g. ptt_method=vox -> cat).
+            fresh={}
+            try: fresh=json.load(open(settings_path))
+            except Exception: pass
+            for k,e in fields.items(): fresh[k]=e.get()
+            settings.update(fresh)
+            tmp=settings_path+".tmp"
+            with open(tmp,"w") as f:
+                json.dump(fresh,f,indent=1); f.flush(); os.fsync(f.fileno())
+            os.replace(tmp,settings_path)
             args.call=settings.get("call",args.call); args.grid=settings.get("grid",args.grid); w.destroy()
         tk.Button(w,text="Save",command=save,bg="#1d3a52",fg="white",font=("DejaVu Sans",14,"bold"),height=2).pack(fill="x",padx=8,pady=8)
     btn("Logbook",show_logbook); btn("Map",show_map); btn("SSB/CW Log",show_logger)

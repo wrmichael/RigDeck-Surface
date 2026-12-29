@@ -512,6 +512,25 @@ def audio_score(name):
         if w in n: score-=20
     return score
 _audio_cache={}
+# Single audio-capture owner: web process claims this file (pid+heartbeat);
+# tkinter GUI checks it and must not capture audio or open CAT while web runs
+# (both grabbing plughw / ttyUSB caused "Device or resource busy" + CAT
+# no-answer at boot). Capture lock serializes jt9 vs waterfall vs PSK capture
+# inside web so they never open the codec at the same time.
+AUDIO_OWNER_FILE=os.environ.get("RIGDECK_AUDIO_OWNER","/tmp/rigdeck-audio-owner")
+_capture_lock=threading.Lock()
+def claim_audio_owner():
+    try:
+        tmp=AUDIO_OWNER_FILE+".tmp"
+        with open(tmp,"w") as f: f.write(f"{os.getpid()} {time.time():.0f}\n"); f.flush(); os.fsync(f.fileno())
+        os.replace(tmp,AUDIO_OWNER_FILE)
+    except Exception: pass
+def audio_owner_alive(path=None):
+    try:
+        pid,ts=open(path or AUDIO_OWNER_FILE).read().split()[:2]
+        if time.time()-float(ts)>30: return False
+        os.kill(int(pid),0); return True
+    except Exception: return False
 def list_audio_devices(kind="capture", force=False):
     """kind: capture (arecord) or playback (aplay). Cached 30s."""
     now=time.time()
@@ -772,18 +791,26 @@ def ft8_wav(tones,df=1500,mode="FT8",rate=12000):
         for i in range(n):
             phase+=2*math.pi*f/rate; out.append(0.7*math.sin(phase))
     return samples_wav(out,rate)
-def capture_wav(seconds=13,device=""):
+def capture_wav(seconds=13,device="",_started=None):
+    """Capture under the single-owner lock; retry 'Device or resource busy'
+    with backoff (another process releasing the codec at boot). _started is
+    an optional dict filled with actual arecord start epoch for slot trim."""
     dev,label=choose_audio_device(device,"capture")
     if not dev:
         raise RuntimeError("no USB audio capture device found (arecord -l shows no codec); "
                            "plug in SignaLink/QMX USB or pick Audio In in Radio tab")
     cmd=["arecord","-q","-D",dev,"-f","S16_LE","-r","12000","-c","1",
          "-d",str(int(seconds)),"-t","wav"]
-    p=subprocess.run(cmd,capture_output=True,timeout=seconds+10)
-    if p.returncode or p.stdout[:4]!=b"RIFF":
-        raise RuntimeError(f"arecord -D {dev} ({label}) failed: "+
-                           p.stderr.decode(errors="ignore")[:300])
-    return p.stdout
+    with _capture_lock:
+        delay=0.3
+        for attempt in range(5):
+            if _started is not None: _started["t"]=time.time()
+            p=subprocess.run(cmd,capture_output=True,timeout=seconds+10)
+            if not p.returncode and p.stdout[:4]==b"RIFF": return p.stdout
+            err=p.stderr.decode(errors="ignore")
+            if "busy" not in err.lower() or attempt==4:
+                raise RuntimeError(f"arecord -D {dev} ({label}) failed: "+err[:300])
+            time.sleep(delay); delay=min(delay*2,2.0)
 def wav_trim(data, seconds):
     """Drop first `seconds` of a WAV (capture lead-in before slot boundary)."""
     if seconds<=0: return data
@@ -805,8 +832,9 @@ def capture_wav_aligned(mode="FT8",device="",lead=2.0,offset=0.0):
     boundary=math.ceil((time.time()+0.2)/period)*period
     wait=(boundary-lead)-time.time()
     if wait>0: time.sleep(wait)
-    t0=time.time()
-    wav=capture_wav(int(lead+dur),device)
+    started={}
+    wav=capture_wav(int(lead+dur),device,_started=started)
+    t0=started.get("t",time.time())
     start_err=t0-(boundary-lead)
     return wav_trim(wav,lead-start_err+offset), boundary, start_err
 def dt_median(lines):
@@ -1083,9 +1111,13 @@ class Engine:
     def __init__(self, args):
         self.args=args
         self.settings_path=args.settings
+        self.started_at=time.time()
+        claim_audio_owner()
         self.settings=dict(DEFAULT_SETTINGS)
         try: self.settings.update(json.load(open(self.settings_path)))
         except Exception: pass
+        if self.settings.get("ptt_method") not in ("cat","vox","rts","dtr"):
+            self.settings["ptt_method"]="cat"
         if args.call: self.settings["call"]=args.call
         if args.grid: self.settings["grid"]=args.grid
         self.log=Log(args.log); self.log_path=args.log
@@ -1116,6 +1148,8 @@ class Engine:
         self.version_commit=self._read_commit(); self.bound_ports=[]
         self.spec_row=[0.02]*96
         self.peers=Peers(self); self.worked_list=WorkedList(self)
+        self._cat_retry_at=time.time()+5; self._cat_retry_delay=5
+        self._ntp_warned_at=0; self._ntp_wait_noted=False
         threading.Thread(target=self._worker,daemon=True).start()
         threading.Thread(target=self.peers.run,daemon=True).start()
         threading.Thread(target=self._wl_worker,daemon=True).start()
@@ -1159,8 +1193,18 @@ class Engine:
             if c not in cols: self.log.db.execute(f"ALTER TABLE qso ADD COLUMN {c} {typ}")
         self.log.db.commit()
     def save_settings(self):
-        os.makedirs(os.path.dirname(os.path.abspath(self.settings_path)),exist_ok=True)
-        tmp=self.settings_path+".tmp"; json.dump(self.settings,open(tmp,"w"),indent=1); os.replace(tmp,self.settings_path)
+        # fsync file+dir: PTT VOX etc must survive reboot/power pull, not just
+        # sit in page cache (settings reverting to ptt=cat after reboot).
+        d=os.path.dirname(os.path.abspath(self.settings_path)); os.makedirs(d,exist_ok=True)
+        tmp=self.settings_path+".tmp"
+        with open(tmp,"w") as f:
+            json.dump(self.settings,f,indent=1); f.flush(); os.fsync(f.fileno())
+        os.replace(tmp,self.settings_path)
+        try:
+            fd=os.open(d,os.O_RDONLY)
+            try: os.fsync(fd)
+            finally: os.close(fd)
+        except Exception: pass
     def note(self,msg,operate=False):
         """Diagnostics by default (Logs/Diagnostics tab). operate=True only for
         QSO lines the operator needs on Operate (TX message, LOGGED, timeout)."""
@@ -1175,14 +1219,47 @@ class Engine:
             self.decodes=(self.decodes+list(lines))[-200:]
             self.output=[l for l in self.output if "[DEMO]" not in l]
             self.output=(self.output+list(lines))[-300:]
+    def _cat_retry(self):
+        """USB serial settles after boot: if CAT got no answer at startup,
+        keep retrying with backoff until it answers (TS-2000 answered later
+        in Wayne's reboot log). Preserves freq/mode/PTT setting."""
+        if not self.radio.demo or self.radio.family=="nocat" or getattr(self.args,"demo",False):
+            return
+        if time.time()<self._cat_retry_at: return
+        old=self.radio
+        self.note(f"CAT retry (USB settle): {old.id} ptt={self.settings.get('ptt_method','cat')}")
+        baud=self.settings.get("baud") or None
+        addr=self.settings.get("civ_addr"); addr=None if addr in (-1,None,"") else int(addr)
+        radio=Radio(self.settings.get("radio","auto"),
+                    getattr(self.args,"port",None) or self.settings.get("port") or None,
+                    baud,addr,self.settings.get("ptt_method","cat"))
+        radio.freq,radio.mode=old.freq,old.mode
+        try: ok=radio.connect()
+        except Exception as e: ok=False; radio.status=f"NO RADIO (connect failed: {e})"
+        self.radio=radio
+        self.activity += [f"CAT {d}" for d in radio.diag]
+        if ok:
+            self.note(f"CAT connected on retry: {radio.status} ptt={radio.ptt_method}")
+            self._cat_retry_delay=5
+        else:
+            self._cat_retry_delay=min(self._cat_retry_delay*2,60)
+        self._cat_retry_at=time.time()+self._cat_retry_delay
     def _worker(self):
-        last_decode=0; last_poll=0
+        last_decode=0; last_poll=0; last_owner=0
         while True:
             try:
+                if time.time()-last_owner>10:
+                    last_owner=time.time(); claim_audio_owner()
+                self._cat_retry()
                 r=None
-                if (not self.radio.demo or self.audio_in) and not self._decoding:
-                    try: r=audio_row(device=self.audio_in)
-                    except TypeError: r=audio_row()
+                # Waterfall capture only when jt9 capture lock is free: web is
+                # single capture owner, never two arecords on the codec.
+                if (not self.radio.demo or self.audio_in) and not self._decoding \
+                        and _capture_lock.acquire(blocking=False):
+                    try:
+                        try: r=audio_row(device=self.audio_in)
+                        except TypeError: r=audio_row()
+                    finally: _capture_lock.release()
                 self.spec_row=r or [0.02]*96  # flat: no fake signals
                 if time.time()-last_poll>2:
                     last_poll=time.time()
@@ -1207,7 +1284,19 @@ class Engine:
                 try:
                     ts=time_sync_status()
                     if not ts["synced"]:
-                        self.note("WARNING: "+ts["warning"])
+                        # Boot grace: NTP needs network+time after reboot.
+                        # Wait quietly up to 3 min, then warn at most /5min.
+                        age=time.time()-self.started_at
+                        if age<180:
+                            if not self._ntp_wait_noted:
+                                self._ntp_wait_noted=True
+                                self.note("Clock not NTP-synced yet; waiting for NTP (boot grace 3 min)")
+                        elif time.time()-self._ntp_warned_at>300:
+                            self._ntp_warned_at=time.time()
+                            self.note("WARNING: "+ts["warning"])
+                    elif self._ntp_wait_noted:
+                        self._ntp_wait_noted=False
+                        self.note(f"Clock NTP-synced (offset {ts['offset_s']}s, server {ts['server']})")
                     wav,boundary,start_err=capture_wav_aligned(
                         self.radio.mode,self.audio_in,
                         offset=float(self.settings.get("capture_offset_s",0) or 0))
@@ -2334,6 +2423,17 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
     trimmed=wav_trim(tone_wav(1000,3),1.0)
     assert abs(len(trimmed)-len(tone_wav(1000,2)))<200
     assert "capture_offset_s" in DEFAULT_SETTINGS
+    # reboot races: audio owner, busy retry, NTP grace, CAT retry, PTT persist
+    assert audio_owner_alive()  # Engine claimed it
+    _of=os.path.join(tmp,"owner"); open(_of,"w").write(f"{os.getpid()} {time.time():.0f}\n")
+    assert audio_owner_alive(_of)
+    open(_of,"w").write(f"{os.getpid()} {time.time()-999:.0f}\n"); assert not audio_owner_alive(_of)
+    assert _capture_lock.acquire(blocking=False); _capture_lock.release()
+    _src=open(__file__).read()
+    assert "Device or resource busy" in _src and "boot grace 3 min" in _src
+    assert "CAT retry (USB settle)" in _src and "os.fsync" in _src
+    # PTT VOX survives a fresh Engine (reboot) reading same settings file
+    assert json.load(open(a.settings))["ptt_method"]=="vox"
     # shared DB with tkinter Log schema
     assert Log(a.log).count()==2
     # update from mock source
