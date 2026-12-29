@@ -1778,6 +1778,7 @@ class Engine:
         self.psk_rx=""; self._decoding=False; self._capturing=0; self.dt_median=None
         self._tx_slots=set(); self._tx_active_until=0; self._tx_started_at=0
         self._decode_attempted_boundary=0; self._last_rx_boundary=0
+        self._auto_lock=threading.Lock(); self._auto_tick_at=0; self._auto_why_at=0; self._last_auto_step_at=0
         self.version_commit=self._read_commit(); self.bound_ports=[]
         self.spec_row=[0.0]*256; self.spec_rows=[]; self.spec_at=0
         self.peers=Peers(self); self.worked_list=WorkedList(self)
@@ -1978,7 +1979,9 @@ class Engine:
                             self.persist_state(force=self.band!=_old_band)
                     wd=self.settings.get("watchdog_min",6)
                     if self.tx_enabled and wd and time.time()-self.last_present>wd*60:
-                        self.tx_enabled=False; self.radio.ptt(False); self.note("TX watchdog: TX off (operator absent)")
+                        self.tx_enabled=False; self.auto="manual"; self.qso=None; self.radio.ptt(False); self.note("TX watchdog: TX off, Auto CQ/hunt off (operator absent; set watchdog 0 in Settings>TX to disable)",operate=True)
+                if time.time()-self._auto_tick_at>1.0:
+                    self._auto_tick_at=time.time(); self.auto_tick()
                 if self.radio.mode in ("FT8","FT4"):
                     # Slot-scheduled decode: trigger 3.5s before boundary so
                     # capture lead-in (boundary-2s) is never missed. Old
@@ -2110,20 +2113,66 @@ class Engine:
             self.note("TX check: SignaLink PTT LED, TX knob/level, Audio Out = USB codec, "
                       "PTT=VOX in Settings>Radio, radio mode USB (Kenwood MD2, not FSK/FSR), power/ALC",operate=True)
         return ok
-    def auto_step(self,lines):
+    def set_auto(self,a):
+        """Auto CQ/hunt button. Old code only set the flag: TX stayed
+        disabled and start waited for a decode, so with black waterfall /
+        no decodes Auto CQ never transmitted (manual CQ worked because it
+        enables TX itself). Auto CQ now enables TX and starts next slot
+        immediately, decode or no decode."""
+        if a not in ("manual","autocq","autohunt"): a="manual"
+        self.auto=a; self.last_present=time.time()
+        if a=="manual":
+            self.note("Auto off (manual)",operate=True); return
+        self.tx_enabled=True
+        if a=="autocq":
+            self.note("Auto CQ ON: TX enabled, CQ next FT slot (no decode needed)",operate=True)
+            if not self.qso: self.start_qso(None)
+            else: self.note(f"Auto CQ ON: QSO with {self.qso.get('call') or 'CQ'} already in progress",operate=True)
+        else:
+            self.note("Auto hunt ON: TX enabled, waiting for a CQ decode to answer",operate=True)
+    def auto_tick(self):
+        """Decode-independent Auto CQ driver (worker, 1s). If decodes stop
+        (capture/jt9/audio failure, black waterfall) Auto CQ still TXes and
+        repeats/timeouts on slot timing instead of hanging forever."""
+        if self.auto!="autocq": return
         if not self.tx_enabled:
-            if self.auto in ("autocq","autohunt"):
-                pass
+            if time.time()-self._auto_why_at>30:
+                self._auto_why_at=time.time()
+                self.note("Auto CQ not TX: TX disabled (Enable TX / tap Auto CQ again)",operate=True)
             return
-        if self.qso:
-            self.advance_qso(lines); return
-        if self.auto=="autocq":
-            self.start_qso(None)
-        elif self.auto=="autohunt":
-            for l in lines:
-                m=re.search(r"CQ (?:\w+ )?([A-Z0-9/]{3,})",l)
-                if m and m.group(1)!=self.settings.get("call") and not self.worked(m.group(1),self.band):
-                    self.start_qso(m.group(1)); break
+        period=7.5 if self.radio.mode=="FT4" else 15.0
+        if not self.qso:
+            # grace after a TX slot so we don't restart inside our own TX
+            if time.time()<self._tx_active_until: return
+            self.note("Auto CQ: starting CQ (no decode needed)",operate=True)
+            with self._auto_lock:
+                if self.auto=="autocq" and self.tx_enabled and not self.qso:
+                    self.start_qso(None)
+            return
+        # QSO in progress but no decode advance for >1.5 slots: repeat/timeout
+        last=max(self._last_auto_step_at,self._tx_started_at)
+        if last and time.time()-last>period*1.5 and time.time()>=self._tx_active_until:
+            self.note("Auto CQ: no decode advance; repeating on slot timing",operate=True)
+            with self._auto_lock:
+                if self.qso: self.advance_qso([])
+            self._last_auto_step_at=time.time()
+    def auto_step(self,lines):
+        self._last_auto_step_at=time.time()
+        if not self.tx_enabled:
+            if self.auto in ("autocq","autohunt") and time.time()-self._auto_why_at>30:
+                self._auto_why_at=time.time()
+                self.note(f"{self.auto} not TX: TX disabled (Enable TX)",operate=True)
+            return
+        with self._auto_lock:
+            if self.qso:
+                self.advance_qso(lines); return
+            if self.auto=="autocq":
+                self.start_qso(None)
+            elif self.auto=="autohunt":
+                for l in lines:
+                    m=re.search(r"CQ (?:\w+ )?([A-Z0-9/]{3,})",l)
+                    if m and m.group(1)!=self.settings.get("call") and not self.worked(m.group(1),self.band):
+                        self.start_qso(m.group(1)); break
     def _tx_msg(self,msg,mode=None):
         # Operating mode captured at QSO start: if the operator clicked the
         # USB hardware-mode button (radio.mode="USB") while Auto CQ ran, the
@@ -2134,7 +2183,9 @@ class Engine:
         reserved=None
         if op_mode in ("FT8","FT4"):
             period=7.5 if op_mode=="FT4" else 15.0
-            reserved=self._reserve_tx_slot(math.ceil((time.time()+0.05)/period)*period)
+            _b=math.ceil((time.time()+0.05)/period)*period
+            if _b-time.time()<2.0: _b+=period  # encode lead: TX whole next slot, not late
+            reserved=self._reserve_tx_slot(_b)
         def tx():
             try:
                 if op_mode in ("FT8","FT4"):
@@ -2612,8 +2663,11 @@ def make_handler(engine):
                 elif action=="df": e.df=max(0,min(3000,int(b["df"]))); e.persist_state(force=True)
                 elif action=="tx":
                     e.tx_enabled=bool(b.get("on", not e.tx_enabled))
-                    if not e.tx_enabled: r.ptt(False); e.qso=None
-                elif action=="auto": e.auto=b.get("auto","manual")
+                    if not e.tx_enabled:
+                        r.ptt(False); e.qso=None; e.auto="manual"
+                        e.note("HALT TX: TX off, Auto CQ/hunt off",operate=True)
+                    else: e.note("TX enabled",operate=True)
+                elif action=="auto": e.set_auto(b.get("auto","manual"))
                 elif action=="cq":
                     e.tx_enabled=True; e.start_qso(None)
                 elif action=="work":
@@ -3890,6 +3944,20 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
     assert _tx[-1].startswith("K3LR AC9HP R-"), _tx
     e.auto_step(["000000 -10 0.1 1000 ~ AC9HP K3LR RR73"])
     assert e.qso is None and e.log.count()==_logn+1, (e.qso,e.log.count())
+    # Auto CQ start regression: button enables TX + TXes with NO decodes;
+    # HALT clears auto so tick cannot restart it
+    e.auto="manual"; e.tx_enabled=False; e.qso=None; _tx.clear()
+    e.set_auto("autocq")
+    assert e.tx_enabled and e.qso and _tx and _tx[0].startswith("CQ AC9HP EM69"), (e.tx_enabled,e.qso,_tx)
+    assert any("Auto CQ ON" in l for l in e.output), e.output[-3:]
+    e.qso=None; _tx.clear(); e._tx_active_until=0; e.auto_tick()  # decode-independent restart
+    assert e.qso and _tx and _tx[0].startswith("CQ AC9HP"), _tx
+    post("/api/cmd",{"action":"tx","on":False})
+    assert not e.tx_enabled and e.auto=="manual" and e.qso is None, (e.tx_enabled,e.auto,e.qso)
+    _tx.clear(); e.auto_tick(); assert not _tx and e.qso is None
+    post("/api/cmd",{"action":"auto","auto":"autocq"})  # HTTP path, no decodes fed
+    assert e.tx_enabled and e.auto=="autocq" and e.qso, (e.tx_enabled,e.auto,e.qso)
+    e.set_auto("manual"); e.tx_enabled=False; e.qso=None
     print("SELFTEST OK: codecs, radios pty, HTTP+login, logs, PSK31/AFSK RX roundtrip, BBS/connected, map/ALC/GPS guard, power buttons, QRZ mock, FT8 tones mock-ft8code, shared DB, update failure-safe")
     return 0
 
