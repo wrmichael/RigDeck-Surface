@@ -1230,6 +1230,34 @@ def migrate_grid(settings):
         settings["grid"]="EM69"; return True
     return False
 
+# ---------------- WSJT-X UDP log format (matches RigDeck adif.cpp) ----------------
+# NetworkMessage (Qt QDataStream, big-endian): magic 0xADBCCBDA, schema 3, type,
+# client id "RigDeck", then type fields. Strings: u32 byte count + UTF-8.
+# Per logged QSO RigDeck sends heartbeat (0), "QSO Logged" (5), "Logged ADIF"
+# (12), because some logging programs read only one of the two.
+def _wsjtx_msg(mtype, fields=b"", client="RigDeck"):
+    cid=client.encode()
+    return struct.pack(">III",0xADBCCBDA,3,mtype)+struct.pack(">I",len(cid))+cid+fields
+def _wsjtx_str(v):
+    b=str(v or "").encode(); return struct.pack(">I",len(b))+b
+def _wsjtx_time(dt):
+    # QDateTime: Julian day (qint64), ms of day (u32), 1 = UTC
+    epoch=datetime.datetime(1970,1,1,tzinfo=datetime.timezone.utc)
+    ms=int((dt-epoch).total_seconds()*1000)
+    day=ms//86400000
+    return struct.pack(">qIB",day+2440588,ms-day*86400000,1)
+def wsjtx_heartbeat(version=VERSION):
+    return _wsjtx_msg(0,struct.pack(">I",3)+_wsjtx_str(version)+_wsjtx_str(""))
+def wsjtx_qso_logged(call,grid,freq_hz,mode,rst_s,rst_r,comment,name,when,operator,my_call,my_grid):
+    # type 5 fields in RigDeck/WSJT-X order; TX power/exchange/propagation blank
+    f=_wsjtx_time(when)+_wsjtx_str(call)+_wsjtx_str(grid)+struct.pack(">Q",int(freq_hz))
+    f+=_wsjtx_str(mode)+_wsjtx_str(rst_s)+_wsjtx_str(rst_r)+_wsjtx_str("")
+    f+=_wsjtx_str(comment)+_wsjtx_str(name)+_wsjtx_time(when)+_wsjtx_str(operator)
+    f+=_wsjtx_str(my_call)+_wsjtx_str(my_grid)+_wsjtx_str("")+_wsjtx_str("")+_wsjtx_str("")
+    return _wsjtx_msg(5,f)
+def wsjtx_logged_adif(record):
+    return _wsjtx_msg(12,_wsjtx_str("\n<adif_ver:5>3.1.0\n<programid:6>WSJT-X\n<EOH>\n"+record))
+
 # ---------------- RigDeck multi-station (peers / health / worked-before) ----------------
 # Compatible with RigDeck ESP32: UDP broadcast "RIGDECK1 <ip> <call> <ver> <name>" port 47731 every 30s,
 # "RIGDECK1 ?" query; GET /api/peers, /api/health (CORS *), /multi tiles, /api/wl worked-before sync.
@@ -2318,17 +2346,41 @@ class Engine:
                          fields.get("COMMENT","imported")); n+=1
         return n
     def send_netlog(self,call,band,mode,freq,rst_s,rst_r,grid):
-        host=self.settings.get("log_host"); 
+        proto=self.settings.get("log_proto") or "udp-adif"
+        if proto=="none": return "off (file only)"
+        host=self.settings.get("log_host")
         if not host: return "not configured"
+        port=int(self.settings.get("log_port",2237))
         rec=self.adif().splitlines()[-2] if self.log.count() else ""
         try:
-            if self.settings.get("log_proto")=="tcp-adif":
-                with socket.create_connection((host,int(self.settings.get("log_port",2237))),timeout=3) as s:
+            if proto=="tcp-adif":
+                with socket.create_connection((host,port),timeout=3) as s:
                     s.sendall((rec+"\r\n").encode())
+            elif proto=="udp-wsjtx":
+                # name/comment/operator/time from the row just logged, so the
+                # type 5 and the type 12 ADIF describe the same record
+                row=self.log.db.execute("SELECT qso_date,time_on,comment,name,operator FROM qso ORDER BY id DESC LIMIT 1").fetchone()
+                when=utcnow(); comment=""; name=""; operator=self.settings.get("operator","")
+                if row:
+                    try: when=datetime.datetime.strptime(row[0]+row[1],"%Y%m%d%H%M%S").replace(tzinfo=datetime.timezone.utc)
+                    except Exception: pass
+                    comment,name,operator=row[2] or "",row[3] or "",row[4] or operator
+                hz=int(freq)+(int(self.df) if str(mode).upper() in ("FT8","FT4") else 0)
+                pkts=[wsjtx_heartbeat(),
+                      wsjtx_qso_logged(call.upper(),grid,hz,str(mode).upper(),rst_s,rst_r,
+                                       comment,name,when,operator,
+                                       self.settings.get("call",""),self.settings.get("grid","")),
+                      wsjtx_logged_adif(rec)]
+                with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as s:
+                    for pkt in pkts: s.sendto(pkt,(host,port))
             else:
-                socket.socket(socket.AF_INET,socket.SOCK_DGRAM).sendto(rec.encode(),(host,int(self.settings.get("log_port",2237))))
+                socket.socket(socket.AF_INET,socket.SOCK_DGRAM).sendto(rec.encode(),(host,port))
+            label={"tcp-adif":"TCP ADIF","udp-adif":"UDP ADIF","udp-wsjtx":"UDP WSJT-X"}.get(proto,proto)
+            self.note(f"sent {call.upper()} to {host}:{port} ({label})")
             return f"sent to {host}"
-        except Exception as e: return f"failed: {e}"
+        except Exception as e:
+            self.note(f"could not send {call.upper()} to {host}:{port}: {e}")
+            return f"failed: {e}"
     def _kiss_server(self):
         try:
             srv=socket.socket(); srv.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
@@ -2754,7 +2806,7 @@ def make_handler(engine):
                         e.settings[k]=v
                 e.settings["wl_role"]=wl_role_norm(e.settings.get("wl_role"))
                 e.settings["wl_master"]=str(e.settings.get("wl_master") or "").strip()
-                if e.settings.get("log_proto") not in ("udp-adif","tcp-adif"):
+                if e.settings.get("log_proto") not in ("none","udp-adif","tcp-adif","udp-wsjtx"):
                     e.settings["log_proto"]="udp-adif"
                 if "ptt_method" in b:
                     e.set_ptt(b.get("ptt_method"),b.get("source") or "settings-ui")
@@ -3181,7 +3233,7 @@ function render(s){S=s;
    watchdog_min:[[0,'0 (off)'],2,4,6,10,15,30],tx_level:[10,20,30,40,50,60,70,80,90,100],
    ftcw_wpm:[10,15,20,25,30,35,40,45,50],key_wpm:[5,10,15,20,25,30,35,40],
    aprs_freq:[[144390000,'144.390 (NA)'],[144800000,'144.800 (EU)'],[145175000,'145.175'],[144660000,'144.660'],[144930000,'144.930']],
-   log_proto:[['udp-adif','UDP ADIF'],['tcp-adif','TCP ADIF']],
+   log_proto:[['none','Nowhere (file only)'],['tcp-adif','TCP, ADIF text'],['udp-adif','UDP, ADIF text'],['udp-wsjtx','UDP, WSJT-X format']],
    log_port:[2237,2333,12060,52001],kiss_port:[[0,'0 (off)'],8001,8100,52001],
    gps_port:[['','(none)']].concat((s.ports||[]).map(p=>[p,p])),
    alc_target:[60,80,100,120,140,160,180,200],
@@ -3843,9 +3895,47 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
     # worked-before UI + dropdown audit
     assert 'id=wlrole' in html and 'value=standalone' in html and 'value=master' in html and 'value=copy' in html
     assert 'id=wlmaster' in html and 'Worked-before sync' in html and 'id=wlstat' in html
-    assert '<select id=rbaud' in html and 'SETOPTS' in html and "log_proto:[['udp-adif'" in html
+    assert '<select id=rbaud' in html and 'SETOPTS' in html and "log_proto:[['none'" in html
+    assert "['udp-wsjtx','UDP, WSJT-X format']" in html and "['tcp-adif','TCP, ADIF text']" in html
     assert 'last_band:' in html and 'last_mode:' in html and 'gps_port:' in html
     assert wl_role_norm("off")=="standalone" and wl_role_norm("bogus")=="standalone"
+    # UDP WSJT-X log format (RigDeck adif.cpp): heartbeat 0, QSO Logged 5,
+    # Logged ADIF 12, client id RigDeck, QDataStream big-endian
+    # (VM blocks real UDP send, so capture datagrams with a fake socket;
+    # this still exercises the full send_netlog path)
+    _pkts=[]; _realsock=socket.socket
+    class _FakeSock:
+        def __init__(self,*a): pass
+        def __enter__(self): return self
+        def __exit__(self,*a): pass
+        def sendto(self,data,addr): _pkts.append(data); assert addr==("127.0.0.1",2237)
+    _save={k:e.settings.get(k) for k in ("log_host","log_port","log_proto")}; _savedf=e.df
+    e.settings.update(log_host="127.0.0.1",log_port=2237,log_proto="udp-wsjtx"); e.df=830
+    if not e.log.count(): e.log.add("K1ABC","40m","FT8",7074000,"-10","-12","FN42","test")
+    socket.socket=_FakeSock
+    try: _res=e.send_netlog("K1ABC","40m","FT8",7074000,"-10","-12","FN42")
+    finally: socket.socket=_realsock
+    assert _res.startswith("sent") and len(_pkts)==3,(_res,len(_pkts))
+    e.settings.update(_save); e.df=_savedf
+    assert [struct.unpack(">I",_p[8:12])[0] for _p in _pkts]==[0,5,12],_pkts
+    assert all(_p[:4]==bytes.fromhex("adbccbda") and struct.unpack(">I",_p[4:8])[0]==3 for _p in _pkts)
+    def _wstr(_p,_o):
+        _l=struct.unpack(">I",_p[_o:_o+4])[0]; return _p[_o+4:_o+4+_l].decode(),_o+4+_l
+    _cid,_o=_wstr(_pkts[1],12); assert _cid=="RigDeck"
+    _jd,_ms,_spec=struct.unpack(">qIB",_pkts[1][_o:_o+13]); _o+=13; assert _spec==1 and _jd>2460000
+    _call,_o=_wstr(_pkts[1],_o); _grid,_o=_wstr(_pkts[1],_o)
+    _hz=struct.unpack(">Q",_pkts[1][_o:_o+8])[0]; _o+=8
+    _md,_o=_wstr(_pkts[1],_o); _rs,_o=_wstr(_pkts[1],_o); _rr,_o=_wstr(_pkts[1],_o)
+    assert (_call,_grid,_hz,_md,_rs,_rr)==("K1ABC","FN42",7074830,"FT8","-10","-12"),(_call,_grid,_hz,_md,_rs,_rr)
+    for _ in range(3): _x,_o=_wstr(_pkts[1],_o)  # power, comments, name
+    _o+=13  # QSO on time
+    _op,_o=_wstr(_pkts[1],_o); _me,_o=_wstr(_pkts[1],_o); _mg,_o=_wstr(_pkts[1],_o)
+    assert _me==e.settings["call"] and _mg==e.settings["grid"],(_me,_mg)
+    for _ in range(3): _x,_o=_wstr(_pkts[1],_o)  # exchange sent/rcvd, propagation
+    assert _o==len(_pkts[1]),(_o,len(_pkts[1]))
+    assert b"<programid:6>WSJT-X" in _pkts[2] and b"<CALL:" in _pkts[2] and b"<EOR>" in _pkts[2]
+    e.settings["log_proto"]="none"; assert e.send_netlog("K1ABC","40m","FT8",7074000,"-10","-12","FN42")=="off (file only)"
+    e.settings.update(_save)
     # copy sync vs mock RigDeck master variants (exact worklist.cpp replies)
     _mock={"mode":"ok","epoch":424242,"entries":[(1,"N8IE","40m","FT8",20261220),
             (2,"W0EB","40m","FT8",20261221),(3,"KB9BVN","20m","CW",20261222)],"added":[]}
