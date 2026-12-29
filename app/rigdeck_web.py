@@ -3450,7 +3450,18 @@ class Engine:
     def log_qso(self,call,band,mode,freq,rst_s,rst_r,grid,name="",comment="",when=None,df=None):
         # when = QSO start (epoch or datetime): ADIF QSO_DATE/TIME_ON is
         # time ON, not the closing-73 time Log.add stamps by default.
-        self.log.add(call,band,mode,freq,rst_s,rst_r,grid,comment or "RigDeck Web")
+        # COMMENT carries the signal reports + APRS comment (Wayne
+        # 2026-12-29), plus any operator note, each part once. Stored in
+        # the row, so ADIF export, Logbook tab and network log (ADIF and
+        # WSJT-X type 5/12) all carry the same text.
+        _parts=[]
+        if str(rst_s or "").strip() or str(rst_r or "").strip():
+            _parts.append(f"RST sent {rst_s} rcvd {rst_r}")
+        for _extra in (str(self.settings.get("aprs_comment","") or "").strip(),
+                       str(comment or "").strip()):
+            if _extra and _extra not in _parts and _extra not in "; ".join(_parts):
+                _parts.append(_extra)
+        self.log.add(call,band,mode,freq,rst_s,rst_r,grid,"; ".join(_parts) or "RigDeck Web")
         rid=self.log.db.execute("SELECT MAX(id) FROM qso").fetchone()[0]
         self.log.db.execute("UPDATE qso SET name=?,operator=?,my_sig_info=? WHERE id=?",
             (name,self.settings.get("operator",""),self.settings.get("my_sig_info",""),rid))
@@ -4576,8 +4587,8 @@ async function logManual(){let r=await post('/api/log_manual',{call:lcall.value,
  $('lmsg').textContent=r.ok?('Logged #'+r.id+(r.dupe?' (DUPE on band)':'')):'Failed';refresh()}
 async function sendMacro(t){let r=await post('/api/macro',{text:t,call:lcall.value,rst:lrsts.value});alert(r.text+' via '+r.via)}
 async function loadLog(){let rows=await (await fetch('/api/log')).json();
- $('logtbl').innerHTML='<table><tr><th>Call</th><th>Band</th><th>Mode</th><th>MHz</th><th>Date</th><th></th></tr>'+
- rows.map(r=>`<tr><td>${r.call}</td><td>${r.band}</td><td>${r.mode}</td><td>${(r.freq_hz/1e6).toFixed(6)}</td><td>${r.qso_date} ${r.time_on}</td>
+ $('logtbl').innerHTML='<table><tr><th>Call</th><th>Band</th><th>Mode</th><th>MHz</th><th>RST s/r</th><th>Comment</th><th>Date</th><th></th></tr>'+
+ rows.map(r=>`<tr><td>${r.call}</td><td>${r.band}</td><td>${r.mode}</td><td>${(r.freq_hz/1e6).toFixed(6)}</td><td>${r.rst_sent}/${r.rst_rcvd}</td><td>${(r.comment||'').replace(/&/g,'&amp;').replace(/</g,'&lt;')}</td><td>${r.qso_date} ${r.time_on}</td>
  <td><button onclick="post('/api/log_delete',{id:${r.id}}).then(loadLog)">Delete</button></td></tr>`).join('')+'</table>'}
 async function connectRadio(){let r=await post('/api/radio_connect',{radio:rsel.value,port:rport.value,
  baud:rbaud.value,ptt_method:rptt.value,ptt_explicit:pttDirty?1:0,audio_in:rain.value,audio_out:raout.value});
@@ -4900,6 +4911,16 @@ def sim_two_units(seed=20261229,count=24,verbose=False,mode="FT8"):
         for frag in (b"PJ4/K1ABC",b"FK52",b"FT8",b"-07",b"-12",b"AC9HP",b"EM69"):
             assert frag in _joined,frag
         assert struct.pack(">Q",14074000+830) in _pkts[1][0]  # freq incl df
+        # COMMENT = signal reports + APRS comment, in row, ADIF and netlog
+        _cmt=A.log.db.execute("SELECT comment FROM qso ORDER BY id DESC LIMIT 1").fetchone()[0]
+        assert _cmt=="RST sent -07 rcvd -12; RigDeck Web",_cmt
+        assert f"<COMMENT:{len(_cmt)}>{_cmt}" in A.adif()
+        assert _cmt.encode() in _pkts[1][0] and _cmt.encode() in _pkts[2][0]
+        A.settings["aprs_comment"]="AC9HP RigDeck"
+        A.log_qso("DL2XYZ","20m","SSB",14250000,"59","57","JO62",comment="nice chat")
+        _cmt=A.log.db.execute("SELECT comment FROM qso ORDER BY id DESC LIMIT 1").fetchone()[0]
+        assert _cmt=="RST sent 59 rcvd 57; AC9HP RigDeck; nice chat",_cmt
+        A.settings["aprs_comment"]="RigDeck Web"
         # PSK Reporter packet carries sender/grid/receiver
         fresh(A); A.pskreporter.queue.clear(); A.pskreporter.last_reported.clear()
         A.pskreporter.add_decodes([line("CQ VK2ABC/MM QF56",-13,1200)],
