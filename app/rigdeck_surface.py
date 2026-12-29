@@ -16,6 +16,26 @@ DEMO_CALLS = ["W1AW","K3LR","N8IE","KB9BVN","W0EB","KG5ZID","DL7ABC","JA1XYZ","G
 
 def utcnow(): return datetime.datetime.now(datetime.timezone.utc)
 
+VERSION = "surface-1.0.0"
+def read_commit(paths=None):
+    """Commit recorded by the web Update button (.rigdeck-commit beside the
+    app, or ~/.rigdeck-commit); '' if never updated that way."""
+    if paths is None:
+        paths = (os.path.join(os.path.dirname(os.path.abspath(__file__)), ".rigdeck-commit"),
+                 os.path.expanduser("~/.rigdeck-commit"))
+    for p in paths:
+        try:
+            c = open(p).read().strip().split()
+            if c: return c[0]
+        except Exception: pass
+    return ""
+def startup_line(commit=None):
+    """One line logged at GUI startup (journal + activity list) so a log
+    bundle always says which build was running (Wayne, 2026-12-29)."""
+    if commit is None: commit = read_commit()
+    return (f"RigDeck Surface {VERSION} commit={commit or '(none)'} "
+            f"started {utcnow().isoformat()}")
+
 class Log:
     """SQLite QSO log shared by every HTTP/engine/GUI thread.
 
@@ -211,13 +231,22 @@ def selftest():
     assert not web_owns_audio()
     open(os.environ["RIGDECK_AUDIO_OWNER"],"w").write(f"{os.getpid()} {time.time():.0f}\n")
     assert web_owns_audio()
-    print("SELFTEST OK: log+ADIF, demo CAT, demo decoder, waterfall")
+    # Startup version line: commit from .rigdeck-commit, '(none)' without one
+    _cf=os.path.join(tempfile.mkdtemp(),".rigdeck-commit"); open(_cf,"w").write("abc1234def\n")
+    assert read_commit([_cf])=="abc1234def" and read_commit([_cf+".missing"])==""
+    assert startup_line("abc1234def").startswith(
+        "RigDeck Surface "+VERSION+" commit=abc1234def started ")
+    assert "commit=(none)" in startup_line("")
+    print("SELFTEST OK: log+ADIF, demo CAT, demo decoder, waterfall, startup version")
     return 0
 
 def gui(args):
     import tkinter as tk
     from tkinter import ttk, messagebox, filedialog
-    root=tk.Tk(); root.title("RigDeck Surface"); root.configure(bg="#101820")
+    _commit=read_commit(); _startup=startup_line(_commit)
+    print(_startup, flush=True)  # journal: which build started
+    root=tk.Tk(); root.title(f"RigDeck Surface {VERSION}" + (f" @{_commit[:7]}" if _commit else ""))
+    root.configure(bg="#101820")
     if args.fullscreen: root.attributes("-fullscreen", True)
     else: root.geometry("1280x800")
     log=Log(args.log)
@@ -260,7 +289,8 @@ def gui(args):
     threading.Thread(target=worker,daemon=True).start()
     def refresh_hdr():
         hdr.config(text=f"{cat.freq/1e6:.6f} MHz  {state['band']}  {cat.mode}   "
-                        f"{utcnow():%H:%M:%S} UTC   {'DEMO (no radio)' if cat.demo else cat.port}   Log: {log.count()}")
+                        f"{utcnow():%H:%M:%S} UTC   {'DEMO (no radio)' if cat.demo else cat.port}   Log: {log.count()}"
+                        f"   {VERSION}" + (f" @{_commit[:7]}" if _commit else ""))
         root.after(500,refresh_hdr)
     def draw_wf():
         wf.delete("all"); w=max(wf.winfo_width(),400); row=shared["row"] or waterfall_row()
@@ -386,6 +416,7 @@ def gui(args):
     if args.screenshot:
         root.after(2500,lambda:(subprocess.run(["import","-window","root",args.screenshot]),root.destroy()))
     refresh_hdr(); draw_wf(); decode_cycle()
+    activity.insert("end",_startup)
     activity.insert("end","RigDeck Surface ready — DEMO mode" if cat.demo else f"Radio CAT on {cat.port}")
     root.mainloop()
 

@@ -80,6 +80,25 @@ except Exception:  # standalone fallback (same schema/conventions)
     def audio_row(width=96, seconds=0.25): return None
 
 VERSION = "web-1.0.0"
+def read_commit(paths=None):
+    """Commit recorded by the Update button (.rigdeck-commit beside the
+    app, or ~/.rigdeck-commit); '' if never updated that way."""
+    if paths is None:
+        paths = (os.path.join(os.path.dirname(os.path.abspath(__file__)),".rigdeck-commit"),
+                 os.path.expanduser("~/.rigdeck-commit"))
+    for p in paths:
+        try:
+            c=open(p).read().strip().split()
+            if c: return c[0]
+        except Exception: pass
+    return ""
+def startup_line(commit=None):
+    """One line logged at startup (journal + diagnostics, pinned at the top
+    of the diagnostics log) so a log bundle always says which build was
+    running (Wayne, 2026-12-29)."""
+    if commit is None: commit=read_commit()
+    return (f"RigDeck Web {VERSION} commit={commit or '(none)'} "
+            f"started {utcnow().isoformat()}")
 FT4_FREQ = {"160m":1840000,"80m":3575000,"60m":5357000,"40m":7047500,"30m":10140000,
             "20m":14080000,"17m":18104000,"15m":21140000,"12m":24919000,"10m":28180000,"6m":50318000,"2m":144170000}
 FTCW_FREQ = {"160m":1835000,"80m":3565000,"40m":7065000,"30m":10125000,"20m":14065000,
@@ -844,7 +863,7 @@ def journal_text(unit=None, lines=500):
         if len(out2)>len(out): out=out2
     return out or "(empty journal)"
 def sysinfo_text(engine):
-    lines=[f"RigDeck Web {VERSION} commit={engine.version_commit or '(none)'}",
+    lines=[getattr(engine,"startup_line","") or startup_line(engine.version_commit),
            f"UTC {utcnow().isoformat()}  radio={engine.radio.status} freq={engine.radio.freq} mode={engine.radio.mode}",
            f"log_db={engine.log_path} count={engine.log.count()} settings={engine.settings_path}",
            f"audio in={engine.audio_in} ({engine.audio_in_label}) out={engine.audio_out} ({engine.audio_out_label})",
@@ -883,7 +902,13 @@ def collect_log(engine, name):
                 f"\nptt={engine.radio.ptt_method} tx_enabled={engine.tx_enabled} auto={engine.auto} tx_level={engine.settings.get('tx_level')} last_tx={getattr(engine,'last_tx','')}"
                 f"\ncapture devices: {list_audio_devices('capture',force=True)}"
                 f"\nplayback devices: {list_audio_devices('playback',force=True)}")
-    if name in ("activity","diagnostics"): return "\n".join(engine.activity)
+    if name in ("activity","diagnostics"):
+        # Startup version line pinned first: activity truncates to the last
+        # 200 lines, so without this the build that started vanishes.
+        lines=list(engine.activity)
+        head=getattr(engine,"startup_line","") or startup_line(getattr(engine,"version_commit",""))
+        if not lines or not lines[0].startswith(head): lines=[head]+lines
+        return "\n".join(lines)
     if name=="decodes": return "\n".join(engine.decodes)
     if name=="settings": return json.dumps(_redact(engine.settings),indent=1,default=str)
     if name=="logbook": return engine.adif()
@@ -2526,7 +2551,9 @@ class Engine:
         except Exception: self.df=1500
         self._persisted_state=None; self._persist_at=0
         self.persist_state(force=True)  # save CAT-derived/saved state for next boot
-        self.decodes=[]; self.activity=[f"RigDeck Web {VERSION} ready — {self.radio.status}",
+        self.version_commit=self._read_commit()
+        self.startup_line=startup_line(self.version_commit)
+        self.decodes=[]; self.activity=[f"{self.startup_line} — {self.radio.status}",
             f"Audio in {self.audio_in or 'NONE'} ({self.audio_in_label}); out {self.audio_out or 'default'} ({self.audio_out_label})"]
         self.activity += [f"CAT {d}" for d in self.radio.diag]
         self.activity.append(self._restore_note)
@@ -2552,7 +2579,7 @@ class Engine:
         self._ft_queue_lock=threading.Lock(); self._ft_queued=set(); self._ft_seen=set()
         self._depth_cap=3; self._ft_row_at=0.0; self._ft_mode=None
         self._auto_lock=threading.Lock(); self._auto_tick_at=0; self._auto_why_at=0; self._last_auto_step_at=0
-        self.version_commit=self._read_commit(); self.bound_ports=[]
+        self.bound_ports=[]
         self.spec_row=[0.0]*256; self.spec_rows=[]; self.spec_at=0
         self._last_capture_row_at=0.0
         self.peers=Peers(self); self.worked_list=WorkedList(self)
@@ -2612,12 +2639,7 @@ class Engine:
           "ser":not self.radio.demo,"civ":not self.radio.demo,"aud":not self.radio.demo,
           "clk":bool(time_sync_status()["synced"]),"wd":False,"txon":bool(self.radio.tx),"txen":bool(self.tx_enabled),
           "freq":self.radio.freq,"band":self.band}
-    def _read_commit(self):
-        for p in (os.path.join(os.path.dirname(os.path.abspath(__file__)),".rigdeck-commit"),
-                  os.path.expanduser("~/.rigdeck-commit")):
-            try: return open(p).read().strip()
-            except Exception: pass
-        return ""
+    def _read_commit(self): return read_commit()
     def _migrate(self):
         # Extra columns/tables only; tkinter app ignores them, schema compatible.
         cols=[r[1] for r in self.log.query("PRAGMA table_info(qso)")]
@@ -4228,6 +4250,7 @@ def make_handler(engine):
 def serve(args):
     engine=Engine(args)
     srv=ThreadingHTTPServer((args.bind,args.port), make_handler(engine))
+    print(engine.startup_line, flush=True)  # journal: which build started
     print(f"RigDeck Web {VERSION} on http://{args.bind}:{args.port}/  {engine.radio.status}", flush=True)
     srv.serve_forever()
 
@@ -5421,6 +5444,18 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
     assert any("LOGGED NEWEST1" in l for l in st["diagnostics"])
     assert any("DEBUG-ONLY-TEST" in l for l in st["diagnostics"])
     assert "DEBUG-ONLY-TEST" in collect_log(e,"diagnostics")
+    # Startup version line: first diagnostics line, pinned past truncation
+    assert e.activity[0].startswith(e.startup_line), e.activity[0]
+    assert e.startup_line.startswith(f"RigDeck Web {VERSION} commit=")
+    assert collect_log(e,"diagnostics").splitlines()[0].startswith(e.startup_line)
+    assert collect_log(e,"sysinfo").splitlines()[0]==e.startup_line
+    _saved_activity=e.activity; e.activity=["later line"]*300
+    assert collect_log(e,"diagnostics").splitlines()[0]==e.startup_line
+    e.activity=_saved_activity
+    _cf=os.path.join(tempfile.mkdtemp(),".rigdeck-commit"); open(_cf,"w").write("abc1234def\n")
+    assert read_commit([_cf])=="abc1234def" and read_commit([_cf+".missing"])==""
+    assert "commit=abc1234def" in startup_line("abc1234def")
+    assert "commit=(none)" in startup_line("")
     # PTT VOX persists/applies via settings without Connect; refresh must not clobber
     assert "radioDirty" in html and "ptt_method:this.value" in html
     r=post("/api/settings",{"ptt_method":"vox"})
@@ -6128,6 +6163,7 @@ if __name__=="__main__":
     class Args: pass
     ea=Args(); ea.__dict__.update(a.__dict__); ea.port=a.port_serial
     engine=Engine(ea)
+    print(engine.startup_line, flush=True)  # journal: which build started
     bound=bind_servers(engine,a.bind,(a.port,a.fallback_port))
     engine.bound_ports=[port for port,srv,err in bound if srv]
     for port,srv,err in bound:
