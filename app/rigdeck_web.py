@@ -1791,7 +1791,7 @@ HTML = r"""<!DOCTYPE html><html><head><meta charset=utf-8>
 body{background:#101820;color:#cfe8ff;font-family:DejaVu Sans,Arial,sans-serif;margin:8px}
 #hdr{color:#ffd75e;font-weight:bold;font-size:20px;padding:6px 0}
 button{background:#1d3a52;color:#fff;border:1px solid #3a5a7a;padding:12px 14px;margin:3px;font-weight:bold;font-size:15px;cursor:pointer}
-button.on{background:#a02020} button.sel{background:#2a6a9a}
+button.on,button.sel{background:#f6b93b;border-color:#f6b93b;color:#1a1300} button.txon{background:#ff5b5b;border-color:#ff5b5b;color:#2a0000}
 canvas{width:100%;height:180px;background:#081018;display:block}
 #list{background:#0c141c;height:220px;overflow:auto;font-family:monospace;font-size:14px;padding:6px;white-space:pre-wrap}
 #list div{cursor:pointer;padding:1px} #list div:hover{background:#1d3a52}
@@ -1816,9 +1816,9 @@ table{border-collapse:collapse} td,th{border:1px solid #3a5a7a;padding:4px 8px}
 <button id=upd onclick="doUpdate()">Update</button>
 </div>
 <div class=row>
-<button onclick="setAuto('manual')">Manual</button>
-<button onclick="setAuto('autocq')">Auto CQ</button>
-<button onclick="setAuto('autohunt')">Auto hunt</button>
+<button id=auto-manual onclick="setAuto('manual')">Manual</button>
+<button id=auto-autocq onclick="setAuto('autocq')">Auto CQ</button>
+<button id=auto-autohunt onclick="setAuto('autohunt')">Auto hunt</button>
 <span id=autost style="padding:12px"></span><span id=updstat style="padding:12px"></span>
 </div>
 <div class=row id=bands></div><div class=row id=modes></div>
@@ -1912,15 +1912,16 @@ async function doUpdate(){if(!confirm('Download latest RigDeck-Surface from GitH
  $('updstat').textContent='Updating…';let r=await post('/api/update',{});$('updstat').textContent=r.message;
  if(r.ok)setTimeout(()=>location.reload(),6000)}
 const TABS=[['operate','Operate'],['logger','SSB/CW Log'],['logbook','Logbook'],['psk','PSK31'],['aprs','Packet/APRS'],['trainer','CW Trainer'],['radio','Radio'],['map','Map'],['bbs','BBS/Packet'],['logs','Logs'],['settings','Settings']];
-$('tabs').innerHTML=TABS.map(t=>`<button onclick="showTab('${t[0]}')">${t[1]}</button>`).join('');
-function showTab(t){document.querySelectorAll('.tab').forEach(x=>x.classList.remove('on'));$('tab-'+t).classList.add('on');if(t=='logbook')loadLog();if(t=='logs')loadLogs();if(t=='map')loadMap()}
+$('tabs').innerHTML=TABS.map(t=>`<button id="tabbtn-${t[0]}" class="${t[0]=='operate'?'on':''}" onclick="showTab('${t[0]}')">${t[1]}</button>`).join('');
+function showTab(t){document.querySelectorAll('.tab').forEach(x=>x.classList.remove('on'));$('tab-'+t).classList.add('on');TABS.forEach(x=>$('tabbtn-'+x[0]).className=x[0]==t?'on':'');if(t=='logbook')loadLog();if(t=='logs')loadLogs();if(t=='map')loadMap()}
 function render(s){S=s;
  $('hdr').textContent=`${s.freq_mhz} MHz  ${s.band}  ${s.mode}   ${s.utc} UTC   ${s.no_radio?'NO RADIO — '+s.radio_status:s.radio_status}   Log: ${s.log_count}   ${s.version}${s.commit?' @'+s.commit:''}`+
   (s.time_sync&&!s.time_sync.synced?'   ⚠ CLOCK NOT NTP-SYNCED':'')+
   (s.time_sync&&s.time_sync.offset_s!=null?'   NTP offset '+s.time_sync.offset_s.toFixed(3)+'s':'');
  if($('timesync'))$('timesync').textContent='Time sync: '+(s.time_sync?.synced?'NTP synced':'NOT synced')+
   ' offset='+(s.time_sync?.offset_s??'?')+'s server='+(s.time_sync?.server||'?')+' '+(s.time_sync?.warning||'');
- $('txbtn').textContent=s.tx_enabled?'HALT TX':'Enable TX';$('txbtn').className=s.tx_enabled?'on':'';
+ $('txbtn').textContent=s.tx_enabled?'HALT TX':'Enable TX';$('txbtn').className=s.tx_enabled?'txon':'';
+ ['manual','autocq','autohunt'].forEach(a=>$('auto-'+a).className=s.auto==a?'on':'');
  $('autost').textContent='Mode: '+s.auto+(s.watchdog_left!=null?'  TX watchdog '+Math.ceil(s.watchdog_left/60)+'m':'');
  $('updstat').textContent=s.update_status||'';
  $('list').innerHTML=s.decodes.concat(s.activity).map(l=>`<div onclick="pick(this)">${l.replace(/</g,'&lt;')}</div>`).join('');
@@ -2253,6 +2254,7 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
     bad=do_update(e, base=os.path.join(tmp,"nonexistent"), restart=False)
     assert not bad["ok"] and "kept" in bad["message"]
     srv.server_close()
+    assert "#f6b93b" in HTML and "auto-autocq" in HTML and "txon" in HTML  # RigDeck amber active / red TX
     print("SELFTEST OK: codecs, radios pty, HTTP+login, logs, PSK31/AFSK RX roundtrip, BBS/connected, map/ALC/GPS guard, QRZ mock, FT8 tones mock-ft8code, shared DB, update failure-safe")
     return 0
 
