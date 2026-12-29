@@ -644,7 +644,7 @@ def audio_score(name):
     for w in AUDIO_BAD:
         if w in n: score-=20
     return score
-_audio_cache={}
+_audio_cache={}; _audio_cache_lock=threading.Lock(); _audio_refreshing=set()
 # Single audio-capture owner: web process claims this file (pid+heartbeat);
 # tkinter GUI checks it and must not capture audio or open CAT while web runs
 # (both grabbing plughw / ttyUSB caused "Device or resource busy" + CAT
@@ -665,10 +665,25 @@ def audio_owner_alive(path=None):
         os.kill(int(pid),0); return True
     except Exception: return False
 def list_audio_devices(kind="capture", force=False):
-    """kind: capture (arecord) or playback (aplay). Cached 30s."""
+    """kind: capture (arecord) or playback (aplay). Cached 30s,
+    stale-while-revalidate: /api/state polls every 1s from the browser,
+    and when the cache expired every overlapping poll ran arecord/aplay
+    -l (5s timeout each) at once -- a thundering herd on the Pi that
+    starved jt9 and stalled the decode list (Wayne: stopped updating).
+    A stale hit returns immediately; one background thread refreshes."""
     now=time.time()
     hit=_audio_cache.get(kind)
-    if hit and not force and now-hit[0]<30: return hit[1]
+    if hit and not force:
+        if now-hit[0]<30: return hit[1]
+        with _audio_cache_lock:
+            if kind not in _audio_refreshing:
+                _audio_refreshing.add(kind)
+                def _refresh(kind=kind):
+                    try: list_audio_devices(kind,force=True)
+                    finally:
+                        with _audio_cache_lock: _audio_refreshing.discard(kind)
+                threading.Thread(target=_refresh,daemon=True).start()
+        return hit[1]
     tool="arecord" if kind=="capture" else "aplay"
     devices=[]
     try:
@@ -764,10 +779,20 @@ def parse_timedatectl(show_text, status_text=""):
     return {"synced":synced,"ntp":kv.get("NTP","").lower()=="yes",
             "offset_s":offset,"server":server,"timezone":kv.get("Timezone",""),
             "warning":("" if synced else "CLOCK NOT NTP-SYNCED — FT8 decodes will fail; check internet/NTP")}
-_time_sync_cache=[0,None]
+_time_sync_cache=[0,None]; _time_sync_lock=threading.Lock(); _time_sync_refreshing=[False]
 def time_sync_status(force=False):
     now=time.time()
-    if not force and _time_sync_cache[1] and now-_time_sync_cache[0]<30:
+    if not force and _time_sync_cache[1]:
+        if now-_time_sync_cache[0]<30: return _time_sync_cache[1]
+        # stale-while-revalidate (see list_audio_devices): timedatectl
+        # subprocesses must never block /api/state polling.
+        with _time_sync_lock:
+            if not _time_sync_refreshing[0]:
+                _time_sync_refreshing[0]=True
+                def _refresh():
+                    try: time_sync_status(force=True)
+                    finally: _time_sync_refreshing[0]=False
+                threading.Thread(target=_refresh,daemon=True).start()
         return _time_sync_cache[1]
     show=status=""
     try:
@@ -2379,6 +2404,7 @@ class Engine:
         if getattr(self,"_grid_migrated",False):
             self.activity.append("Grid migrated EM78 -> EM69 (old wrong default); CQ/PSK Reporter now EM69")
         self.output=[]  # Operate feed ONLY: decodes + QSO lines, newest first in UI.
+        self._output_at=0  # epoch of last Operate line (decode freshness in UI)
         # activity = diagnostics/debug (CAT, audio, jt9 stats, peers, errors);
         # shown in Logs/Diagnostics tab, never on Operate.
         self.qso=None; self.last_present=time.time(); self.lock=threading.Lock()
@@ -2512,6 +2538,7 @@ class Engine:
             self.activity.append(msg); self.activity=self.activity[-200:]
             if operate:
                 self.output.append(msg); self.output=self.output[-300:]
+                self._output_at=time.time()
     def add_decodes(self,lines):
         if not lines: return
         with self.lock:
@@ -2519,6 +2546,7 @@ class Engine:
             self.decodes=(self.decodes+list(lines))[-200:]
             self.output=[l for l in self.output if "[DEMO]" not in l]
             self.output=(self.output+list(lines))[-300:]
+            self._output_at=time.time()
     def spec_json(self):
         """Cached /api/spec payload. Rows go out as ints 0..100, last 110
         only (canvas shows at most 110): 220x256 floats re-serialized on
@@ -3312,7 +3340,7 @@ class Engine:
           "radio_mode_warning":self.radio.mode_warning,
           "tx_enabled":self.tx_enabled,"auto":self.auto,"df":self.df,"last_tx":self.last_tx,"log_count":self.log.count(),
           "decodes":self.decodes[-60:],"activity":self.activity[-60:],"diagnostics":self.activity[-60:],
-          "output":list(reversed(self.output[-120:])),"qso":self.qso,"qso_status":self.qso_status(),
+          "output":list(reversed(self.output[-120:])),"output_at":self._output_at,"qso":self.qso,"qso_status":self.qso_status(),
           "settings":_redact(self.settings),"bbs":self.bbs.msgs[-50:],"conn":self.conn,"psk_rx":self.psk_rx,"jtty_rx":self.jtty_rx[-50:],"radios":[{"id":r[0],"name":r[1],"family":r[2],"baud":r[3],"note":r[5]} for r in RADIOS],
           "ports":Radio.find_ports(),"bands":[b[0] for b in ALL_BANDS],"modes":ALL_MODES,
           "radio_diag":self.radio.diag,"ptt_method":self.radio.ptt_method,"bound_ports":self.bound_ports,
@@ -4125,6 +4153,8 @@ async function copyText(t,btn){try{await navigator.clipboard.writeText(t)}
  catch(e){let ta=document.createElement('textarea');ta.value=t;document.body.appendChild(ta);
   ta.select();document.execCommand('copy');ta.remove()}
  if(btn){let o=btn.textContent;btn.textContent='Copied';setTimeout(()=>btn.textContent=o,1500)}}
+async function fetchJson(url,ms){let c=new AbortController(),t=setTimeout(()=>c.abort(),ms||4000);
+ try{let r=await fetch(url,{cache:'no-store',signal:c.signal});return await r.json()}finally{clearTimeout(t)}}
 async function post(p,b){let r=await fetch(p,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b||{})});return r.json()}
 async function cmd(a,extra){let r=await post('/api/cmd',Object.assign({action:a},extra||{}));if(r.state)render(r.state);else refresh()}
 function setAuto(a){cmd('auto',{auto:a})}
@@ -4175,7 +4205,8 @@ function render(s){S=s;let jr=document.getElementById('jttyrx');
   ' offset='+(s.time_sync?.offset_s??'?')+'s server='+(s.time_sync?.server||'?')+' '+(s.time_sync?.warning||'');
  $('txbtn').textContent=s.tx_enabled?'HALT TX':'Enable TX';$('txbtn').className=s.tx_enabled?'txon':'';
  ['manual','autocq','autohunt'].forEach(a=>$('auto-'+a).className=s.auto==a?'on':'');
- $('autost').textContent='Mode: '+s.auto+(s.watchdog_left!=null?'  TX watchdog '+Math.ceil(s.watchdog_left/60)+'m':'');
+ $('autost').textContent='Mode: '+s.auto+(s.watchdog_left!=null?'  TX watchdog '+Math.ceil(s.watchdog_left/60)+'m':'')+
+  (s.output_at?'  · decodes updated '+new Date(s.output_at*1000).toTimeString().slice(0,8):'');
  {const q=s.qso_status||{},esc=t=>String(t??'').replace(/</g,'&lt;');
   $('qsost').className=q.tx_now?'tx':(q.active?'qso':'');
   let h=`<span class=big>${esc(q.headline||'NO QSO')}</span>`;
@@ -4190,9 +4221,15 @@ function render(s){S=s;let jr=document.getElementById('jttyrx');
   } else if(!q.tx_enabled)h+=' · TX disabled';
   $('qsost').innerHTML=h}
  $('updstat').textContent=s.update_status||'';
- // Operate = decodes/QSO only, newest first; diagnostics are in Logs/Diag
- $('list').innerHTML=(s.output||s.decodes.slice().reverse()).map(l=>`<div onclick="pick(this)">${l.replace(/</g,'&lt;')}</div>`).join('');
- $('list').scrollTop=0;
+ // Operate = decodes/QSO only, newest first (state() reverses the
+ // chronological feed; newest slot batch on top). Only re-render when
+ // the feed actually changed: rebuilding every 1s poll reset scroll
+ // and selection and could look frozen between slots.
+ {let lines=(s.output||s.decodes.slice().reverse()).map(l=>String(l));
+  let sig=lines.length+'|'+(lines[0]||'')+'|'+(lines[lines.length-1]||'');
+  if(sig!==window._listSig){window._listSig=sig;
+   $('list').innerHTML=lines.map(l=>`<div onclick="pick(this)">${l.replace(/</g,'&lt;')}</div>`).join('');
+   $('list').scrollTop=0}}
  $('bands').innerHTML=s.bands.map(b=>`<button class="${b==s.band?'sel':''}" onclick="cmd('band',{band:'${b}'})">${b}</button>`).join('');
  $('modes').innerHTML=s.modes.map(m=>`<button class="${m==s.mode?'sel':''}" onclick="cmd('mode',{mode:'${m}'})">${m}</button>`).join('');
  $('macros').innerHTML=(s.settings.macros||[]).map(m=>`<button onclick="sendMacro('${m[1].replace(/'/g,"")}')">${m[0]}</button>`).join('');
@@ -4253,7 +4290,7 @@ function wfColor(v){const s=[[0,0,0],[10,20,110],[20,150,190],[240,220,60],[255,
  return `rgb(${s[i].map((c,k)=>Math.round(c+(s[i+1][k]-c)*f)).join(',')})`}
 let _specAt=-1,_specDf=-1,_specBusy=0;
 async function drawSpec(){if(_specBusy)return;_specBusy=1;
- let r;try{r=await (await fetch('/api/spec')).json()}catch(e){_specBusy=0;return}_specBusy=0;
+ let r;try{r=await fetchJson('/api/spec',3000)}catch(e){_specBusy=0;return}_specBusy=0;
  if(r.at===_specAt&&r.df===_specDf)return;_specAt=r.at;_specDf=r.df;
  let c=$('wf'),x=c.getContext('2d');
  x.fillStyle='#000';x.fillRect(0,0,c.width,c.height);
@@ -4272,7 +4309,15 @@ async function drawSpec(){if(_specBusy)return;_specBusy=1;
 $('wf').onclick=e=>{let r=e.target.getBoundingClientRect();
  let hz=Math.round((e.clientX-r.left)/r.width*3000/10)*10;
  if(hz>=200&&hz<=2900)cmd('df',{df:hz})};
-async function refresh(){render(await (await fetch('/api/state')).json())}
+let _refreshBusy=0;
+async function refresh(){if(_refreshBusy)return;_refreshBusy=1;
+ // Single-flight + timeout: setInterval(refresh,1000) with no guard
+ // piled up overlapping /api/state fetches whenever the Pi was busy
+ // (jt9 + cache-expiry subprocesses); browsers cap ~6 connections per
+ // host, so state+spec starved and the decode list stopped updating.
+ // A hung fetch now aborts and the next poll retries.
+ try{render(await fetchJson('/api/state',4000))}catch(e){}finally{_refreshBusy=0}}
+function pollRefresh(){refresh().finally(()=>setTimeout(pollRefresh,1000))}
 async function logManual(){let r=await post('/api/log_manual',{call:lcall.value,mhz:lmhz.value,mode:lmode.value,
  rst_sent:lrsts.value,rst_rcvd:lrstr.value,name:lname.value,grid:lgrid.value,comment:lcomment.value});
  $('lmsg').textContent=r.ok?('Logged #'+r.id+(r.dupe?' (DUPE on band)':'')):'Failed';refresh()}
@@ -4345,7 +4390,10 @@ async function qrzLookup(force){let call=lcall.value.trim().toUpperCase();lcall.
  finally{_qrzBusy=0}}
 async function alcAuto(){let r=await post('/api/alc',{});alert(JSON.stringify(r))}
 async function gpsClock(){let r=await post('/api/gps_clock',{});alert(JSON.stringify(r))}
-refresh();setInterval(refresh,1000);setInterval(drawSpec,300);
+pollRefresh();setInterval(drawSpec,300);
+document.addEventListener('visibilitychange',()=>{if(!document.hidden){refresh();drawSpec()}});
+window.addEventListener('pageshow',()=>{refresh();drawSpec()});
+window.addEventListener('focus',()=>refresh());
 document.addEventListener('click',()=>post('/api/cmd',{action:'present'}));
 </script></body></html>"""
 
@@ -5055,6 +5103,25 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
         "../image/pi/rigdeck-web.service")).read()
     assert not any(l.startswith("CapabilityBoundingSet=") for l in _unit.splitlines())
     assert "s.output" in html and "$('list').scrollTop=0" in html
+    # newest batch on top + freshness + refresh cannot pile up/stall
+    e.add_decodes(["012215 -10 0.1 1100 ~ CQ OLDER1 EM78",
+                   "012215 -11 0.1 1200 ~ CQ OLDER2 EM78"])
+    e.add_decodes(["012230 -10 0.1 1100 ~ CQ NEWER1 EM78"])
+    st=json.load(get("/api/state"))
+    _idx=[next(i for i,l in enumerate(st["output"]) if c in l)
+          for c in ("NEWER1","OLDER1","OLDER2")]
+    assert _idx[0]<_idx[1] and _idx[0]<_idx[2], st["output"][:6]  # newest slot first
+    assert st["output_at"]>0
+    assert "pollRefresh" in html and "_refreshBusy" in html and "AbortController" in html
+    assert "visibilitychange" in html and "_listSig" in html
+    assert "refresh();setInterval(refresh" not in html
+    # stale caches return immediately (no subprocess herd in /api/state)
+    _fake=[{"device":"plughw:99,0","name":"stale-test","card":99,"dev":0,"score":0}]
+    _audio_cache["capture"]=(0,_fake)
+    assert list_audio_devices("capture") is _fake
+    _ts_fake={"synced":True,"offset_s":0.0,"server":"stale-test","warning":""}
+    _time_sync_cache[0]=0; _time_sync_cache[1]=_ts_fake
+    assert time_sync_status() is _ts_fake
     assert "time_sync" in json.load(get("/api/state"))
     assert "time" in [l["name"] for l in json.load(get("/api/logs"))["logs"]]
     # DT parse + wav trim + no-DEMO-interleave guard
