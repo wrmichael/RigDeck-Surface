@@ -60,6 +60,8 @@ PY
 # wizard, which kept the setup AP from ever appearing. Bake in US + on.
 printf 'REGDOMAIN=US\n' > stage/crda
 printf '[main]\nWirelessEnabled=true\n' > stage/NetworkManager.state
+mkdir -p stage/timesyncd.conf.d
+printf '[Time]\nNTP=0.pool.ntp.org 1.pool.ntp.org 2.pool.ntp.org 3.pool.ntp.org\nFallbackNTP=time.cloudflare.com time.google.com\n' > stage/timesyncd.conf.d/rigdeck.conf
 printf 'country=US\nctrl_interface=DIR=/var/run/wpa_supplicant GROUP=netdev\nupdate_config=1\n' > stage/wpa_supplicant.conf
 echo rigdeck > stage/hostname
 sed -i 's/raspberrypi/rigdeck/g' stage/hosts
@@ -121,12 +123,28 @@ write $HERE/pi/rigdeck-web.service /etc/systemd/system/rigdeck-web.service
 sif /etc/systemd/system/rigdeck-web.service mode 0100644
 rm /etc/systemd/system/multi-user.target.wants/rigdeck-web.service
 symlink /etc/systemd/system/multi-user.target.wants/rigdeck-web.service /etc/systemd/system/rigdeck-web.service
+rm /opt/rigdeck/rigdeck-install-service.sh
+write $HERE/pi/rigdeck-install-service.sh /opt/rigdeck/rigdeck-install-service.sh
+sif /opt/rigdeck/rigdeck-install-service.sh mode 0100755
+rm /opt/rigdeck/rigdeck-web.service
+write $HERE/pi/rigdeck-web.service /opt/rigdeck/rigdeck-web.service
+sif /opt/rigdeck/rigdeck-web.service mode 0100644
+rm /opt/rigdeck/rigdeck-sudoers
+write $HERE/pi/rigdeck-sudoers /opt/rigdeck/rigdeck-sudoers
+sif /opt/rigdeck/rigdeck-sudoers mode 0100644
 rm /opt/rigdeck/rigdeck-setclock.sh
 write $HERE/pi/rigdeck-setclock.sh /opt/rigdeck/rigdeck-setclock.sh
 sif /opt/rigdeck/rigdeck-setclock.sh mode 0100755
 rm /etc/sudoers.d/rigdeck-update
 write $HERE/pi/rigdeck-sudoers /etc/sudoers.d/rigdeck-update
 sif /etc/sudoers.d/rigdeck-update mode 0100440
+mkdir /etc/systemd/system/sysinit.target.wants
+rm /etc/systemd/system/sysinit.target.wants/systemd-timesyncd.service
+symlink /etc/systemd/system/sysinit.target.wants/systemd-timesyncd.service /lib/systemd/system/systemd-timesyncd.service
+mkdir /etc/systemd/timesyncd.conf.d
+rm /etc/systemd/timesyncd.conf.d/rigdeck.conf
+write $WORK/stage/timesyncd.conf.d/rigdeck.conf /etc/systemd/timesyncd.conf.d/rigdeck.conf
+sif /etc/systemd/timesyncd.conf.d/rigdeck.conf mode 0100644
 rm /etc/systemd/system/multi-user.target.wants/ssh.service
 symlink /etc/systemd/system/multi-user.target.wants/ssh.service /lib/systemd/system/ssh.service
 rm /etc/systemd/system/multi-user.target.wants/userconfig.service
@@ -197,7 +215,7 @@ grep -q 'systemctl start --no-block rigdeck-gui' stage/verify-firstboot.sh \
 debugfs -R "cat /opt/rigdeck/rigdeck_web.py" "$IMG" 2>/dev/null > stage/verify-web.py
 cmp stage/verify-web.py "$HERE/../app/rigdeck_web.py" \
   || { echo "web app in image differs from source"; exit 1; }
-for pat in 'RigDeck Web' 'do_update' 'UPDATE_FILES' 'IC-7100' 'FTX-1' 'Xiegu X5105' 'aprs_beacon' 'collect_log' 'ft8_tones' 'psk31_decode_wav' 'afsk1200_decode_wav' 'qrz_lookup' 'LOGIN_HTML' 'rigdeck-setclock'; do
+for pat in 'RigDeck Web' 'do_update' 'bind_servers' 'CAP_NET_BIND_SERVICE' 'UPDATE_FILES' 'IC-7100' 'FTX-1' 'Xiegu X5105' 'aprs_beacon' 'collect_log' 'ft8_tones' 'psk31_decode_wav' 'afsk1200_decode_wav' 'qrz_lookup' 'LOGIN_HTML' 'rigdeck-setclock'; do
   grep -q "$pat" stage/verify-web.py || { echo "web marker missing in image: $pat"; exit 1; }
 done
 debugfs -R "cat /var/lib/NetworkManager/NetworkManager.state" "$IMG" 2>/dev/null > stage/verify-nm.state
@@ -213,6 +231,11 @@ for u in rigdeck-wifi-setup rigdeck-firstboot rigdeck-gui rigdeck-web ssh; do
   debugfs -R "stat /etc/systemd/system/multi-user.target.wants/$u.service" "$IMG" 2>/dev/null > stage/verify-link.txt
   grep -q 'Type: symlink' stage/verify-link.txt || { echo "wants entry not a symlink: $u"; exit 1; }
 done
+debugfs -R "cat /etc/systemd/system/rigdeck-web.service" "$IMG" 2>/dev/null > stage/verify-web.service
+grep -q 'AmbientCapabilities=CAP_NET_BIND_SERVICE' stage/verify-web.service \
+  || { echo "rigdeck-web.service lacks AmbientCapabilities in image"; exit 1; }
+grep -q -- '--port 80' stage/verify-web.service \
+  || { echo "rigdeck-web.service not port 80 in image"; exit 1; }
 echo "verified: app (--call), web UI+login+logs+FT8/PSK/AFSK/QRZ/BBS/map, Wi-Fi AP, preseed, symlink units, ssh"
 
 mv rigdeck-pi.img "$HERE/../rigdeck-pi.img"

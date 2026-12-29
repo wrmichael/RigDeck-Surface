@@ -163,9 +163,9 @@ TX/PTT only operates when a real radio is connected and you press Enable TX/CQ.
 ## RigDeck Web (HTML, Pi image v5)
 
 `app/rigdeck_web.py` — stdlib-only Python HTTP server, no pip deps.
-On the Pi image it runs as `rigdeck-web.service`: **http://rigdeck.local:8080/**
+On the Pi image it runs as `rigdeck-web.service`: **http://rigdeck.local/** (port 80 like other RigDecks; :8080 fallback)
 (VNC GUI on :5900 stays). Run anywhere: `python3 app/rigdeck_web.py --demo`
-then http://127.0.0.1:8080/ . Selftest: `python3 app/rigdeck_web.py --selftest`.
+then http://127.0.0.1/ (or :8080 fallback) . Selftest: `python3 app/rigdeck_web.py --selftest`.
 
 Compatibility with RigDeck / RigDeck-Surface:
 - Same SQLite log file as the tkinter GUI (`/home/pi/rigdeck-log.db` on Pi),
@@ -192,7 +192,8 @@ Compatibility with RigDeck / RigDeck-Surface:
   parse, space-weather fetch, directed CQ, operator/MY_SIG_INFO ADIF fields.
 - **Update button** (Operate + Settings): downloads `app/rigdeck_surface.py`,
   `app/rigdeck_web.py`, `image/pi/firstboot.sh`, `image/pi/rigdeck-gui.sh`,
-  `image/pi/rigdeck-wifi-setup.py` from github.com/wrmichael/RigDeck-Surface
+  `image/pi/rigdeck-wifi-setup.py`, the web systemd unit/sudoers/installer
+  (self-installs port-80 unit via sudo helper, daemon-reload) from github.com/wrmichael/RigDeck-Surface
   `main`, validates (compile/shebang/size), backs up current files to
   `/opt/rigdeck/.backup-<timestamp>/`, replaces atomically, records commit,
   restarts rigdeck-web + rigdeck-gui via a narrow sudoers rule. Any failure
@@ -215,6 +216,9 @@ checked 2026-12-28; tkinter/VNC GUI aligned too, shared DB + settings):
   `ssh pi@rigdeck.local journalctl -u rigdeck-web -n 500 --no-pager`.
 - **FT8/FT4 decode**: firstboot installs `wsjtx` (jt9/ft8code); with a real
   radio the web worker captures ALSA audio and runs `jt9 -8/-4`.
+- **Time sync**: systemd-timesyncd enabled in image/firstboot/Update install
+  (pool.ntp.org), header/Settings/Logs show sync + offset, ⚠ warning if not
+  synced. FT8/FT4 capture is aligned to slot boundaries (:00/:15/:30/:45).
 - **USB audio auto-detect**: capture/playback never use the Pi ALSA default
   (HDMI/headphones, no capture). `arecord -l`/`aplay -l` (fallback
   `/proc/asound/cards`) finds USB codecs (SignaLink/QMX/IC-705/Digirig) and

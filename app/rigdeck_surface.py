@@ -276,7 +276,7 @@ def gui(args):
     btn("Auto CQ",lambda:state.update(auto="autocq"))
     btn("Auto hunt",lambda:state.update(auto="autohunt"))
     btn("Tune",lambda:(cat.ptt(True),root.after(2000,lambda:cat.ptt(False))))
-    btn("Update",lambda:messagebox.showinfo("Update","Use Update button in web UI http://rigdeck.local:8080/"))
+    btn("Update",lambda:messagebox.showinfo("Update","Use Update button in web UI http://rigdeck.local/"))
     btn("Quit",root.destroy,"#444444")
     bands=tk.Frame(root,bg="#101820"); bands.pack(fill="x",padx=8,pady=4)
     for name,hz in BANDS:

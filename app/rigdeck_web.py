@@ -4,8 +4,8 @@
 Reuses rigdeck_surface.py (same directory / /opt/rigdeck): Log (same SQLite
 schema + same DB file as the tkinter GUI, so logs are interchangeable),
 BANDS, Decoder (demo / --decoder-cmd), waterfall_row/audio_row.
-Serve: python3 rigdeck_web.py --port 8080 --log /home/pi/rigdeck-log.db
-Then http://rigdeck.local:8080/
+Serve: python3 rigdeck_web.py --port 80 --fallback-port 8080 --log /home/pi/rigdeck-log.db
+Then http://rigdeck.local/ (port 80 like other RigDecks; :8080 fallback)
 
 Honest limits: real FT8/FT4 decode needs --decoder-cmd (e.g. jt9) or it is
 labelled DEMO; FT8 TX encoding is not implemented (PTT + tone only, see
@@ -553,6 +553,45 @@ def play_wav(data, device=""):
     return None
 
 
+# ---------------- time sync (FT8 needs clock within ~1s) ----------------
+def parse_timedatectl(show_text, status_text=""):
+    """Parse `timedatectl show` + `timedatectl timesync-status` output."""
+    kv={}
+    for ln in (show_text or "").splitlines():
+        if "=" in ln:
+            k,v=ln.split("=",1); kv[k.strip()]=v.strip()
+    offset=None; server=""
+    m=re.search(r"Offset:\s*([+-]?[0-9.]+)\s*(ms|s|us|µs)", status_text or "")
+    if m:
+        offset=float(m.group(1)) * (0.001 if m.group(2)=="ms" else 1e-6 if m.group(2) in ("us","µs") else 1)
+    m=re.search(r"Server:\s*(\S+)", status_text or "")
+    if m: server=m.group(1)
+    synced=kv.get("NTPSynchronized","").lower()=="yes"
+    return {"synced":synced,"ntp":kv.get("NTP","").lower()=="yes",
+            "offset_s":offset,"server":server,"timezone":kv.get("Timezone",""),
+            "warning":("" if synced else "CLOCK NOT NTP-SYNCED — FT8 decodes will fail; check internet/NTP")}
+_time_sync_cache=[0,None]
+def time_sync_status(force=False):
+    now=time.time()
+    if not force and _time_sync_cache[1] and now-_time_sync_cache[0]<30:
+        return _time_sync_cache[1]
+    show=status=""
+    try:
+        show=subprocess.run(["timedatectl","show","-p","NTPSynchronized","-p","NTP","-p","Timezone"],
+                            capture_output=True,text=True,timeout=5).stdout
+        status=subprocess.run(["timedatectl","timesync-status"],
+                              capture_output=True,text=True,timeout=5).stdout
+    except Exception as e:
+        status=f"timedatectl unavailable: {e}"
+    out=parse_timedatectl(show,status); out["raw"]=(show+status).strip()[-1000:]
+    _time_sync_cache[0]=now; _time_sync_cache[1]=out
+    return out
+def next_slot_delay(mode, now=None):
+    """Seconds until next FT8 (15s) / FT4 (7.5s) slot boundary (UTC epoch aligned)."""
+    period=7.5 if mode=="FT4" else 15.0
+    now=time.time() if now is None else now
+    return period-(now%period)
+
 # ---------------- logs / sysinfo / auth helpers ----------------
 LOG_UNITS = ["rigdeck-web","rigdeck-gui","rigdeck-firstboot","rigdeck-wifi-setup"]
 def _redact(obj):
@@ -578,6 +617,7 @@ def sysinfo_text(engine):
            f"UTC {utcnow().isoformat()}  radio={engine.radio.status} freq={engine.radio.freq} mode={engine.radio.mode}",
            f"log_db={engine.log_path} count={engine.log.count()} settings={engine.settings_path}",
            f"audio in={engine.audio_in} ({engine.audio_in_label}) out={engine.audio_out} ({engine.audio_out_label})",
+           f"time_sync={time_sync_status()}",
            "radio diag:\n" + "\n".join(engine.radio.diag or ["(none)"]),
            "settings(redacted)="+json.dumps(_redact(engine.settings),default=str)]
     for cmd in (["uname","-a"],["hostname"],["ip","-br","addr"],["df","-h","/","/boot/firmware"],
@@ -598,6 +638,10 @@ def collect_log(engine, name):
     if name in LOG_UNITS: return journal_text(name)
     if name=="journal": return journal_text(None)
     if name=="sysinfo": return sysinfo_text(engine)
+    if name=="time":
+        ts=time_sync_status(force=True)
+        return (f"synced={ts['synced']} ntp={ts['ntp']} offset_s={ts['offset_s']} "
+                f"server={ts['server']} tz={ts['timezone']}\n{ts['warning']}\n{ts['raw']}")
     if name=="radio":
         return ("\n".join(engine.radio.diag or ["(no connect attempt yet)"]) +
                 f"\nstatus={engine.radio.status}\nserial ports: {', '.join(Radio.find_ports()) or 'none'}"
@@ -611,9 +655,9 @@ def collect_log(engine, name):
     if name=="logbook": return engine.adif()
     if name=="all":
         return "\n\n".join(f"===== {n} =====\n"+collect_log(engine,n)
-                           for n in ["sysinfo","radio","setup"]+LOG_UNITS+["activity","decodes","settings","logbook"])
+                           for n in ["sysinfo","radio","time","setup"]+LOG_UNITS+["activity","decodes","settings","logbook"])
     return None
-LOG_NAMES=["all","setup"]+LOG_UNITS+["journal","sysinfo","radio","activity","decodes","settings","logbook"]
+LOG_NAMES=["all","setup"]+LOG_UNITS+["journal","sysinfo","radio","time","activity","decodes","settings","logbook"]
 def pw_hash(pw): return hashlib.sha256(("rigdeck-web:"+pw).encode()).hexdigest()
 def session_token(engine):
     return hashlib.sha256(("session:"+engine.settings.get("web_password_hash","")).encode()).hexdigest()[:40]
@@ -1065,7 +1109,7 @@ class Engine:
         return {"ver":VERSION,"upd":"","name":self.settings.get("rig_name","RigDeck Pi"),
           "call":self.settings.get("call",""),"ok":not why,"why":", ".join(why),
           "ser":not self.radio.demo,"civ":not self.radio.demo,"aud":not self.radio.demo,
-          "clk":True,"wd":False,"txon":bool(self.radio.tx),"txen":bool(self.tx_enabled),
+          "clk":bool(time_sync_status()["synced"]),"wd":False,"txon":bool(self.radio.tx),"txen":bool(self.tx_enabled),
           "freq":self.radio.freq,"band":self.band}
     def _read_commit(self):
         for p in (os.path.join(os.path.dirname(os.path.abspath(__file__)),".rigdeck-commit"),
@@ -1101,7 +1145,7 @@ class Engine:
                     wd=self.settings.get("watchdog_min",6)
                     if self.tx_enabled and wd and time.time()-self.last_present>wd*60:
                         self.tx_enabled=False; self.radio.ptt(False); self.note("TX watchdog: TX off (operator absent)")
-                if time.time()-last_decode> (15 if self.radio.mode=="FT8" else 6):
+                if time.time()-last_decode> (7 if self.radio.mode=="FT8" else 3.5):
                     last_decode=time.time(); self.decode_cycle()
             except Exception: pass
             time.sleep(0.5)
@@ -1113,10 +1157,19 @@ class Engine:
             self._decoding=True
             def run():
                 try:
-                    self.resolve_audio(note=True); wav=capture_wav(13 if self.radio.mode=="FT8" else 6,self.audio_in)
+                    # Align capture to slot boundary (FT8 :00/:15/:30/:45 UTC,
+                    # FT4 every 7.5s); arbitrary start loses most decodes.
+                    delay=next_slot_delay(self.radio.mode)
+                    ts=time_sync_status()
+                    if not ts["synced"]:
+                        self.note("WARNING: "+ts["warning"])
+                    time.sleep(delay)
+                    wav=capture_wav(13 if self.radio.mode=="FT8" else 6,self.audio_in)
                     lines=jt9_decode_wav(wav,self.radio.mode)
                     with self.lock: self.decodes=(self.decodes+lines)[-200:]
-                    if lines: self.note(f"jt9 decoded {len(lines)}")
+                    self.note(f"jt9 decoded {len(lines)} (slot-aligned, audio {self.audio_in}, "
+                              f"clock {'synced' if ts['synced'] else 'NOT synced'}"
+                              f"{'' if ts['offset_s'] is None else f", offset {ts['offset_s']:.3f}s"})")
                 except Exception as e: self.note(f"jt9 decode failed: {e}")
                 finally: self._decoding=False
             threading.Thread(target=run,daemon=True).start(); return
@@ -1230,6 +1283,7 @@ class Engine:
           "settings":_redact(self.settings),"bbs":self.bbs.msgs[-50:],"conn":self.conn,"psk_rx":self.psk_rx,"radios":[{"id":r[0],"name":r[1],"family":r[2],"baud":r[3],"note":r[5]} for r in RADIOS],
           "ports":Radio.find_ports(),"bands":[b[0] for b in ALL_BANDS],"modes":ALL_MODES,
           "radio_diag":self.radio.diag,"ptt_method":self.radio.ptt_method,
+          "time_sync":time_sync_status(),
           "audio":{"in":self.audio_in,"in_label":self.audio_in_label,
                    "out":self.audio_out,"out_label":self.audio_out_label,
                    "capture":list_audio_devices("capture"),
@@ -1245,6 +1299,10 @@ UPDATE_FILES = [  # repo path -> local path relative to app dir's parent layout 
  ("image/pi/firstboot.sh","firstboot.sh"),
  ("image/pi/rigdeck-gui.sh","rigdeck-gui.sh"),
  ("image/pi/rigdeck-wifi-setup.py","rigdeck-wifi-setup.py"),
+ ("image/pi/rigdeck-web.service","rigdeck-web.service"),
+ ("image/pi/rigdeck-sudoers","rigdeck-sudoers"),
+ ("image/pi/rigdeck-install-service.sh","rigdeck-install-service.sh"),
+ ("image/pi/rigdeck-setclock.sh","rigdeck-setclock.sh"),
 ]
 def do_update(engine, base=None, restart=True):
     """Fetch from GitHub main raw (or RIGDECK_UPDATE_BASE / file dir for tests).
@@ -1273,6 +1331,8 @@ def do_update(engine, base=None, restart=True):
             if len(data) < 100: raise ValueError(f"{repo_path}: too small ({len(data)} bytes)")
             if local.endswith(".py"): compile(data.decode(), local, "exec")
             if local.endswith(".sh") and not data.startswith(b"#!"): raise ValueError(f"{repo_path}: no shebang")
+            if local=="rigdeck-web.service" and b"CAP_NET_BIND_SERVICE" not in data:
+                raise ValueError("rigdeck-web.service: no CAP_NET_BIND_SERVICE")
             staged.append((local, data))
         os.makedirs(backup, exist_ok=True)
         for local, data in staged:
@@ -1285,7 +1345,21 @@ def do_update(engine, base=None, restart=True):
         if commit:
             open(os.path.join(appdir,".rigdeck-commit"),"w").write(commit+"\n")
             engine.version_commit = commit
-        msg = f"Updated {len(staged)} files from {base}" + (f" @ {commit}" if commit else "") + f"; backup {backup}"
+        # Self-install systemd unit/sudoers (port 80 capability). Existing Pis
+        # only sudo-allow rigdeck-setclock.sh, which delegates install-service;
+        # new sudoers also allows the installer directly. Failure is non-fatal:
+        # web still restarts on fallback :8080.
+        install_msg=""
+        for cmd in (["sudo","-n",os.path.join(appdir,"rigdeck-install-service.sh")],
+                    ["sudo","-n",os.path.join(appdir,"rigdeck-setclock.sh"),"install-service"]):
+            try:
+                pr=subprocess.run(cmd,capture_output=True,text=True,timeout=30)
+                if pr.returncode==0:
+                    install_msg="; service installed (port 80)"; break
+                install_msg=f"; service install failed ({(pr.stderr or pr.stdout).strip()[:200]}), :8080 fallback"
+            except Exception as e:
+                install_msg=f"; service install failed ({e}), :8080 fallback"
+        msg = f"Updated {len(staged)} files from {base}" + (f" @ {commit}" if commit else "") + f"; backup {backup}" + install_msg
         engine.update_status = msg; engine.note(msg)
         if restart:
             for svc in ("rigdeck-web","rigdeck-gui"):
@@ -1297,6 +1371,22 @@ def do_update(engine, base=None, restart=True):
         msg = f"Update failed, current version kept: {e}"
         engine.update_status = msg; engine.note(msg)
         return {"ok":False,"message":msg}
+
+def bind_servers(engine, bind="0.0.0.0", ports=(80,8080)):
+    """Bind primary+fallback HTTP ports. Returns [(port,server,error)] for
+    successes; failures are recorded in the error slot of a (port,None,err)
+    entry. Raises only if nothing binds. Port 80 needs CAP_NET_BIND_SERVICE
+    (systemd AmbientCapabilities) or root; fallback keeps UI reachable."""
+    results=[]
+    for port in dict.fromkeys(p for p in ports if p is not None):
+        try:
+            srv=ThreadingHTTPServer((bind,port),make_handler(engine))
+            results.append((srv.server_address[1],srv,""))
+        except Exception as e:
+            results.append((port,None,str(e)))
+    if not any(srv for _,srv,_ in results):
+        raise RuntimeError(f"could not bind any of {ports}: {results}")
+    return results
 
 # ---------------- HTTP ----------------
 def make_handler(engine):
@@ -1620,8 +1710,8 @@ button,input,select{background:#1c2831;color:#dce5ea;border:1px solid #2a3944;bo
 let st=[];try{st=JSON.parse(localStorage.getItem('rd_multi_pi')||'[]')}catch(e){}
 const $=id=>document.getElementById(id), esc=s=>String(s).replace(/[&<>"]/g,'');
 function save(){localStorage.setItem('rd_multi_pi',JSON.stringify(st))}
-function base(s){return 'http://'+s.addr+(s.addr.includes(':')?'':':8080')}
-function isPi(s){return s.addr.includes(':8080')||s.pi}
+function base(s){return 'http://'+s.addr}
+function isPi(s){return !!s.pi}
 function url(s){return isPi(s)?base(s)+'/':'http://'+s.addr+'/'}
 function build(){const g=$('grid');g.style.gridTemplateColumns='repeat('+(innerWidth>1000&&st.length>1?2:1)+',1fr)';g.innerHTML='';
  st.forEach((s,i)=>{const t=document.createElement('div');t.className='tile';
@@ -1638,11 +1728,11 @@ async function probe(){let chips='';
 async function find(){$('msg').textContent='Looking...';
  try{const j=await(await fetch('/api/peers')).json();let added=0;
   for(const p of [j.me,...j.peers]){if(!p.ip)continue;
-   const addr=p.ip; if(st.some(s=>s.addr===addr||s.addr===addr+':8080'))continue;
+   const addr=p.ip; if(st.some(s=>s.addr===addr))continue;
    st.push({addr,name:p.name||p.call||addr});added++}
   save();build();$('msg').textContent=added?('Added '+added):'All found stations already listed ('+(j.peers.length+1)+' heard)'}
  catch(e){$('msg').textContent='Find failed: '+e}}
-function addStation(){const a=prompt('Station address (RigDeck IP, or Pi IP:8080)');if(!a)return;
+function addStation(){const a=prompt('Station address (RigDeck/Pi IP or hostname)');if(!a)return;
  const name=prompt('Name (optional)')||'';st.push({addr:a.trim(),name});save();build()}
 async function haltAll(){for(const s of st){const b=url(s).replace(/\/$/,'');
   for(const c of ['halt','txen','cwstop'])try{await fetch(b+'/api/cmd',{method:'POST',mode:'no-cors',
@@ -1676,7 +1766,7 @@ table{border-collapse:collapse} td,th{border:1px solid #3a5a7a;padding:4px 8px}
 <div class=row id=tabs></div>
 <div class="tab on" id=tab-operate>
 <canvas id=wf width=1200 height=180></canvas>
-<div id=list></div>
+<button onclick="copyText(document.getElementById('list').innerText,this)">Copy decodes/activity</button><div id=list></div>
 <div class=row>
 <button id=txbtn onclick="cmd('tx')">Enable TX</button>
 <button onclick="cmd('cq')">CQ</button>
@@ -1757,7 +1847,7 @@ table{border-collapse:collapse} td,th{border:1px solid #3a5a7a;padding:4px 8px}
 <button onclick="packetConn('accept')">Accept (UA)</button>
 <input id=conntext placeholder="Text"><button onclick="packetConn('send')">Send I-frame</button>
 <button onclick="packetConn('disconnect')">Disconnect</button><span id=connstat></span></div>
-<div class=tab id=tab-logs><h3>Logs</h3><div id=loglinks></div>
+<div class=tab id=tab-logs><h3>Logs</h3><div id=loglinks></div><button onclick="copyText(document.getElementById('logview').textContent,this)">Copy log</button>
 <pre id=logview style="white-space:pre-wrap;max-height:500px;overflow:auto;background:#0c141c;padding:6px"></pre>
 <h3>SSH / SCP</h3><pre>ssh pi@rigdeck.local
 scp pi@rigdeck.local:/boot/firmware/rigdeck-setup.log .
@@ -1765,13 +1855,17 @@ scp pi@rigdeck.local:/home/pi/rigdeck-log.db .
 scp pi@rigdeck.local:/home/pi/.rigdeck-web.json .
 ssh pi@rigdeck.local journalctl -u rigdeck-web -n 500 --no-pager</pre></div>
 <div class=tab id=tab-settings><h3>Settings</h3><div id=setform></div>
-<button onclick="saveSettings()">Save settings</button>
+<div id=timesync></div><button onclick="saveSettings()">Save settings</button>
 <button onclick="doUpdate()">Update RigDeck</button><span id=setmsg></span>
 <button onclick="gpsClock()">Set Pi clock from GPS</button><h3>Space weather</h3><button onclick="fetch('/api/spacewx').then(r=>r.text()).then(t=>wx.textContent=t)">Fetch</button><pre id=wx></pre>
 </div>
 <script>
 let S=null,selCall="";
 const $=id=>document.getElementById(id);
+async function copyText(t,btn){try{await navigator.clipboard.writeText(t)}
+ catch(e){let ta=document.createElement('textarea');ta.value=t;document.body.appendChild(ta);
+  ta.select();document.execCommand('copy');ta.remove()}
+ if(btn){let o=btn.textContent;btn.textContent='Copied';setTimeout(()=>btn.textContent=o,1500)}}
 async function post(p,b){let r=await fetch(p,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b||{})});return r.json()}
 async function cmd(a,extra){let r=await post('/api/cmd',Object.assign({action:a},extra||{}));if(r.state)render(r.state);else refresh()}
 function setAuto(a){cmd('auto',{auto:a})}
@@ -1783,7 +1877,11 @@ const TABS=[['operate','Operate'],['logger','SSB/CW Log'],['logbook','Logbook'],
 $('tabs').innerHTML=TABS.map(t=>`<button onclick="showTab('${t[0]}')">${t[1]}</button>`).join('');
 function showTab(t){document.querySelectorAll('.tab').forEach(x=>x.classList.remove('on'));$('tab-'+t).classList.add('on');if(t=='logbook')loadLog();if(t=='logs')loadLogs();if(t=='map')loadMap()}
 function render(s){S=s;
- $('hdr').textContent=`${s.freq_mhz} MHz  ${s.band}  ${s.mode}   ${s.utc} UTC   ${s.demo?'DEMO (no radio)':s.radio_status}   Log: ${s.log_count}   ${s.version}${s.commit?' @'+s.commit:''}`;
+ $('hdr').textContent=`${s.freq_mhz} MHz  ${s.band}  ${s.mode}   ${s.utc} UTC   ${s.demo?'DEMO (no radio)':s.radio_status}   Log: ${s.log_count}   ${s.version}${s.commit?' @'+s.commit:''}`+
+  (s.time_sync&&!s.time_sync.synced?'   ⚠ CLOCK NOT NTP-SYNCED':'')+
+  (s.time_sync&&s.time_sync.offset_s!=null?'   NTP offset '+s.time_sync.offset_s.toFixed(3)+'s':'');
+ if($('timesync'))$('timesync').textContent='Time sync: '+(s.time_sync?.synced?'NTP synced':'NOT synced')+
+  ' offset='+(s.time_sync?.offset_s??'?')+'s server='+(s.time_sync?.server||'?')+' '+(s.time_sync?.warning||'');
  $('txbtn').textContent=s.tx_enabled?'HALT TX':'Enable TX';$('txbtn').className=s.tx_enabled?'on':'';
  $('autost').textContent='Mode: '+s.auto+(s.watchdog_left!=null?'  TX watchdog '+Math.ceil(s.watchdog_left/60)+'m':'');
  $('updstat').textContent=s.update_status||'';
@@ -2054,6 +2152,29 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
     stop.set()
     st=json.load(get("/api/state")); assert "audio" in st and "radio_diag" in st
     assert "radio" in [l["name"] for l in json.load(get("/api/logs"))["logs"]]
+    # port 80 primary / 8080 fallback binding logic (ephemeral ports here)
+    bound=bind_servers(e,"127.0.0.1",(0,0))
+    assert len([1 for _,srv,_ in bound if srv])==1  # deduped
+    for _,srv,_ in bound:
+        if srv: srv.server_close()
+    occ=ThreadingHTTPServer(("127.0.0.1",0),make_handler(e)); occport=occ.server_address[1]
+    bound=bind_servers(e,"127.0.0.1",(occport,0))
+    assert bound[0][1] is None and bound[0][2] and bound[1][1] is not None, bound
+    threading.Thread(target=bound[1][1].serve_forever,daemon=True).start()
+    assert "RigDeck" in ur.urlopen(f"http://127.0.0.1:{bound[1][0]}/multi").read().decode()
+    bound[1][1].server_close(); occ.server_close()
+    assert any(local=="rigdeck-web.service" for _,local in UPDATE_FILES)
+    # NTP parse + FT8 slot alignment + copy buttons
+    ts=parse_timedatectl("NTPSynchronized=yes\nNTP=yes\nTimezone=America/Indiana/Indianapolis\n",
+                         "Server: 192.168.68.1 (pool.ntp.org)\nOffset: +12.345ms\n")
+    assert ts["synced"] and abs(ts["offset_s"]-0.012345)<1e-9 and ts["server"]=="192.168.68.1", ts
+    assert not parse_timedatectl("NTPSynchronized=no\nNTP=yes\n")["synced"]
+    assert parse_timedatectl("NTPSynchronized=no\n")["warning"]
+    assert abs(next_slot_delay("FT8",1700000005.0)-5.0)<1e-6
+    assert abs(next_slot_delay("FT4",1700000005.0)-5.0)<1e-6
+    assert "Copy decodes/activity" in html and "Copy log" in html and "copyText" in html
+    assert "time_sync" in json.load(get("/api/state"))
+    assert "time" in [l["name"] for l in json.load(get("/api/logs"))["logs"]]
     # shared DB with tkinter Log schema
     assert Log(a.log).count()==2
     # update from mock source
@@ -2084,33 +2205,35 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
     assert json.load(ur.urlopen(req))["ok"]
     bad=do_update(e, base=os.path.join(tmp,"nonexistent"), restart=False)
     assert not bad["ok"] and "kept" in bad["message"]
-    srv.shutdown()
+    srv.server_close()
     print("SELFTEST OK: codecs, radios pty, HTTP+login, logs, PSK31/AFSK RX roundtrip, BBS/connected, map/ALC/GPS guard, QRZ mock, FT8 tones mock-ft8code, shared DB, update failure-safe")
     return 0
 
 if __name__=="__main__":
     ap=argparse.ArgumentParser()
-    ap.add_argument("--port",type=int,default=8080); ap.add_argument("--bind",default="0.0.0.0")
+    ap.add_argument("--port",type=int,default=80)
+    ap.add_argument("--fallback-port",type=int,default=8080)
+    ap.add_argument("--bind",default="0.0.0.0")
     ap.add_argument("--demo",action="store_true"); ap.add_argument("--radio-port",dest="port_serial")
     ap.add_argument("--call",default=""); ap.add_argument("--grid",default="")
     ap.add_argument("--log",default=os.path.expanduser("~/rigdeck-log.db"))
     ap.add_argument("--settings",default=os.path.expanduser("~/.rigdeck-web.json"))
     ap.add_argument("--decoder-cmd"); ap.add_argument("--selftest",action="store_true")
-    a=ap.parse_args(); a.port_serial=getattr(a,"port_serial",None)
-    # Engine expects args.port = serial port; HTTP port kept separate
-    http_port=a.port; a.port=a.port_serial
+    a=ap.parse_args()
     if a.selftest: sys.exit(selftest())
-    a.port=http_port
-    # serve() needs both: patch Engine arg name
     class Args: pass
-    ea=Args(); ea.__dict__.update(a.__dict__); ea.port=a.port_serial; ea.bind=a.bind
+    ea=Args(); ea.__dict__.update(a.__dict__); ea.port=a.port_serial
     engine=Engine(ea)
-    srv=ThreadingHTTPServer((a.bind,http_port),make_handler(engine))
-    if http_port!=80:
-        try:
-            srv80=ThreadingHTTPServer((a.bind,80),make_handler(engine))
-            threading.Thread(target=srv80.serve_forever,daemon=True).start()
-            print("Also on port 80 (RigDeck /multi tiles)",flush=True)
-        except Exception as ex: print(f"Port 80 unavailable ({ex}); /multi tiles from RigDeck need :8080",flush=True)
-    print(f"RigDeck Web {VERSION} on http://{a.bind}:{http_port}/  {engine.radio.status}",flush=True)
-    srv.serve_forever()
+    bound=bind_servers(engine,a.bind,(a.port,a.fallback_port))
+    for port,srv,err in bound:
+        if srv:
+            threading.Thread(target=srv.serve_forever,daemon=True).start()
+            print(f"RigDeck Web {VERSION} on http://{a.bind}:{port}/",flush=True)
+            engine.note(f"Web UI on port {port}")
+        else:
+            print(f"Port {port} unavailable ({err}); using fallback",flush=True)
+            engine.note(f"Port {port} unavailable ({err}) — install service for CAP_NET_BIND_SERVICE or use fallback")
+    print(f"Radio: {engine.radio.status}",flush=True)
+    try:
+        while True: time.sleep(3600)
+    except KeyboardInterrupt: pass
