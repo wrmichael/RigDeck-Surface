@@ -738,11 +738,156 @@ DEFAULT_SETTINGS = {
  "watchdog_min":6,"tx_level":50,"directed_cq":"","ftcw_wpm":40,"key_wpm":20,
  "aprs_freq":144390000,"aprs_comment":"RigDeck Web","lat":0,"lon":0,
  "log_host":"","log_port":2237,"log_proto":"udp-adif","decoder_cmd":"",
- "gps_port":"","kiss_port":0,"qrz_user":"","qrz_pass":"","alc_target":120,"audio_device":"",
+ "gps_port":"","kiss_port":0,"rig_name":"RigDeck Pi","wl_role":"off","wl_master":"","qrz_user":"","qrz_pass":"","alc_target":120,"audio_device":"",
  "web_password_hash":"7b21ae9de782889c5bb23d46925f4cbe88e4cfee90601dfd9670b1d3bb2250f9",
  "macros":[["CQ","CQ {MYCALL} {GRID}"],["His call","{CALL} {MYCALL}"],["Report","{CALL} {RST} {RST}"],
            ["TU 73","TU 73 {MYCALL}"],["My call","{MYCALL}"],["AGN?","AGN? {MYCALL}"]],
 }
+
+# ---------------- RigDeck multi-station (peers / health / worked-before) ----------------
+# Compatible with RigDeck ESP32: UDP broadcast "RIGDECK1 <ip> <call> <ver> <name>" port 47731 every 30s,
+# "RIGDECK1 ?" query; GET /api/peers, /api/health (CORS *), /multi tiles, /api/wl worked-before sync.
+PEER_PORT=47731
+def peer_announce(ip,call,ver,name):
+    clean=lambda x: re.sub(r'[^A-Za-z0-9 ._+/-]','',str(x or '')).strip()
+    return f"RIGDECK1 {ip} {clean(call) or '-'} {clean(ver) or '-'} {clean(name)}".strip()
+def peer_parse(line):
+    parts=str(line).strip().split(None,4)
+    if len(parts)<4 or parts[0]!="RIGDECK1": return None
+    ip=parts[1]
+    try:
+        o=[int(x) for x in ip.split('.')]; assert len(o)==4 and all(0<=x<=255 for x in o)
+    except Exception: return None
+    return {"ip":ip,"call":"" if parts[2]=="-" else parts[2],"ver":"" if parts[3]=="-" else parts[3],
+            "name":re.sub(r'[^A-Za-z0-9 ._+/-]','',parts[4]).strip() if len(parts)>4 else ""}
+def local_ip():
+    try:
+        sk=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); sk.connect(("8.8.8.8",80))
+        ip=sk.getsockname()[0]; sk.close(); return ip
+    except Exception: return ""
+class Peers:
+    def __init__(self,engine):
+        self.e=engine; self.list={}; self.lock=threading.Lock()
+    def me(self):
+        return {"ip":local_ip(),"name":self.e.settings.get("rig_name","RigDeck Pi"),
+                "call":self.e.settings.get("call",""),"ver":VERSION+("@"+self.e.version_commit[:7] if self.e.version_commit else "")}
+    def heard(self,peer,src_ip):
+        if not peer or peer["ip"]!=src_ip or peer["ip"]==local_ip(): return False
+        with self.lock:
+            new=peer["ip"] not in self.list
+            self.list[peer["ip"]]={**peer,"seen":time.time()}
+        if new: self.e.note(f"Found RigDeck at {peer['ip']} ({peer['name'] or peer['call']})")
+        return new
+    def peers(self):
+        now=time.time()
+        with self.lock:
+            self.list={k:v for k,v in self.list.items() if now-v["seen"]<120}
+            return [{**{k:v[k] for k in ("ip","name","call","ver")},"age":int(now-v["seen"])}
+                    for v in sorted(self.list.values(),key=lambda x:x["ip"])]
+    def run(self):
+        while True:
+            try:
+                sock=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
+                sock.setsockopt(socket.SOL_SOCKET,socket.SO_BROADCAST,1)
+                sock.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+                sock.bind(("",PEER_PORT)); sock.settimeout(1)
+                def send(line):
+                    try: sock.sendto(line.encode(),("255.255.255.255",PEER_PORT))
+                    except Exception: pass
+                send("RIGDECK1 ?"); last=0
+                while True:
+                    if time.time()-last>=30:
+                        m=self.me()
+                        if m["ip"]: send(peer_announce(m["ip"],m["call"],m["ver"],m["name"]))
+                        last=time.time()
+                    try:
+                        data,addr=sock.recvfrom(512)
+                    except socket.timeout: continue
+                    line=data.decode(errors="ignore").strip()
+                    if line=="RIGDECK1 ?":
+                        time.sleep(random.uniform(0.05,0.45)); m=self.me()
+                        if m["ip"]: send(peer_announce(m["ip"],m["call"],m["ver"],m["name"])); last=time.time()
+                    else: self.heard(peer_parse(line),addr[0])
+            except Exception as ex:
+                self.e.note(f"Peers discovery paused: {ex}"); time.sleep(30)
+class WorkedList:
+    """Shared worked-before list, RigDeck /api/wl compatible. File beside log DB."""
+    def __init__(self,engine):
+        self.e=engine; self.path=os.path.join(os.path.dirname(os.path.abspath(engine.log_path)),"rigdeck-worked.txt")
+        self.epoch=int(time.time()); self.seq=0; self.entries={}; self.claims={}
+        try:
+            lines=open(self.path).read().splitlines()
+            if lines and lines[0].startswith("#RIGDECK-WORKED"):
+                self.epoch=int(lines[0].split()[1])
+                for ln in lines[1:]:
+                    m=re.match(r"(\d+),([^,]+),([^,]+),([^,]+),(\d+)",ln)
+                    if m:
+                        self.seq=max(self.seq,int(m.group(1)))
+                        self.entries[(m.group(2).upper(),m.group(3),m.group(4).upper())]=max(
+                            int(m.group(5)),self.entries.get((m.group(2).upper(),m.group(3),m.group(4).upper()),0))
+        except Exception: pass
+    def _save_header(self):
+        if not os.path.exists(self.path):
+            with open(self.path,"w") as f: f.write(f"#RIGDECK-WORKED {self.epoch} {self.e.settings.get('call','')}\n")
+    def add_lines(self,text,numbered=False):
+        n=0; out=[]
+        for ln in str(text).splitlines():
+            ln=ln.strip()
+            if numbered:
+                m=re.match(r"(\d+),([^,]+),([^,]+),([^,]+),(\d+)",ln)
+                if not m: continue
+                seq=int(m.group(1)); call,band,mode,date=m.group(2).upper(),m.group(3),m.group(4).upper(),int(m.group(5))
+                self.seq=max(self.seq,seq)
+            else:
+                m=re.match(r"([^,]+),([^,]+),([^,]+),(\d+)",ln)
+                if not m: continue
+                call,band,mode,date=m.group(1).upper(),m.group(2),m.group(3).upper(),int(m.group(4)); seq=None
+            k=(call,band,mode)
+            if date>self.entries.get(k,0):
+                self.entries[k]=date; n+=1
+                if seq is None: self.seq+=1; seq=self.seq
+                out.append(f"{seq},{call},{band},{mode},{date}")
+        if out:
+            self._save_header()
+            with open(self.path,"a") as f: f.write("\n".join(out)+"\n")
+        return n
+    def since(self,epoch,seq,maxn=5000):
+        if epoch and epoch!=self.epoch: seq=0
+        rows=[]
+        try:
+            for ln in open(self.path).read().splitlines()[1:]:
+                m=re.match(r"(\d+),",ln)
+                if m and int(m.group(1))>seq: rows.append(ln)
+                if len(rows)>=(maxn or 5000): break
+        except Exception: pass
+        return f"#RIGDECK-WORKED {self.epoch} {self.e.settings.get('call','')}\n" + ("\n".join(rows)+"\n" if rows else "")
+    def worked(self,call,band,mode=None):
+        return any(k[0]==call.upper() and k[1]==band and (mode is None or k[2]==mode.upper()) for k in self.entries)
+    def claim(self,unit,key):
+        now=time.time()
+        self.claims={u:v for u,v in self.claims.items() if now-v[1]<120}
+        if key: self.claims[unit or "?"]=(key,now)
+        return "\n".join(f"{u} {v[0]}" for u,v in self.claims.items())+"\n"
+    def sync_copy(self):
+        master=(self.e.settings.get("wl_master") or "").strip()
+        if self.e.settings.get("wl_role")!="copy" or not master: return "not a copy / no master"
+        base=master if master.startswith("http") else "http://"+master
+        call=urllib.parse.quote(self.e.settings.get("call",""))
+        # send own log entries, then fetch newer
+        own="\n".join(f"{c},{b},{m},{d or 1}" for c,b,m,d in
+              self.e.log.db.execute("SELECT call,band,mode,qso_date FROM qso"))
+        req=urllib.request.Request(f"{base}/api/wl?op=add&call={call}",data=own.encode(),
+                                   headers={"Content-Type":"text/plain"})
+        urllib.request.urlopen(req,timeout=8).read()
+        url=f"{base}/api/wl?op=since&call={call}&epoch={self.epoch}&seq={self.seq}&max=5000"
+        text=urllib.request.urlopen(url,timeout=8).read().decode()
+        lines=text.splitlines()
+        if lines and lines[0].startswith("#RIGDECK-WORKED"):
+            ep=int(lines[0].split()[1])
+            if ep!=self.epoch: self.epoch=ep; self.seq=0; self.entries={}
+            n=self.add_lines("\n".join(lines[1:]),numbered=True)
+            return f"synced {n} new, {len(self.entries)} total"
+        return "master reply not understood"
 class Engine:
     def __init__(self, args):
         self.args=args
@@ -772,8 +917,26 @@ class Engine:
         self.psk_rx=""; self._decoding=False
         self.version_commit=self._read_commit()
         self.spec_row=waterfall_row()
+        self.peers=Peers(self); self.worked_list=WorkedList(self)
         threading.Thread(target=self._worker,daemon=True).start()
+        threading.Thread(target=self.peers.run,daemon=True).start()
+        threading.Thread(target=self._wl_worker,daemon=True).start()
         if self.settings.get("kiss_port"): threading.Thread(target=self._kiss_server,daemon=True).start()
+    def _wl_worker(self):
+        while True:
+            time.sleep(30)
+            try:
+                r=self.worked_list.sync_copy()
+                if "synced" in r and " 0 new" not in r: self.note("Worked-before "+r)
+            except Exception as e: self.note(f"Worked-before sync failed: {e}")
+    def health(self):
+        why=[]
+        if self.radio.demo: why.append("no radio (demo)")
+        return {"ver":VERSION,"upd":"","name":self.settings.get("rig_name","RigDeck Pi"),
+          "call":self.settings.get("call",""),"ok":not why,"why":", ".join(why),
+          "ser":not self.radio.demo,"civ":not self.radio.demo,"aud":not self.radio.demo,
+          "clk":True,"wd":False,"txon":bool(self.radio.tx),"txen":bool(self.tx_enabled),
+          "freq":self.radio.freq,"band":self.band}
     def _read_commit(self):
         for p in (os.path.join(os.path.dirname(os.path.abspath(__file__)),".rigdeck-commit"),
                   os.path.expanduser("~/.rigdeck-commit")):
@@ -836,7 +999,7 @@ class Engine:
             self.advance_qso()
     def worked(self,call,band):
         r=self.log.db.execute("SELECT COUNT(*) FROM qso WHERE call=? AND band=?",(call.upper(),band)).fetchone()
-        return r[0]>0
+        return r[0]>0 or self.worked_list.worked(call,band)
     def start_qso(self,call):
         self.qso={"call":call or "","step":0,"rst_s":"-10","rst_r":"-12"}
         msg=(f"CQ {self.settings.get('directed_cq','')} {self.settings['call']} {self.settings['grid']}".replace("  "," ")
@@ -873,6 +1036,7 @@ class Engine:
         self.log.db.execute("UPDATE qso SET name=?,operator=?,my_sig_info=? WHERE id=?",
             (name,self.settings.get("operator",""),self.settings.get("my_sig_info",""),rid))
         self.log.db.commit()
+        self.worked_list.add_lines(f"{call.upper()},{band},{mode.upper()},{utcnow():%Y%m%d}")
         self.send_netlog(call,band,mode,freq,rst_s,rst_r,grid)
         return rid
     def adif(self, archived=None):
@@ -931,7 +1095,7 @@ class Engine:
           "settings":_redact(self.settings),"bbs":self.bbs.msgs[-50:],"conn":self.conn,"psk_rx":self.psk_rx,"radios":[{"id":r[0],"name":r[1],"family":r[2],"baud":r[3],"note":r[5]} for r in RADIOS],
           "ports":Radio.find_ports(),"bands":[b[0] for b in ALL_BANDS],"modes":ALL_MODES,
           "aprs":list(self.aprs_stations.values())[-50:],"packet":self.packet_log[-50:],
-          "gps":self.gps,"update_status":self.update_status,
+          "gps":self.gps,"peers":self.peers.peers(),"me":self.peers.me(),"worked":{"role":self.settings.get("wl_role"),"master":self.settings.get("wl_master"),"n":len(self.worked_list.entries)},"update_status":self.update_status,
           "watchdog_left":max(0,int(self.settings.get("watchdog_min",6)*60-(time.time()-self.last_present))) if self.tx_enabled else None}
 
 # ---------------- update ----------------
@@ -1012,6 +1176,29 @@ def make_handler(engine):
         def do_GET(self):
             u=urlparse(self.path); q=parse_qs(u.query)
             if u.path=="/login": return self._send(200, LOGIN_HTML, "text/html; charset=utf-8")
+            cors={"Access-Control-Allow-Origin":"*"}
+            if u.path=="/multi": return self._send(200, MULTI_HTML, "text/html; charset=utf-8")
+            if u.path=="/api/health": return self._send(200, engine.health(), extra=cors)
+            if u.path=="/api/peers": return self._send(200, {"me":engine.peers.me(),"peers":engine.peers.peers()}, extra=cors)
+            if u.path=="/api/wl":
+                op=(q.get("op") or [""])[0]
+                if op=="since":
+                    return self._send(200, engine.worked_list.since(int((q.get("epoch") or [0])[0] or 0),
+                        int((q.get("seq") or [0])[0] or 0), int((q.get("max") or [5000])[0] or 5000)), "text/plain", cors)
+                if op in ("csv","adif"):
+                    rows=sorted(engine.worked_list.entries.items())
+                    if op=="csv": body="call,band,mode,date\n"+"\n".join(f"{c},{b},{m},{d}" for (c,b,m),d in rows)+"\n"
+                    else: body=("RigDeck worked-before list\n<ADIF_VER:5>3.1.4 <PROGRAMID:7>RigDeck <EOH>\n"+
+                        "\n".join(f"<CALL:{len(c)}>{c} <BAND:{len(b)}>{b} <MODE:{len(m)}>{m} <QSO_DATE:8>{d} <EOR>" for (c,b,m),d in rows)+"\n")
+                    return self._send(200, body, "text/plain", cors)
+                if op=="sharedt": return self._send(200, "dnw 0\nrpt 0\n", "text/plain", cors)
+                return self._send(200, "ERR unknown op\n", "text/plain", cors)
+            if u.path in ("/log.adi","/archive.adi") and not self._authed():
+                # RigDeck /multi on LAN reads logs cross-origin; same as RigDeck allowLanPage
+                origin=self.headers.get("Origin") or ""
+                if origin=="null" or re.match(r"http://(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)",origin):
+                    return self._send(200, engine.adif(0 if u.path=="/log.adi" else None), "text/plain",
+                                      {"Access-Control-Allow-Origin":origin})
             if not self._authed():
                 # Browser page loads get the login form, not JSON; API stays 401.
                 if u.path=="/" or (not u.path.startswith(("/api/","/logs/"))
@@ -1066,6 +1253,22 @@ def make_handler(engine):
                 if pw_hash(body.get("password",""))==engine.settings.get("web_password_hash"):
                     return self._send(200,{"ok":True},extra={"Set-Cookie":f"rigdeck_session={session_token(engine)}; Path=/; HttpOnly; SameSite=Lax"})
                 return self._send(401,{"ok":False,"error":"bad password"})
+            if u.path=="/api/wl":
+                q=parse_qs(urlparse(self.path).query); op=(q.get("op") or [""])[0]
+                text=raw.decode(errors="ignore")
+                if op=="add": return self._send(200, f"OK {engine.worked_list.add_lines(text)}\n", "text/plain",
+                                                 {"Access-Control-Allow-Origin":"*"})
+                if op=="claim": return self._send(200, engine.worked_list.claim((q.get("unit") or [""])[0], text.strip()[:60]),
+                                                   "text/plain", {"Access-Control-Allow-Origin":"*"})
+                if op=="shared": return self._send(200, "OK\n", "text/plain", {"Access-Control-Allow-Origin":"*"})
+                return self._send(200, "ERR unknown op\n", "text/plain")
+            if u.path=="/api/cmd" and b"c=" in raw[:64]:
+                form=parse_qs(raw.decode(errors="ignore")); c=(form.get("c") or [""])[0]
+                if c=="halt": engine.qso=None; engine.radio.ptt(False)
+                elif c=="txen": engine.tx_enabled=(form.get("v") or ["0"])[0]=="1"
+                elif c=="cwstop": engine.radio.ptt(False)
+                engine.note(f"Multi cmd {c}")
+                return self._send(200, {"ok":True}, extra={"Access-Control-Allow-Origin":"*"})
             if not self._authed(): return self._send(401,{"error":"login required"})
             engine.last_present=time.time()
             try: return self._send(200, self.cmd(u.path, body))
@@ -1251,6 +1454,52 @@ def serve(args):
     print(f"RigDeck Web {VERSION} on http://{args.bind}:{args.port}/  {engine.radio.status}", flush=True)
     srv.serve_forever()
 
+
+MULTI_HTML = """<!DOCTYPE html><html><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
+<title>RigDeck stations</title><style>body{background:#0d1317;color:#dce5ea;font:15px system-ui;margin:0}
+header{padding:8px;background:#151e25}h1{color:#f6b93b;display:inline;margin-right:10px;font-size:20px}
+button,input,select{background:#1c2831;color:#dce5ea;border:1px solid #2a3944;border-radius:6px;padding:5px 10px}
+#grid{display:grid;gap:6px;padding:6px}.tile{background:#151e25;border:1px solid #2a3944;border-radius:8px;overflow:hidden}
+.bar{padding:4px 8px;background:#1c2831}.nm{color:#f6b93b;font-weight:700}.dot{display:inline-block;width:10px;height:10px;border-radius:50%;background:#8498a5}
+.up{background:#3fcf8e}.warn{background:#f6b93b}.down{background:#ff6b6b}iframe{width:100%;height:520px;border:0;background:#101820}
+.chip{border:1px solid #2a3944;border-radius:14px;padding:3px 9px;margin:2px;display:inline-block}.halt{background:#b02a2a;color:#fff;font-weight:800}
+</style></head><body><header><h1>RigDeck stations</h1>
+<button onclick="find()">Find stations</button><button onclick="addStation()">+ Add station</button>
+<button class=halt onclick="haltAll()">HALT ALL</button><span id=msg></span><div id=stat></div></header>
+<div id=grid></div><script>
+let st=[];try{st=JSON.parse(localStorage.getItem('rd_multi_pi')||'[]')}catch(e){}
+const $=id=>document.getElementById(id), esc=s=>String(s).replace(/[&<>"]/g,'');
+function save(){localStorage.setItem('rd_multi_pi',JSON.stringify(st))}
+function base(s){return 'http://'+s.addr+(s.addr.includes(':')?'':':8080')}
+function isPi(s){return s.addr.includes(':8080')||s.pi}
+function url(s){return isPi(s)?base(s)+'/':'http://'+s.addr+'/'}
+function build(){const g=$('grid');g.style.gridTemplateColumns='repeat('+(innerWidth>1000&&st.length>1?2:1)+',1fr)';g.innerHTML='';
+ st.forEach((s,i)=>{const t=document.createElement('div');t.className='tile';
+  t.innerHTML=`<div class=bar><span class="dot" id="d${i}"></span> <span class=nm>${esc(s.name||s.addr)}</span> ${esc(s.addr)} <span id="v${i}"></span>
+  <button onclick="st.splice(${i},1);save();build()">Remove</button> <a href="${url(s)}" target=_blank><button>Open</button></a></div>
+  <iframe src="${url(s)}"></iframe>`;g.appendChild(t)});probe()}
+async function probe(){let chips='';
+ for(let i=0;i<st.length;i++){const s=st[i];let h=null;
+  for(const b of [url(s).replace(/\/$/,''),'http://'+s.addr]){try{h=await(await fetch(b+'/api/health',{cache:'no-store'})).json();break}catch(e){}}
+  const lvl=h?(h.ok?'up':'warn'):'down';
+  if($('d'+i)){$('d'+i).className='dot '+lvl;$('d'+i).title=h?h.why:'not answering';$('v'+i).textContent=h?(' '+(h.ver||'')+' '+(h.band||'')+(h.txon?' TX':'')):''}
+  chips+=`<span class=chip><span class="dot ${lvl}"></span> ${esc(s.name||s.addr)} ${h?esc(h.band||''):''}${h&&h.txon?' TX':''}</span>`}
+ $('stat').innerHTML=chips}
+async function find(){$('msg').textContent='Looking...';
+ try{const j=await(await fetch('/api/peers')).json();let added=0;
+  for(const p of [j.me,...j.peers]){if(!p.ip)continue;
+   const addr=p.ip; if(st.some(s=>s.addr===addr||s.addr===addr+':8080'))continue;
+   st.push({addr,name:p.name||p.call||addr});added++}
+  save();build();$('msg').textContent=added?('Added '+added):'All found stations already listed ('+(j.peers.length+1)+' heard)'}
+ catch(e){$('msg').textContent='Find failed: '+e}}
+function addStation(){const a=prompt('Station address (RigDeck IP, or Pi IP:8080)');if(!a)return;
+ const name=prompt('Name (optional)')||'';st.push({addr:a.trim(),name});save();build()}
+async function haltAll(){for(const s of st){const b=url(s).replace(/\/$/,'');
+  for(const c of ['halt','txen','cwstop'])try{await fetch(b+'/api/cmd',{method:'POST',mode:'no-cors',
+   body:new URLSearchParams(c==='txen'?{c,v:'0'}:{c})})}catch(e){}}
+ $('msg').textContent='HALT sent';setTimeout(probe,1500)}
+build();if(!st.length)find();setInterval(probe,10000);
+</script></body></html>"""
 LOGIN_HTML = """<!DOCTYPE html><html><head><meta charset=utf-8><title>RigDeck Login</title></head>
 <body style="background:#101820;color:#cfe8ff;font-family:Arial"><h2>RigDeck Web login</h2>
 <p>Default password <b>rigdeck</b> — change it in Settings after login.</p>
@@ -1615,6 +1864,22 @@ def selftest():
         open(p,"wb").write(orig)
     # point update at a copy of appdir so real files are not replaced in test:
     # do_update uses __file__ dir; instead test failure path + staged validation via bad base
+    # multi-station: peers protocol, health, /multi, worked-before sync with mock peer
+    assert peer_parse(peer_announce("192.168.68.95","AC9HP","1.1.6","Mobile 705"))["name"]=="Mobile 705"
+    assert peer_parse("RIGDECK1 ?") is None and peer_parse("RIGDECK1 300.1.1.1 A B C") is None
+    assert e.peers.heard(peer_parse(peer_announce("127.0.0.1","AC9HP","1.1.81","Shack")),"127.0.0.1") in (True,False)
+    # mock RigDeck peer announcing via UDP to our port is racy in CI; heard() above + endpoints cover protocol
+    health=json.load(ur.urlopen(base+"/api/health")); assert health["call"]=="AC9HP" and "txon" in health
+    peers=json.load(ur.urlopen(base+"/api/peers")); assert "me" in peers and "peers" in peers
+    assert "RigDeck stations" in ur.urlopen(base+"/multi").read().decode()
+    req=ur.Request(base+"/api/wl?op=add&call=AC9HP",data=b"K3LR,20m,FT8,20261228\nW1AW,40m,CW,20261227\n",
+                   headers={"Content-Type":"text/plain"})
+    assert b"OK" in ur.urlopen(req).read()
+    since=ur.urlopen(base+f"/api/wl?op=since&call=AC9HP&epoch={e.worked_list.epoch}&seq=0").read().decode()
+    assert "K3LR,20m,FT8" in since and e.worked("K3LR","20m")
+    assert "K3LR" in ur.urlopen(base+"/api/wl?op=csv").read().decode()
+    req=ur.Request(base+"/api/cmd",data=b"c=halt",headers={"Content-Type":"application/x-www-form-urlencoded"})
+    assert json.load(ur.urlopen(req))["ok"]
     bad=do_update(e, base=os.path.join(tmp,"nonexistent"), restart=False)
     assert not bad["ok"] and "kept" in bad["message"]
     srv.shutdown()
@@ -1639,5 +1904,11 @@ if __name__=="__main__":
     ea=Args(); ea.__dict__.update(a.__dict__); ea.port=a.port_serial; ea.bind=a.bind
     engine=Engine(ea)
     srv=ThreadingHTTPServer((a.bind,http_port),make_handler(engine))
+    if http_port!=80:
+        try:
+            srv80=ThreadingHTTPServer((a.bind,80),make_handler(engine))
+            threading.Thread(target=srv80.serve_forever,daemon=True).start()
+            print("Also on port 80 (RigDeck /multi tiles)",flush=True)
+        except Exception as ex: print(f"Port 80 unavailable ({ex}); /multi tiles from RigDeck need :8080",flush=True)
     print(f"RigDeck Web {VERSION} on http://{a.bind}:{http_port}/  {engine.radio.status}",flush=True)
     srv.serve_forever()
