@@ -1457,7 +1457,8 @@ def capture_wav(seconds=13,device="",_started=None,_abort=None,_on_row=None):
     _on_row(row): live waterfall row (256 bins 0..1) every 0.25s read from
     the growing capture file, so the waterfall scrolls DURING the slot
     instead of jumping once per RX slot after jt9 (Wayne: "not moving")."""
-    if _active_ring is not None: _active_ring.stop()
+    if _active_ring is not None:
+        _active_ring.stop("stopped for manual capture")
     dev,label=choose_audio_device(device,"capture")
     if not dev:
         raise RuntimeError("no USB audio capture device found (arecord -l shows no codec); "
@@ -1663,9 +1664,17 @@ class AudioRing:
     def __init__(self,device):
         self.device=device; self.buf=bytearray(); self.base=None
         self.lock=threading.Lock(); self.proc=None; self.alive=False
-        self.err=""; self._holds_lock=False
+        self.err=""; self._holds_lock=False; self.started_at=0.0
+        self.bytes_read=0; self._reader_thread=None; self._stderr_tail=[]
+        self._first_audio=threading.Event(); self._stop_reason=""
     def start(self):
         global _active_ring
+        # One stream only: a second ring must never spawn a competing
+        # arecord on the same codec.
+        if _active_ring is not None and _active_ring is not self \
+                and _active_ring.alive:
+            self.err="another FT capture stream is already running"
+            return False
         dev,label=choose_audio_device(self.device,"capture")
         if not dev:
             self.err="no USB audio capture device found"; return False
@@ -1680,15 +1689,35 @@ class AudioRing:
         except Exception as e:
             self.err=str(e); _capture_lock.release(); self._holds_lock=False
             return False
-        self.alive=True; _active_ring=self
-        threading.Thread(target=self._reader,daemon=True).start()
+        self.alive=True; _active_ring=self; self.started_at=time.time()
+        threading.Thread(target=self._drain_stderr,daemon=True).start()
+        self._reader_thread=threading.Thread(target=self._reader,daemon=True)
+        self._reader_thread.start()
+        # Popen succeeding is NOT a working stream: arecord on a busy
+        # codec exits at once, and the old code logged "stream started"
+        # every 0.1s tick while it restart-looped (Wayne log: 32 in a
+        # row). Verify first audio (or a still-running proc) before
+        # reporting started; on instant exit, surface rc + stderr.
+        self._first_audio.wait(0.6)
+        if self.proc.poll() is not None and not self._first_audio.is_set():
+            self._reader_thread.join(timeout=1.0)
+            return False  # err set by _reader; lock released there
         return True
+    def _drain_stderr(self):
+        # Undrained stderr PIPE can block arecord; keep the tail so a
+        # dead stream says why (busy / no such device / ...).
+        try:
+            for raw in self.proc.stderr:
+                line=raw.decode(errors="ignore").strip()
+                if line: self._stderr_tail=(self._stderr_tail+[line])[-4:]
+        except Exception: pass
     def _reader(self):
         global _active_ring
         try:
             while self.alive:
                 chunk=os.read(self.proc.stdout.fileno(),8192)
                 if not chunk: break
+                self.bytes_read+=len(chunk); self._first_audio.set()
                 now=time.time()
                 with self.lock:
                     if self.base is None:
@@ -1702,17 +1731,34 @@ class AudioRing:
                         drop=len(self.buf)-keep
                         del self.buf[:drop]; self.base+=drop/(2.0*self.RATE)
         except Exception as e:
-            self.err=str(e)
+            if not self.err: self.err=str(e)
         finally:
             self.alive=False
+            if not self.err:
+                if self._stop_reason:
+                    self.err=self._stop_reason
+                else:
+                    rc=self.proc.poll() if self.proc else None
+                    tail="; ".join(self._stderr_tail)
+                    self.err=(f"arecord exited rc={rc}"
+                              +(f": {tail}" if tail else "")
+                              +f" after {self.bytes_read}B")
             if _active_ring is self: _active_ring=None
             if self._holds_lock:
                 self._holds_lock=False; _capture_lock.release()
-    def stop(self):
+    def stop(self,reason=""):
+        global _active_ring
+        if reason and not self._stop_reason: self._stop_reason=reason
         self.alive=False
+        if _active_ring is self: _active_ring=None
         if self.proc:
             try: self.proc.kill()
             except Exception: pass
+        # Wait for the reader to release the capture lock so a restart
+        # (or manual capture) never overlaps the old arecord.
+        t=self._reader_thread
+        if t is not None and t is not threading.current_thread():
+            t.join(timeout=1.0)
     def slice_wav(self,t0,t1):
         """Wav of [t0,t1] epoch, silence-padded where the ring has no
         data (stream just started / gap). Sample 0 = t0 exactly."""
@@ -2576,6 +2622,8 @@ class Engine:
         self._tx_wav_cache={}
         self._decode_attempted_boundary=0; self._last_rx_boundary=0; self._dt_auto=0.0
         self._ring=None; self._ft_next_boundary=None; self._ft_queue=[]
+        self._ring_retry_at=0.0; self._ring_backoff=2.0; self._ring_fails=0
+        self._ring_fail_noted=""
         self._ft_queue_lock=threading.Lock(); self._ft_queued=set(); self._ft_seen=set()
         self._depth_cap=3; self._ft_row_at=0.0; self._ft_mode=None
         self._auto_lock=threading.Lock(); self._auto_tick_at=0; self._auto_why_at=0; self._last_auto_step_at=0
@@ -2930,10 +2978,23 @@ class Engine:
             if not self._ft_queue: return None
             item=self._ft_queue.pop(0); self._ft_queued.discard(item[0])
             return item
-    def _ft_stop_ring(self):
+    def _ft_stop_ring(self,reason=""):
         if self._ring is not None:
-            self._ring.stop(); self._ring=None
+            self._ring.stop(reason); self._ring=None
         self._ft_next_boundary=None; self._ft_mode=None
+    def _ring_schedule_retry(self,now,why):
+        """Backoff after a dead/failed capture stream: 2,4,8...30s.
+        Old code restarted on the next 0.1s tick and logged 'stream
+        started' each time (Wayne: 32 in a row). Note the reason once
+        per distinct failure, not per retry."""
+        self._ring_fails+=1
+        delay=self._ring_backoff
+        self._ring_retry_at=now+delay
+        self._ring_backoff=min(30.0,self._ring_backoff*2)
+        if why!=self._ring_fail_noted:
+            self._ring_fail_noted=why
+            self.note(f"FT capture stream stopped: {why}; "
+                      f"retry in {delay:.0f}s (attempt {self._ring_fails})")
     def _ft_loop(self):
         while True:
             try: self._ft_loop_once()
@@ -2949,15 +3010,31 @@ class Engine:
         if not self.audio_in or not shutil.which("jt9"):
             if self._ring is not None: self._ft_stop_ring()
             return
-        if self._ring is not None and (not self._ring.alive
-                                       or self._ring.device!=self.audio_in):
-            self._ft_stop_ring()
+        if self._ring is not None and self._ring.alive \
+                and self._ring.device==self.audio_in:
+            # Stable stream: clear failure backoff.
+            if self._ring_fails and now-self._ring.started_at>30:
+                self._ring_fails=0; self._ring_backoff=2.0
+                self._ring_fail_noted=""
+        elif self._ring is not None:
+            why=(f"audio device changed {self._ring.device} -> "
+                 f"{self.audio_in}" if self._ring.alive
+                 else (self._ring.err or "arecord stream ended"))
+            self._ft_stop_ring(why)
+            self._ring_schedule_retry(now,why)
+            return
         if self._ring is None:
+            if now<self._ring_retry_at: return  # backing off, no spin
             ring=AudioRing(self.audio_in)
-            if not ring.start(): return  # busy/absent: retry next tick
+            if not ring.start():
+                self._ring_schedule_retry(now,ring.err or "start failed")
+                return
             self._ring=ring; self._ft_next_boundary=None
+            recovered=(f" (recovered after {self._ring_fails} "
+                       f"failed attempt(s))" if self._ring_fails else "")
             self.note(f"FT capture stream started ({self.audio_in}, "
-                      f"continuous ring; slots sliced, no per-slot arecord)")
+                      f"continuous ring; slots sliced, no per-slot "
+                      f"arecord){recovered}")
         period=ft_period(mode)
         if self._ft_mode!=mode:
             self._ft_mode=mode; self._ft_next_boundary=None
@@ -5804,6 +5881,50 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
     _r,_s=wav_samples(_sl); assert _s[0]>0.02 and _s[-1]>0.02
     _sl2=_ring.slice_wav(999.5,1000.5)  # half before stream start: pad
     _r,_s=wav_samples(_sl2); assert _s[0]==0 and _s[-1]>0.02
+    # Capture-stream restart loop (Wayne: "FT capture stream started"
+    # 32x in a row): a ring that dies instantly must back off with ONE
+    # reason note, not restart+log every 0.1s tick; recovery logs once.
+    class _FakeRing:
+        fail=True; starts=0
+        def __init__(self,device):
+            self.device=device; self.alive=False; self.err=""
+            self.started_at=0.0
+        def start(self):
+            _FakeRing.starts+=1
+            if _FakeRing.fail:
+                self.err="arecord exited rc=1: Device or resource busy"
+                return False
+            self.alive=True; self.started_at=time.time(); return True
+        def stop(self,reason=""): self.alive=False
+        def latest_row(self): return None
+        def slice_wav(self,t0,t1): return _sl
+    _real_ring_cls=globals()["AudioRing"]; globals()["AudioRing"]=_FakeRing
+    _saved=(e._ring,e.audio_in,e.radio.mode,e.resolve_audio,e.args.demo)
+    try:
+        e._ring=None; e.audio_in="plughw:2,0"; e.radio.mode="FT8"
+        e.resolve_audio=lambda note=False: None; e.args.demo=False
+        e._ring_retry_at=0.0; e._ring_backoff=2.0; e._ring_fails=0
+        e._ring_fail_noted=""; _saved_act=e.activity; e.activity=[]; _t0=time.time()
+        for _i in range(50):  # 5s of 0.1s ticks, stream keeps dying
+            e._ft_loop_once(now=_t0+_i*0.1)
+        _notes=[l for l in e.activity if "capture stream" in l]
+        assert _FakeRing.starts<=3,_FakeRing.starts  # backed off, no spin
+        assert len(_notes)==1 and "Device or resource busy" in _notes[0],_notes
+        assert not any("started" in l for l in _notes),_notes
+        _FakeRing.fail=False
+        e._ft_loop_once(now=e._ring_retry_at+0.1)  # retry after backoff
+        _notes=[l for l in e.activity if "capture stream" in l]
+        assert len(_notes)==2 and "started" in _notes[1] \
+            and "recovered" in _notes[1],_notes
+        _starts=_FakeRing.starts
+        for _i in range(20): e._ft_loop_once(now=time.time()+_i*0.1)
+        assert _FakeRing.starts==_starts  # one stable stream, no restart
+    finally:
+        globals()["AudioRing"]=_real_ring_cls
+        e._ring,e.audio_in,e.radio.mode,e.resolve_audio,e.args.demo=_saved
+        e.activity=_saved_act
+        e._ring_retry_at=0.0; e._ring_backoff=2.0; e._ring_fails=0
+        e._ring_fail_noted=""
     e._ft_queue=[]; e._ft_queued=set()
     assert e._ft_enqueue((1500,"FT8",b"x",{}))
     assert not e._ft_enqueue((1500,"FT8",b"x",{}))  # duplicate dropped
