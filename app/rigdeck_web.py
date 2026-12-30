@@ -2060,6 +2060,13 @@ def wsjtx_qso_logged(call,grid,freq_hz,mode,rst_s,rst_r,comment,name,when,operat
 def wsjtx_logged_adif(record):
     return _wsjtx_msg(12,_wsjtx_str("\n<adif_ver:5>3.1.0\n<programid:6>WSJT-X\n<EOH>\n"+record))
 
+def unique_rig_name(name):
+    # Factory default gets hostname suffix so two Pis differ in /multi.
+    if name and name!="RigDeck Pi": return name
+    try:
+        h=open("/etc/hostname").read().strip()
+    except Exception: h=""
+    return h if h.startswith("rigdeck-") else "RigDeck Pi"
 # ---------------- RigDeck multi-station (peers / health / worked-before) ----------------
 # Compatible with RigDeck ESP32: UDP broadcast "RIGDECK1 <ip> <call> <ver> <name>" port 47731 every 30s,
 # "RIGDECK1 ?" query; GET /api/peers, /api/health (CORS *), /multi tiles, /api/wl worked-before sync.
@@ -2085,7 +2092,7 @@ class Peers:
     def __init__(self,engine):
         self.e=engine; self.list={}; self.lock=threading.Lock()
     def me(self):
-        return {"ip":local_ip(),"name":self.e.settings.get("rig_name","RigDeck Pi"),
+        return {"ip":local_ip(),"name":unique_rig_name(self.e.settings.get("rig_name","RigDeck Pi")),
                 "call":self.e.settings.get("call",""),"ver":VERSION+("@"+self.e.version_commit[:7] if self.e.version_commit else "")}
     def heard(self,peer,src_ip):
         if not peer or peer["ip"]!=src_ip or peer["ip"]==local_ip(): return False
@@ -2733,7 +2740,7 @@ class Engine:
         why=[]
         if self.radio.demo: why.append(self.radio.status)
         if self.radio.mode_warning: why.append(self.radio.mode_warning)
-        return {"ver":VERSION,"upd":"","name":self.settings.get("rig_name","RigDeck Pi"),
+        return {"ver":VERSION,"upd":"","name":unique_rig_name(self.settings.get("rig_name","RigDeck Pi")),
           "call":self.settings.get("call",""),"ok":not why,"why":", ".join(why),
           "ser":not self.radio.demo,"civ":not self.radio.demo,"aud":not self.radio.demo,
           "clk":bool(time_sync_status()["synced"]),"wd":False,"txon":bool(self.radio.tx),"txen":bool(self.tx_enabled),
@@ -5866,6 +5873,7 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
     # do_update uses __file__ dir; instead test failure path + staged validation via bad base
     # multi-station: peers protocol, health, /multi, worked-before sync with mock peer
     assert peer_parse(peer_announce("192.168.68.95","AC9HP","1.1.6","Mobile 705"))["name"]=="Mobile 705"
+    assert unique_rig_name("Shack")=="Shack" and unique_rig_name("RigDeck Pi")
     assert peer_parse("RIGDECK1 ?") is None and peer_parse("RIGDECK1 300.1.1.1 A B C") is None
     assert e.peers.heard(peer_parse(peer_announce("127.0.0.1","AC9HP","1.1.81","Shack")),"127.0.0.1") in (True,False)
     # mock RigDeck peer announcing via UDP to our port is racy in CI; heard() above + endpoints cover protocol

@@ -325,3 +325,7 @@ Still not ported / impossible here:
 - FT8/FT4/PSK/APRS on-air performance, ALC values, QRZ live, GPS clock and
   all radio drivers are host/mock/pty-tested only until Wayne hardware-tests.
 - No HTTPS on Pi web (login cookie over LAN HTTP); no speaker audio stream.
+
+
+## Two RigDeck Pis
+Each Pi renames factory hostname `rigdeck` to `rigdeck-xxxx` (serial suffix) on Update/first boot, so mDNS is `rigdeck-xxxx.local` and /multi shows both. Rename anytime in Settings > Network-Multi > Rig name.

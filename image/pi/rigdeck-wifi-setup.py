@@ -19,7 +19,7 @@ manually (band bg, channel 6, ipv4.method shared, WPA2), and retry for
 several minutes. Every step is logged to rigdeck-setup.log on the boot FAT
 partition (readable in Windows) as well as the journal.
 """
-import html, os, subprocess, threading, time
+import re, html, os, subprocess, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs
 
@@ -250,6 +250,7 @@ button{{background:#1d6fb8;color:#fff;border:0}} .err{{color:#ff9a9a}}</style></
 <label>Network</label><select name=ssid>{options}</select>
 <label>Or type SSID (overrides list)</label><input name=ssid_manual>
 <label>Wi-Fi password</label><input name=password type=password>
+<label>Station name (blank = rigdeck-xxxx unique)</label><input name=station placeholder="rigdeck-shack">
 <button>Connect</button></form>
 <p>After Connect, this RigDeck-Setup network will disappear and the Pi will
 join your Wi-Fi. Then reach it at <b>rigdeck.local</b> (SSH + VNC).</p>
@@ -286,6 +287,9 @@ class Handler(BaseHTTPRequestHandler):
         ssid = (form.get("ssid_manual", [""])[0].strip()
                 or form.get("ssid", [""])[0].strip())
         password = form.get("password", [""])[0]
+        station = re.sub(r"[^a-z0-9-]", "-", form.get("station", [""])[0].strip().lower()).strip("-")[:32]
+        if station:
+            open("/etc/rigdeck/station-name", "w").write(station + "\n")
         body = (f"<html><body style='font-family:sans-serif'>"
                 f"<h1>Connecting to {html.escape(ssid)}...</h1>"
                 f"<p>The RigDeck-Setup network will now disappear. Rejoin your "
