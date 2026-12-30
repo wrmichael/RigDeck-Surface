@@ -3981,7 +3981,9 @@ def do_update(engine, base=None, restart=True, force=False, appdir=None):
                 install_msg=(f"; service install deferred to next reboot "
                              f"(sudo blocked: {install_err}); port 80 already active")
             else:
-                install_msg=f"; service install deferred to next reboot ({install_err}), :8080 until then"
+                install_msg=(f"; service install deferred to next reboot ({install_err}), :8080 until then"
+                             f" — if port 80 still missing after reboot, SSH: "
+                             f"sudo sh /opt/rigdeck/rigdeck-install-service.sh && sudo systemctl restart rigdeck-web")
             engine.note("Update service install deferred: "+install_err)
         msg = f"Updated {len(staged)} files from {base}" + (f" @ {commit}" if commit else "") + f"; backup {backup}" + install_msg
         engine.update_status = msg; engine.note(msg)
@@ -4042,6 +4044,17 @@ def do_power(engine, action, confirm=False, runner=None, delay=2.0):
     msg=f"{action.capitalize()} in {delay:.0f}s — page will stop responding"+(" until the Pi is back (~1 min), then reload" if action=="reboot" else "; power-cycle to start again")
     engine.note("Power: "+msg)
     return {"ok":True,"message":msg}
+
+def web_ports(port, fallback=8080):
+    """Ports to bind. Legacy units (pre-port-80 image) launch
+    `--port 8080` with no --fallback-port, so (8080,8080) deduped to
+    :8080 only and port 80 was never even attempted after Update —
+    second Pi, 2026-12-30. Always try 80 first in that case; if the
+    old unit lacks CAP_NET_BIND_SERVICE the bind fails and :8080
+    still serves until the unit install lands."""
+    if port == 8080 and fallback == 8080:
+        return (80, 8080)
+    return (port, fallback)
 
 def bind_servers(engine, bind="0.0.0.0", ports=(80,8080)):
     """Bind primary+fallback HTTP ports. Returns [(port,server,error)] for
@@ -5754,6 +5767,9 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
     assert "RigDeck" in ur.urlopen(f"http://127.0.0.1:{bound[1][0]}/multi").read().decode()
     bound[1][1].server_close(); occ.server_close()
     assert any(local=="rigdeck-web.service" for _,local in UPDATE_FILES)
+    # legacy unit --port 8080 (no fallback arg) must still try port 80
+    assert web_ports(8080,8080)==(80,8080)
+    assert web_ports(80,8080)==(80,8080) and web_ports(9000,8080)==(9000,8080)
     # NTP parse + FT8 slot alignment + copy buttons
     ts=parse_timedatectl("NTPSynchronized=yes\nNTP=yes\nTimezone=America/Indiana/Indianapolis\n",
                          "Server: 192.168.68.1 (pool.ntp.org)\nOffset: +12.345ms\n")
@@ -6568,7 +6584,7 @@ if __name__=="__main__":
     ea=Args(); ea.__dict__.update(a.__dict__); ea.port=a.port_serial
     engine=Engine(ea)
     print(engine.startup_line, flush=True)  # journal: which build started
-    bound=bind_servers(engine,a.bind,(a.port,a.fallback_port))
+    bound=bind_servers(engine,a.bind,web_ports(a.port,a.fallback_port))
     engine.bound_ports=[port for port,srv,err in bound if srv]
     for port,srv,err in bound:
         if srv:

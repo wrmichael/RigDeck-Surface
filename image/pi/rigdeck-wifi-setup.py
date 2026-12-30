@@ -335,8 +335,18 @@ def sync_service_files():
         except Exception as e:
             log("service sync",src,"failed:",e)
     if changed:
+        # Full installer too: unique hostname, NTP, enable. Root here,
+        # so no sudo/bounding-set problem. Idempotent.
+        rc,out=run("/bin/sh","/opt/rigdeck/rigdeck-install-service.sh",timeout=30)
+        log("install-service rc",rc,out.strip()[-200:])
         run("systemctl","daemon-reload",timeout=20)
         log("daemon-reload after service sync")
+        # The web job may already be queued/running with the OLD unit
+        # (ExecStart --port 8080); daemon-reload alone does not re-exec
+        # it, so port 80 never appeared after reboot. Restart no-block
+        # so the new unit (port 80 + capability) is what runs.
+        run("systemctl","restart","--no-block","rigdeck-web.service",timeout=20)
+        log("rigdeck-web restart queued with new unit")
 
 def main():
     log("=== rigdeck-wifi-setup v3 starting ===")
