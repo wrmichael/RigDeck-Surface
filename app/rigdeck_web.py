@@ -1447,6 +1447,19 @@ def ft8_wav(tones,df=1500,mode="FT8",rate=48000):
             phase+=two_pi*(df+spacing*(a*w0[j]+b*w1[j]+d*w2[j]))/rate
             out.append(0.7*sin(phase))
     return samples_wav(out,rate)
+def mix_wavs(wavs):
+    """Sum simultaneous FT streams (multi-stream TX) into one wav.
+    Each stream keeps its own df; amplitude /sqrt(N) then scale_wav
+    peak-normalizes, so total drive stays at tx_level (power splits
+    across streams, like RigDeck)."""
+    if len(wavs)==1: return wavs[0]
+    rate=None; acc=None
+    for w in wavs:
+        r,samp=wav_samples(w)
+        if acc is None: rate,acc=r,[0.0]*len(samp)
+        for i,x in enumerate(samp[:len(acc)]): acc[i]+=x
+    g=1.0/(len(wavs)**0.5)
+    return samples_wav([max(-0.98,min(0.98,x*g)) for x in acc],rate)
 class CaptureAborted(Exception):
     """RX capture aborted because its slot became a TX slot (Auto CQ)."""
 def capture_wav(seconds=13,device="",_started=None,_abort=None,_on_row=None):
@@ -2003,7 +2016,7 @@ DEFAULT_SETTINGS = {
  "watchdog_min":6,"tx_level":50,"directed_cq":"","ftcw_wpm":40,"key_wpm":20,
  "aprs_freq":144390000,"aprs_comment":"RigDeck Web","lat":0,"lon":0,
  "log_host":"","log_port":2237,"log_proto":"udp-adif","decoder_cmd":"",
- "gps_port":"","kiss_port":0,"rig_name":"RigDeck Pi","wl_role":"standalone","wl_master":"","qrz_user":"","qrz_pass":"","alc_target":120,"audio_device":"","audio_in":"","audio_out":"","capture_offset_s":0,"decode_depth":2,"pskreporter":1,"last_band":"","last_freq":0,"last_mode":"","last_df":1500,
+ "gps_port":"","kiss_port":0,"rig_name":"RigDeck Pi","wl_role":"standalone","wl_master":"","qrz_user":"","qrz_pass":"","alc_target":120,"audio_device":"","audio_in":"","audio_out":"","capture_offset_s":0,"decode_depth":2,"multi_stream":1,"pskreporter":1,"last_band":"","last_freq":0,"last_mode":"","last_df":1500,
  "web_password_hash":"7b21ae9de782889c5bb23d46925f4cbe88e4cfee90601dfd9670b1d3bb2250f9",
  "macros":[["CQ","CQ {MYCALL} {GRID}"],["His call","{CALL} {MYCALL}"],["Report","{CALL} {RST} {RST}"],
            ["TU 73","TU 73 {MYCALL}"],["My call","{MYCALL}"],["AGN?","AGN? {MYCALL}"]],
@@ -2531,7 +2544,33 @@ class PskReporter:
                 self.last_error=str(ex)
 
 class Engine:
+    # Multi-stream (Wayne 2026-12-30, like RigDeck): up to 5 simultaneous
+    # QSO streams at different df, Settings>FT8 multi_stream (default 1).
+    # self.qso stays the primary stream for compat; setter None clears all.
+    @property
+    def qso(self):
+        qs=getattr(self,"_qsos",[])
+        return qs[0] if qs else None
+    @qso.setter
+    def qso(self,v):
+        self._qsos=[] if v is None else [v]
+    def max_streams(self):
+        try: return max(1,min(5,int(self.settings.get("multi_stream",1))))
+        except Exception: return 1
+    def _alloc_df(self):
+        used={q.get("df") for q in self._qsos}
+        for off in (0,300,-300,600,-600,900,-900,1200,-1200):
+            df=int(self.df)+off
+            if 300<=df<=2700 and df not in used: return df
+        return int(self.df)
+    def _drop_qso(self,q):
+        if q in self._qsos: self._qsos.remove(q)
+        pm=getattr(self,"_pending_msgs",None)
+        if pm:
+            for m in [m for m in pm if m==q.get("msg")]: del pm[m]
+            self._pending_msg=" + ".join(pm) or None
     def __init__(self, args):
+        self._qsos=[]; self._pending_msgs={}
         self.args=args
         self.settings_path=args.settings
         self.started_at=time.time()
@@ -2618,7 +2657,7 @@ class Engine:
         self.psk_rx=""; self.jtty_rx=[]; self._jtty_busy=False; self._decoding=False; self._capturing=0; self.dt_median=None
         self._tx_slots=set(); self._tx_active_until=0; self._tx_started_at=0
         self._tx_gen=0; self._pending_tx_slot=None; self._last_tx_slot=0
-        self._processing=0; self._pending_msg=None; self._pending_gen=0
+        self._processing=0; self._pending_msg=None; self._pending_gen=0; self._pending_msgs={}
         self._tx_wav_cache={}
         self._decode_attempted_boundary=0; self._last_rx_boundary=0; self._dt_auto=0.0
         self._ring=None; self._ft_next_boundary=None; self._ft_queue=[]
@@ -3175,7 +3214,7 @@ class Engine:
         queued thread keys up later with banner showing NO QSO
         (Wayne: KF0VR TX after HALT/manual). A TX already on air
         finishes its slot."""
-        self._tx_gen+=1; self._pending_tx_slot=None; self._pending_msg=None
+        self._tx_gen+=1; self._pending_tx_slot=None; self._pending_msg=None; self._pending_msgs={}
         if reason: self.note(f"Queued TX cancelled ({reason})")
     def tx_audio(self,wav,label,slot_align=False,reserved=None,mode=None,_gen=None,_prescaled=False):
         """Key PTT (VOX=audio trips SignaLink), play on USB codec at tx_level,
@@ -3240,43 +3279,37 @@ class Engine:
                       "PTT=VOX in Settings>Radio, radio mode USB (Kenwood MD2, not FSK/FSR), power/ALC")
         return ok
     def set_auto(self,a):
-        """Auto CQ/hunt button. Old code only set the flag: TX stayed
-        disabled and start waited for a decode, so with black waterfall /
-        no decodes Auto CQ never transmitted (manual CQ worked because it
-        enables TX itself). Auto CQ now enables TX and starts next slot
-        immediately, decode or no decode."""
+        """Auto CQ/hunt button. Auto CQ enables TX and starts next slot
+        immediately, decode or no decode. Multi-stream: CQ stream runs
+        alongside partner streams up to Settings multi_stream."""
         if a not in ("manual","autocq","autohunt"): a="manual"
         prev=self.auto; self.last_present=time.time()
         with self._auto_lock:
-            if a=="manual" and prev=="manual" and self.qso:
-                # Manual re-click with a manual CQ/QSO running is a stop
-                # request: abandon + cancel queued TX (was: kept TXing).
-                self.note(f"Manual: abandoning {self.qso.get('call') or 'CQ'}")
+            if a=="manual" and prev=="manual" and self._qsos:
+                self.note("Manual: abandoning "+
+                          ", ".join(q.get('call') or 'CQ' for q in self._qsos))
                 self.qso=None; self.cancel_queued_tx("manual")
             if a!=prev:
-                # Direct switch (Wayne: no HALT first): abandon the old
-                # mode's QSO/CQ and cancel its queued TX, else auto_step
-                # kept advancing it forever and the new mode never ran
-                # (CQ kept CQing in hunt; hunt partner blocked CQ).
-                # A TX already on air finishes; slot parity is kept.
-                if self.qso:
-                    self.note(f"Switching {prev} -> {a}: abandoning "
-                              f"{self.qso.get('call') or 'CQ'}")
+                # Direct switch (Wayne: no HALT first): abandon old mode's
+                # streams and cancel queued TX. TX on air finishes.
+                if self._qsos:
+                    self.note(f"Switching {prev} -> {a}: abandoning "+
+                              ", ".join(q.get('call') or 'CQ' for q in self._qsos))
                 self.qso=None; self.cancel_queued_tx(f"switch {prev}->{a}")
             self.auto=a
             if a=="manual":
                 self.note("Auto off (manual)"); return
             self.tx_enabled=True
             if a=="autocq":
-                self.note("Auto CQ ON: TX enabled, CQ next FT slot (no decode needed)")
-                if not self.qso: self.start_qso(None)
-                else: self.note(f"Auto CQ ON: QSO with {self.qso.get('call') or 'CQ'} already in progress")
+                self.note(f"Auto CQ ON: TX enabled, CQ next FT slot "
+                          f"(multi-stream x{self.max_streams()})")
+                if not any(not q.get("call") for q in self._qsos):
+                    self.start_qso(None)
             else:
-                self.note("Auto hunt ON: TX enabled, waiting for a CQ decode to answer")
+                self.note(f"Auto hunt ON: TX enabled, answering up to "
+                          f"{self.max_streams()} CQ(s)")
     def auto_tick(self):
-        """Decode-independent Auto CQ driver (worker, 1s). If decodes stop
-        (capture/jt9/audio failure, black waterfall) Auto CQ still TXes and
-        repeats/timeouts on slot timing instead of hanging forever."""
+        """Decode-independent Auto CQ driver (worker, 1s)."""
         if self.auto!="autocq": return
         if not self.tx_enabled:
             if time.time()-self._auto_why_at>30:
@@ -3284,27 +3317,24 @@ class Engine:
                 self.note("Auto CQ not TX: TX disabled (Enable TX / tap Auto CQ again)")
             return
         period=ft_period(self.radio.mode)
-        if not self.qso:
-            # grace after a TX slot so we don't restart inside our own TX
+        if not any(not q.get("call") for q in self._qsos) \
+                and len(self._qsos)<self.max_streams():
             if time.time()<self._tx_active_until: return
-            self.note("Auto CQ: starting CQ (no decode needed)")
             with self._auto_lock:
-                if self.auto=="autocq" and self.tx_enabled and not self.qso:
+                if self.auto=="autocq" and self.tx_enabled \
+                        and not any(not q.get("call") for q in self._qsos) \
+                        and len(self._qsos)<self.max_streams():
+                    self.note("Auto CQ: starting CQ stream (no decode needed)")
                     self.start_qso(None)
             return
-        # Never advance while an RX capture/decode is in flight: tick
-        # fired mid-RX-slot (1.5 periods after TX start, before jt9
-        # landed), counted a repeat, queued a repeat TX, then the real
-        # decode superseded it -- premature timeouts + superseded spam
-        # and QSOs failing to complete (Wayne IC-705 log).
         if self._capturing>0 or self._processing>0: return
         if self._pending_tx_slot and self._pending_tx_slot>time.time(): return
-        # QSO in progress but no decode advance for >1.5 slots: repeat/timeout
         last=max(self._last_auto_step_at,self._tx_started_at)
-        if last and time.time()-last>period*1.5 and time.time()>=self._tx_active_until:
+        if self._qsos and last and time.time()-last>period*1.5 \
+                and time.time()>=self._tx_active_until:
             self.note("Auto CQ: no decode advance; repeating on slot timing")
             with self._auto_lock:
-                if self.qso: self.advance_qso([])
+                for q in list(self._qsos): self.advance_qso([],q)
             self._last_auto_step_at=time.time()
     def auto_step(self,lines):
         self._last_auto_step_at=time.time()
@@ -3314,21 +3344,38 @@ class Engine:
                 self.note(f"{self.auto} not TX: TX disabled (Enable TX)")
             return
         with self._auto_lock:
-            if self.qso and self.qso.get("stage")=="sent_73" \
-                    and not (self._pending_tx_slot
-                             and self._pending_tx_slot>time.time()):
-                self.qso=None  # final 73 TXed; fall through (defer while
-                # the 73 is still queued, else the TX gate would kill it)
-            if self.qso:
-                self.advance_qso(lines); return
+            # Drop finished final-73 streams (defer while 73 queued)
+            for q in list(self._qsos):
+                if q.get("stage")=="sent_73" and not (
+                        self._pending_tx_slot
+                        and self._pending_tx_slot>time.time()):
+                    self._drop_qso(q)
+            extras=[]
+            for q in list(self._qsos):
+                ex=self.advance_qso(lines,q)
+                if ex: extras+=ex
+            # Extra callers answering our CQ in the same slot each get
+            # their own stream (multi-stream), up to the configured max.
+            for call,grid,snr,df in extras:
+                if len(self._qsos)>=self.max_streams(): break
+                if any(q.get("call")==call for q in self._qsos): continue
+                q=self.start_qso(call,grid,snr=snr,rx_df=df)
+                if q: self.advance_qso(lines,q)
             if self.auto=="autocq":
-                self.start_qso(None)
+                if not any(not q.get("call") for q in self._qsos) \
+                        and len(self._qsos)<self.max_streams():
+                    self.start_qso(None)
             elif self.auto=="autohunt":
                 for l in lines:
+                    if len(self._qsos)>=self.max_streams(): break
                     _call,_grid=parse_cq(l)
                     if _call and base_call(_call)!=base_call(self.settings.get("call")) \
+                            and not any(q.get("call")==_call for q in self._qsos) \
                             and not self.worked(_call,self.band):
-                        self.start_qso(_call,_grid); break
+                        _m=re.match(r"\d{6}\s+([+-]?\d+)\s+[+-]?[0-9.]+\s+(\d+)\s",str(l).strip())
+                        self.start_qso(_call,_grid,
+                                       snr=int(_m.group(1)) if _m else None,
+                                       rx_df=int(_m.group(2)) if _m else None)
     def _next_tx_slot(self,period,now=None):
         """Next allowable TX slot boundary. FT8/FT4 alternate: never TX in
         the slot right after a TX slot (Wayne: switches to TX too soon
@@ -3343,88 +3390,109 @@ class Engine:
         while b in self._tx_slots or b<=self._last_tx_slot+period:
             b+=period
         return b
-    def _tx_msg(self,msg,mode=None):
-        # Operating mode captured at QSO start: if the operator clicked the
-        # USB hardware-mode button (radio.mode="USB") while Auto CQ ran, the
-        # old code fell through to a 2.0s tone_wav (48044B) instead of the
-        # 12.6s FT8 wav. FT8/FT4 msgs always encode as FT8/FT4.
-        if not self.tx_enabled or not self.qso:
+    def _tx_msg(self,msg,mode=None,df=None):
+        """Queue one stream's message for the next TX slot. Multi-stream:
+        messages queued within a short collect window are mixed into ONE
+        wav (each at its stream df) and keyed together, like RigDeck.
+        A newer message to the same partner replaces its queued one."""
+        if not self.tx_enabled or not self._qsos:
             self.note(f"TX not queued: {msg} (no active QSO/CQ or TX off)"); return
         op_mode=mode or (self.qso or {}).get("mode") or self.radio.mode
         if op_mode not in FT_MODES+("FT-CW",): op_mode="FT8"
-        # Same message already queued: keep it, whatever stage the TX
-        # thread is in. The slot used to be reserved inside the thread
-        # after encoding, so a decode advance + auto_tick advance a
-        # second apart both passed this check (pending slot still None),
-        # bumped the generation, and the first CQ logged "TX superseded"
-        # with the replacement waiting ~30s for the next slot -- every
-        # cycle (Wayne log, header 1c8ca40). Reserve synchronously here.
-        if msg==self._pending_msg and self._pending_gen==self._tx_gen:
+        if df is None:
+            df=next((q["df"] for q in self._qsos if q.get("msg")==msg),self.df)
+        if op_mode not in FT_MODES:
+            threading.Thread(target=lambda:self.tx_audio(
+                tone_wav(df,2),msg,mode=op_mode),daemon=True).start()
             return
-        self._tx_gen+=1; gen=self._tx_gen
-        self._pending_msg=msg; self._pending_gen=gen
-        reserved=None
-        if op_mode in FT_MODES:
-            reserved=self._next_tx_slot(ft_period(op_mode))
-            self._pending_tx_slot=reserved
-            self._last_tx_slot=reserved
-            self._reserve_tx_slot(reserved)
+        if msg in self._pending_msgs: return  # already queued this slot
+        # replace queued msg to same recipient
+        recip=msg.split()[0] if msg.split() else ""
+        for m in [m for m in self._pending_msgs
+                  if m==msg or (recip!="CQ" and m.split()[:1]==[recip])]:
+            del self._pending_msgs[m]
+        first=not self._pending_msgs
+        self._pending_msgs[msg]=(op_mode,int(df))
+        self._pending_msg=" + ".join(self._pending_msgs)
+        if not first:
+            self.note(f"TX stream queued: {msg} @ {df}Hz "
+                      f"({len(self._pending_msgs)} streams this slot)")
+            return
+        self._tx_gen+=1; gen=self._tx_gen; self._pending_gen=gen
+        reserved=self._next_tx_slot(ft_period(op_mode))
+        self._pending_tx_slot=reserved; self._last_tx_slot=reserved
+        self._reserve_tx_slot(reserved)
         def tx():
             try:
-                if op_mode in FT_MODES:
-                    # Encode+scale BEFORE reserving the slot (48k GFSK takes
-                    # ~1s on the Pi; reserving first started audio late).
-                    # CQ repeats hit the cache and reserve immediately.
-                    level=self.settings.get("tx_level",50)
-                    key=(msg,self.df,op_mode,level)
+                time.sleep(0.45)  # collect other streams this slot
+                if gen!=self._tx_gen:
+                    self.note("TX superseded while collecting streams")
+                    return
+                items=list(self._pending_msgs.items())
+                self._pending_msgs={}; self._pending_msg=None
+                level=self.settings.get("tx_level",50)
+                def _enc(item):
+                    m,(md,mdf)=item; key=(m,mdf,md)
                     wav=self._tx_wav_cache.get(key)
                     if wav is None:
-                        tones=ft8_tones(msg,op_mode)
-                        wav=scale_wav(ft8_wav(tones,self.df,op_mode),level)
-                        expect=ft_tx_seconds(op_mode)
+                        wav=ft8_wav(ft8_tones(m,md),mdf,md)
+                        expect=ft_tx_seconds(md)
                         if abs(wav_seconds(wav)-expect)>0.2:
-                            raise RuntimeError(f"{op_mode} wav {wav_seconds(wav):.1f}s != {expect}s — TX aborted")
-                        if len(self._tx_wav_cache)>=8: self._tx_wav_cache.clear()
+                            raise RuntimeError(f"{md} wav {wav_seconds(wav):.1f}s != {expect}s — TX aborted")
+                        if len(self._tx_wav_cache)>=16: self._tx_wav_cache.clear()
                         self._tx_wav_cache[key]=wav
-                    if gen!=self._tx_gen:
-                        self.note(f"TX superseded while encoding: {msg} not sent")
-                        if self._pending_tx_slot==reserved:
-                            self._pending_tx_slot=None
-                        return
-                    try:
-                        self.tx_audio(wav,msg,slot_align=True,reserved=reserved,
-                                      mode=op_mode,_gen=gen,_prescaled=True)
-                    finally:
-                        if self._pending_tx_slot==reserved:
-                            self._pending_tx_slot=None
+                    return wav
+                if len(items)>1:
+                    # parallel: 5x 48k GFSK serial would miss the slot
+                    from concurrent.futures import ThreadPoolExecutor
+                    with ThreadPoolExecutor(max_workers=len(items)) as ex:
+                        wavs=list(ex.map(_enc,items))
                 else:
-                    self.tx_audio(tone_wav(self.df,2),msg,mode=op_mode)
+                    wavs=[_enc(items[0])]
+                mixed=scale_wav(mix_wavs(wavs),level)
+                label=" + ".join(m for m,_ in items)
+                if len(items)>1:
+                    self.note(f"TX {len(items)} streams mixed: "+
+                              ", ".join(f"{m} @{d}Hz" for m,(_,d) in items))
+                try:
+                    self.tx_audio(mixed,label,slot_align=True,reserved=reserved,
+                                  mode=op_mode,_gen=gen,_prescaled=True)
+                finally:
+                    if self._pending_tx_slot==reserved:
+                        self._pending_tx_slot=None
             except Exception as e:
                 self.note(f"TX encode FAILED: {e}"); self.last_tx=f"TX encode FAILED: {e}"
-            finally:
-                if self._pending_gen==gen: self._pending_msg=None
+                if self._pending_tx_slot==reserved: self._pending_tx_slot=None
         threading.Thread(target=tx,daemon=True).start()
     def start_qso(self,call,grid="",snr=None,rx_df=None):
-        # stage tracks the exchange on THIS station: cq/hunt -> sent_report
-        # or sent_rreport -> sent_rr73 -> sent_73. Logging requires
-        # got_report plus a closing RR73/73 after that (see advance_qso):
-        # a station merely heard (decode / PSK Reporter spot / RR73 to
-        # another AC9HP RigDeck) must never create a logbook QSO.
-        # Band/freq/mode/df/start are snapshotted: changing mode/band
-        # mid-QSO (USB button) must not log the QSO as USB/wrong band.
+        # One stream. Logging requires got_report + closing RR73/73 (see
+        # advance_qso): heard-only never logs. Band/freq/mode/df snapshot.
+        # Multi-stream: appends up to max_streams at a free df; at max=1
+        # replaces (old single-stream behavior).
+        for q in self._qsos:
+            if (q.get("call") or "")==(call or ""): return q
+        if len(self._qsos)>=self.max_streams():
+            if self.max_streams()>1:
+                self.note(f"Multi-stream full ({self.max_streams()}): "
+                          f"not starting {call or 'CQ'}")
+                return None
+            self.qso=None; self.cancel_queued_tx("replace QSO")
         _op=self.radio.mode if self.radio.mode in FT_MODES+("FT-CW",) else "FT8"
-        self.qso={"call":call or "","step":0,"rst_s":"-10","rst_r":"-12","repeats":0,"mode":_op,"started_at":time.time(),
+        q={"call":call or "","step":0,"rst_s":"-10","rst_r":"-12","repeats":0,"mode":_op,"started_at":time.time(),
                   "stage":"hunt" if call else "cq","got_report":False,"grid":(grid or "").upper(),
-                  "band":self.band,"freq":int(self.radio.freq),"df":int(self.df),
+                  "band":self.band,"freq":int(self.radio.freq),"df":self._alloc_df(),
                   "logged":False,"last_rx":"","rx_df":rx_df,
                   "msg":(f"CQ {self.settings.get('directed_cq','')} {self.settings['call']} {self.settings['grid']}".replace("  "," ")
                          if not call else f"{call} {self.settings['call']} {self.settings['grid']}")}
-        if snr is not None: self.qso["rst_s"]=f"{max(-30,min(30,int(snr))):+03d}".replace("+0","+").replace("-0","-")
-        msg=self.qso["msg"]
-        if self.radio.mode=="FT-CW": msg+=f" {ftcw_check(msg)}"; self.qso["msg"]=msg
-        self.note(f"TX queued {msg} [df {self.df} Hz{' NO RADIO' if self.radio.demo else ''} ptt={self.radio.ptt_method}]")
-        if self.tx_enabled: self._tx_msg(msg)
+        if snr is not None: q["rst_s"]=f"{max(-30,min(30,int(snr))):+03d}".replace("+0","+").replace("-0","-")
+        if self.radio.mode=="FT-CW": q["msg"]+=f" {ftcw_check(q['msg'])}"
+        self._qsos.append(q)
+        self.note(f"TX queued {q['msg']} [df {q['df']} Hz stream "
+                  f"{len(self._qsos)}/{self.max_streams()}"
+                  f"{' NO RADIO' if self.radio.demo else ''} ptt={self.radio.ptt_method}]")
+        if self.tx_enabled: self._tx_msg(q["msg"],df=q["df"])
         else: self.note("TX not sent: TX disabled (Enable TX)")
+        return q
     def work_line(self,line):
         """Manual tap-to-call: tapping a decode line starts calling that
         station at once (TX enabled, Manual mode), banner shows partner +
@@ -3438,12 +3506,13 @@ class Engine:
             self.note(f"Tap ignored: {t['call']} is your own call"); return False
         with self._auto_lock:
             self.auto="manual"; self.tx_enabled=True
-            self.cancel_queued_tx("manual tap-to-call")
+            if self.max_streams()<=1:
+                self.qso=None; self.cancel_queued_tx("manual tap-to-call")
             self.note(f"Manual call: {t['call']}{' '+t['grid'] if t['grid'] else ''} "
                       f"-- TX enabled, calling next FT slot")
             self.start_qso(t["call"],t["grid"],snr=t["snr"],rx_df=t["df"])
         return True
-    def advance_qso(self,lines=None):
+    def advance_qso(self,lines=None,q=None):
         # Real replies only. Repeat current msg up to 4 no-progress cycles,
         # then timeout (Auto CQ then restarts). A QSO is logged ONLY after
         # a completed exchange on this station: partner's report received
@@ -3455,15 +3524,16 @@ class Engine:
         # it the other RigDeck repeats RR73, times out, and never logs).
         # rst_s freezes once our report is sent: the SNR of the closing
         # 73 must not overwrite the report actually transmitted.
-        if not self.qso: return
-        if self.qso.get("stage")=="sent_73":
+        q=q or q
+        if not q: return []
+        if q.get("stage")=="sent_73":
             if self._pending_tx_slot and self._pending_tx_slot>time.time():
-                return  # final 73 still queued; keep QSO so gate passes
-            self.qso=None; return  # final 73 already TXed; QSO logged
-        me=self.settings.get("call",""); partner=self.qso.get("call","")
-        stage=self.qso.get("stage","cq" if not partner else "hunt")
-        completable=bool(self.qso.get("got_report")) and stage in ("sent_rr73","sent_rreport")
-        reply=None; reply_snr=None; reply_df=None; hashed_caller=False
+                return []  # final 73 still queued; keep stream so gate passes
+            self._drop_qso(q); return []  # final 73 TXed; QSO logged
+        me=self.settings.get("call",""); partner=q.get("call","")
+        stage=q.get("stage","cq" if not partner else "hunt")
+        completable=bool(q.get("got_report")) and stage in ("sent_rr73","sent_rreport")
+        reply=None; reply_snr=None; reply_df=None; hashed_caller=False; extras=[]
         for l in (lines or []):
             toks=decode_tokens(l)
             if len(toks)<2 or toks[0].strip("<>")!=me: continue
@@ -3479,117 +3549,124 @@ class Engine:
                 # them -- advance instead of timing out. Unknown hashed
                 # caller while CQing: someone is answering, don't count
                 # the slot toward CQ timeout.
-                if (partner and self.qso.get("rx_df") is not None and _df is not None
-                        and abs(_df-self.qso["rx_df"])<=40):
+                if (partner and q.get("rx_df") is not None and _df is not None
+                        and abs(_df-q["rx_df"])<=40):
                     caller=partner; toks=[toks[0],partner]+toks[2:]
                     self.note(f"Hashed caller <...> at {partner} df {_df}Hz -- treating as {partner}")
                 else:
                     hashed_caller=True; continue
             if base_call(caller)==base_call(me): continue
             if partner and caller!=partner: continue
+            if reply is not None:
+                # another caller answering our CQ same slot -> own stream
+                if caller!=reply[1].strip("<>") and rest not in ("RR73","73","RRR"):
+                    _m=re.match(r"\d{6}\s+([+-]?\d+)\s",str(l).strip())
+                    extras.append((caller,rest if re.match(r"^[A-R]{2}\d\d",rest or "") else "",
+                                   int(_m.group(1)) if _m else None,_df))
+                continue
             if rest in ("RR73","73","RRR") and not completable:
                 self.note(f"Heard {caller} {rest} with no completed "
                           f"exchange on this station -- not logged")
                 continue  # keep scanning: a real caller may also be here
-            if stage=="cq" and self.worked(caller,self.qso.get("band") or self.band):
+            if stage=="cq" and self.worked(caller,q.get("band") or self.band):
                 # Note it, still answer: caller may need the confirmation.
                 # (Auto hunt is where worked-before selects: it skips dupes.)
-                self.note(f"Dupe caller {caller} on {self.qso.get('band') or self.band} "
+                self.note(f"Dupe caller {caller} on {q.get('band') or self.band} "
                           f"-- already worked, answering anyway")
             reply=toks; reply_df=_df
             m=re.match(r"\d{6}\s+([+-]?\d+)\s",str(l).strip())
             reply_snr=m.group(1) if m else None
-            break
+            if partner: break  # partner stream: no extras to collect
         if reply:
-            partner=reply[1].strip("<>"); self.qso["call"]=partner
-            if reply_df is not None: self.qso["rx_df"]=reply_df
+            partner=reply[1].strip("<>"); q["call"]=partner
+            if reply_df is not None: q["rx_df"]=reply_df
             rest=reply[2] if len(reply)>2 else ""
             self.note(f"RX reply from {partner}: {' '.join(reply)}")
             if rest in ("RR73","73","RRR"):
                 # completable checked above: got_report + RR73/R-report sent
-                if not self.qso.get("logged"):
-                    self.qso["logged"]=True
-                    self.log_qso(partner,self.qso.get("band") or self.band,
-                                 self.qso.get("mode") or self.radio.mode,
-                                 self.qso.get("freq") or self.radio.freq,
-                                 self.qso["rst_s"],self.qso["rst_r"],
-                                 self.qso.get("grid",""),
-                                 when=self.qso.get("started_at"),df=self.qso.get("df"))
+                if not q.get("logged"):
+                    q["logged"]=True
+                    self.log_qso(partner,q.get("band") or self.band,
+                                 q.get("mode") or self.radio.mode,
+                                 q.get("freq") or self.radio.freq,
+                                 q["rst_s"],q["rst_r"],
+                                 q.get("grid",""),
+                                 when=q.get("started_at"),df=q.get("df"))
                     self.note(f"LOGGED {partner}")
                 if rest in ("RR73","RRR") and self.tx_enabled:
                     msg=f"{partner} {me} 73"
-                    self.qso.update(stage="sent_73",msg=msg,repeats=0,last_rx=rest)
-                    self._tx_msg(msg)
+                    q.update(stage="sent_73",msg=msg,repeats=0,last_rx=rest)
+                    self._tx_msg(msg,df=q.get("df"))
                 else:
-                    self.qso=None; self.cancel_queued_tx("QSO complete")
-                return
+                    self._drop_qso(q)
+                return extras
             is_report=bool(re.match(r"R?[+-]\d\d$",rest or ""))
             is_grid=bool(re.match(r"^[A-R]{2}\d\d([A-X]{2})?$",rest or "")) and rest not in ("RR73","RRR")
             if is_report:
-                self.qso["rst_r"]=rest.lstrip("R"); self.qso["got_report"]=True
-            if is_grid and not self.qso.get("grid"):
-                self.qso["grid"]=rest
+                q["rst_r"]=rest.lstrip("R"); q["got_report"]=True
+            if is_grid and not q.get("grid"):
+                q["grid"]=rest
             # Next stage / message. Only a stage change is progress: a
             # partner repeating grid/report (missed our TX) repeats our
             # current message and counts toward timeout -- resetting the
             # repeat counter on every repeat looped forever (sim).
             if is_grid and stage in ("cq","hunt"):
                 new_stage="sent_report"
-                if reply_snr: self.qso["rst_s"]=f"{int(reply_snr):+03d}"
-                msg=f"{partner} {me} {self.qso['rst_s']}"
+                if reply_snr: q["rst_s"]=f"{int(reply_snr):+03d}"
+                msg=f"{partner} {me} {q['rst_s']}"
             elif is_report and stage in ("cq","hunt"):
                 # Direct report (caller skipped grid) or hunt report:
                 # roger it with OUR report -- RR73 here would log a
                 # report that was never sent.
                 new_stage="sent_rreport"
-                if reply_snr: self.qso["rst_s"]=f"{int(reply_snr):+03d}"
-                msg=f"{partner} {me} R{self.qso['rst_s']}"
+                if reply_snr: q["rst_s"]=f"{int(reply_snr):+03d}"
+                msg=f"{partner} {me} R{q['rst_s']}"
             elif is_report and stage=="sent_report":
                 new_stage="sent_rr73"; msg=f"{partner} {me} RR73"
             elif not is_report and not is_grid and stage in ("cq","hunt"):
                 new_stage="sent_report"
-                if reply_snr: self.qso["rst_s"]=f"{int(reply_snr):+03d}"
-                msg=f"{partner} {me} {self.qso['rst_s']}"
+                if reply_snr: q["rst_s"]=f"{int(reply_snr):+03d}"
+                msg=f"{partner} {me} {q['rst_s']}"
             else:
-                new_stage=stage; msg=self.qso["msg"]  # repeat: no progress
-            self.qso["last_rx"]=rest
+                new_stage=stage; msg=q["msg"]  # repeat: no progress
+            q["last_rx"]=rest
             if new_stage==stage:
-                self.qso["repeats"]=self.qso.get("repeats",0)+1
-                if self.qso["repeats"]>=4:
+                q["repeats"]=q.get("repeats",0)+1
+                if q["repeats"]>=4:
                     self.note(f"QSO timeout: no progress with {partner} "
                               f"(last RX {rest or '?'})")
-                    self.qso=None; self.cancel_queued_tx("QSO timeout"); return
-                if self.tx_enabled and msg: self._tx_msg(msg)
-                return
-            self.qso["stage"]=new_stage; self.qso["msg"]=msg
-            self.qso["repeats"]=0; self.qso["step"]+=1
-            if self.tx_enabled: self._tx_msg(msg)
-            return
+                    self._drop_qso(q); return extras
+                if self.tx_enabled and msg: self._tx_msg(msg,df=q.get("df"))
+                return extras
+            q["stage"]=new_stage; q["msg"]=msg
+            q["repeats"]=0; q["step"]+=1
+            if self.tx_enabled: self._tx_msg(msg,df=q.get("df"))
+            return extras
         if hashed_caller and not partner:
             self.note("Hashed caller <...> answering CQ (jt9 hash table "
                       "not persistent); repeating CQ, not counting timeout")
-            if self.tx_enabled and self.qso.get("msg"): self._tx_msg(self.qso["msg"])
+            if self.tx_enabled and q.get("msg"): self._tx_msg(q["msg"],df=q.get("df"))
             return
         if not partner:
             # CQ sentinel (call="") is not a partner: an unanswered CQ
             # (stage normalized: a legacy/corrupt stage must not let the
             # sentinel fall through to the partner timeout below)
-            self.qso["stage"]="cq"; stage="cq"
+            q["stage"]="cq"; stage="cq"
             # repeats cleanly until HALT / mode switch / TX watchdog.
             # Counting it toward the 4-cycle QSO timeout logged "QSO
             # timeout: no real reply from CQ", cancelled the queued CQ
             # and auto_tick restarted it -- churn every ~4 cycles (Wayne
             # log). Requeue the same CQ; _tx_msg dedupes a pending one.
-            self.qso["repeats"]=0
-            if self.tx_enabled and self.qso.get("msg"):
-                self._tx_msg(self.qso["msg"])
+            q["repeats"]=0
+            if self.tx_enabled and q.get("msg"):
+                self._tx_msg(q["msg"],df=q.get("df"))
             return
-        self.qso["repeats"]=self.qso.get("repeats",0)+1
-        if self.qso["repeats"]>=4:
+        q["repeats"]=q.get("repeats",0)+1
+        if q["repeats"]>=4:
             self.note(f"QSO timeout: no real reply from {partner or 'CQ'}")
-            self.qso=None; self.cancel_queued_tx("QSO timeout"); return
-        if self.tx_enabled and self.qso.get("msg"):
-            self._tx_msg(self.qso["msg"])
+            self._drop_qso(q); return extras
+        if self.tx_enabled and q.get("msg"):
+            self._tx_msg(q["msg"],df=q.get("df"))
     def log_qso(self,call,band,mode,freq,rst_s,rst_r,grid,name="",comment="",when=None,df=None):
         # when = QSO start (epoch or datetime): ADIF QSO_DATE/TIME_ON is
         # time ON, not the closing-73 time Log.add stamps by default.
@@ -3692,41 +3769,51 @@ class Engine:
                 c.close()
         except Exception as e: self.note(f"KISS server failed: {e}")
     def qso_status(self):
-        """Operate QSO banner data (Wayne: cannot tell who working or if
-        in QSO). Partner, stage in plain words, next TX message + when,
-        and no-reply repeats left before timeout. Always present, idle
-        included, so 'no QSO' is explicit too."""
-        now=time.time(); q=self.qso
+        """Operate QSO banner: every active stream's partner/stage/next
+        TX (multi-stream lists them all), idle explicit."""
+        now=time.time(); qs=list(self._qsos)
         tx_now=self._tx_active()
         nxt=None
         if self._pending_tx_slot and self._pending_tx_slot>now:
             nxt={"slot_utc":time.strftime("%H:%M:%S",time.gmtime(self._pending_tx_slot)),
                  "in_s":max(0,round(self._pending_tx_slot+0.5-now))}
         base={"tx_now":tx_now,"next_slot":nxt,"auto":self.auto,
-              "tx_enabled":self.tx_enabled}
-        if not q:
+              "tx_enabled":self.tx_enabled,"max_streams":self.max_streams(),
+              "partners":[q["call"] for q in qs if q.get("call")],
+              "streams":[{"partner":q.get("call",""),"stage":q.get("stage",""),
+                          "grid":q.get("grid",""),"df":q.get("df"),
+                          "next_tx":q.get("msg",""),
+                          "rst_s":q.get("rst_s",""),"rst_r":q.get("rst_r","")}
+                         for q in qs]}
+        if not qs:
             why={"autohunt":"Auto hunt: waiting for a CQ to answer",
                  "autocq":"Auto CQ: starting CQ",
                  "manual":"Manual: tap a decode line to call them, or CQ / Auto CQ / Auto hunt"}
             return {**base,"active":False,"partner":"","stage":"idle",
                     "headline":"NO QSO","detail":why.get(self.auto,why["manual"]),
                     "next_tx":"","repeats_left":None,"elapsed_s":None}
-        partner=q.get("call",""); stage=q.get("stage","cq" if not partner else "hunt")
-        labels={"cq":"Calling CQ — waiting for a reply",
+        def label(q):
+            partner=q.get("call",""); stage=q.get("stage","cq" if not partner else "hunt")
+            return {"cq":"Calling CQ — waiting for a reply",
                 "hunt":f"Answering {partner} — sent grid, waiting for report",
-                "sent_report":f"Sent report {q.get('rst_s','')} — waiting for R-report",
-                "sent_rreport":f"Sent R{q.get('rst_s','')} — waiting for RR73",
-                "sent_rr73":"Sent RR73 — waiting for 73",
-                "sent_73":"Sent 73 — QSO logged"}
+                "sent_report":f"{partner}: Sent report {q.get('rst_s','')} — waiting for R-report",
+                "sent_rreport":f"{partner}: Sent R{q.get('rst_s','')} — waiting for RR73",
+                "sent_rr73":f"{partner}: Sent RR73 — waiting for 73",
+                "sent_73":f"{partner}: Sent 73 — QSO logged"}.get(stage,stage)
+        q=qs[0]; partner=q.get("call","")
+        stage=q.get("stage","cq" if not partner else "hunt")
+        heads=[(f"{x['call']} {x['grid']}".strip() if x.get("call") else "CQ")
+               for x in qs]
+        left=[max(0,4-x.get("repeats",0)) for x in qs if x.get("call")]
         return {**base,"active":True,"partner":partner,"stage":stage,
-                "headline":(f"QSO: {partner}" if partner else "CALLING CQ")
-                           +(f" {q['grid']}" if q.get("grid") else ""),
-                "detail":labels.get(stage,stage),
-                "next_tx":q.get("msg",""),
+                "headline":("QSO: "+" + ".join(heads) if base["partners"]
+                            else "CALLING CQ")
+                           +(f"  ({len(qs)}/{self.max_streams()} streams)"
+                             if self.max_streams()>1 else ""),
+                "detail":" · ".join(label(x) for x in qs),
+                "next_tx":" + ".join(x.get("msg","") for x in qs),
                 "rst_s":q.get("rst_s",""),"rst_r":q.get("rst_r",""),
-                # CQ sentinel never times out (watchdog/HALT stops it)
-                "repeats_left":(None if stage=="cq" and not partner
-                                else max(0,4-q.get("repeats",0))),
+                "repeats_left":(min(left) if left else None),
                 "elapsed_s":int(now-q["started_at"]) if q.get("started_at") else None}
     def _log_count(self):
         # /api/state must never crash on the log (count() fetchone None
@@ -3743,7 +3830,7 @@ class Engine:
           "radio_mode_warning":self.radio.mode_warning,
           "tx_enabled":self.tx_enabled,"auto":self.auto,"df":self.df,"last_tx":self.last_tx,"log_count":self._log_count(),
           "decodes":self.decodes[-60:],"activity":self.activity[-60:],"diagnostics":self.activity[-60:],
-          "output":list(reversed(self.output[-120:])),"output_at":self._output_at,"decode_total":self._decode_total,"last_decode_at":self._last_decode_at,"last_decode_count":self._last_decode_count,"output_len":len(self.output),"qso":self.qso,"qso_status":self.qso_status(),
+          "output":list(reversed(self.output[-120:])),"output_at":self._output_at,"decode_total":self._decode_total,"last_decode_at":self._last_decode_at,"last_decode_count":self._last_decode_count,"output_len":len(self.output),"qso":self.qso,"qsos":self._qsos,"qso_status":self.qso_status(),
           "settings":_redact(self.settings),"bbs":self.bbs.msgs[-50:],"conn":self.conn,"psk_rx":self.psk_rx,"jtty_rx":self.jtty_rx[-50:],"radios":[{"id":r[0],"name":r[1],"family":r[2],"baud":r[3],"note":r[5]} for r in RADIOS],
           "ports":Radio.find_ports(),"bands":[b[0] for b in ALL_BANDS],"modes":ALL_MODES,
           "radio_diag":self.radio.diag,"ptt_method":self.radio.ptt_method,"bound_ports":self.bound_ports,
@@ -4081,7 +4168,8 @@ def make_handler(engine):
                     if b.get("line"): e.work_line(b["line"])
                     elif b.get("call"):
                         e.auto="manual"; e.tx_enabled=True
-                        e.cancel_queued_tx("manual work")
+                        if e.max_streams()<=1:
+                            e.qso=None; e.cancel_queued_tx("manual work")
                         e.note(f"Manual call: {b['call']} -- TX enabled, calling next FT slot")
                         e.start_qso(b["call"],b.get("grid",""))
                     else: e.note("Work: tap a decode line first")
@@ -4097,7 +4185,9 @@ def make_handler(engine):
                                   e.qso.get("mode") or r.mode,e.qso.get("freq") or r.freq,
                                   e.qso["rst_s"],e.qso["rst_r"],e.qso.get("grid",""),
                                   when=e.qso.get("started_at"),df=e.qso.get("df"))
-                        e.note(f"LOGGED {e.qso['call']}"); e.qso=None; e.cancel_queued_tx("log current")
+                        e.note(f"LOGGED {e.qso['call']}")
+                        if e.max_streams()>1: e._drop_qso(e.qso)
+                        else: e.qso=None; e.cancel_queued_tx("log current")
                 elif action=="decode_now": e.decode_cycle()
                 else: return {"ok":False,"error":f"unknown action {action}"}
                 return {"ok":True,"state":e.state()}
@@ -4173,6 +4263,8 @@ def make_handler(engine):
                     if k in DEFAULT_SETTINGS and k not in ("web_password_hash","ptt_method"):
                         e.settings[k]=v
                 e.settings["wl_role"]=wl_role_norm(e.settings.get("wl_role"))
+                try: e.settings["multi_stream"]=max(1,min(5,int(e.settings.get("multi_stream",1))))
+                except Exception: e.settings["multi_stream"]=1
                 e.settings["wl_master"]=str(e.settings.get("wl_master") or "").strip()
                 if e.settings.get("log_proto") not in ("none","udp-adif","tcp-adif","udp-wsjtx"):
                     e.settings["log_proto"]="udp-adif"
@@ -4614,10 +4706,10 @@ function lineInvolves(l,partner){if(!partner)return false;
  return msg.trim().split(/\s+/).some(t=>/[A-Z]/.test(t)&&/\d/.test(t)&&baseCall(t)===pb)}
 function render(s){S=s;
  {let lines=(s.output||[]).map(l=>String(l));
-  let partner=(s.qso_status&&s.qso_status.partner)||'';
-  let sig=(s.output_at||0)+'|'+(s.decode_total||0)+'|'+lines.length+'|'+(lines[0]||'')+'|'+partner;
+  let partners=(s.qso_status&&s.qso_status.partners)||[];
+  let sig=(s.output_at||0)+'|'+(s.decode_total||0)+'|'+lines.length+'|'+(lines[0]||'')+'|'+partners.join(',');
   if(sig!==window._listSig){window._listSig=sig;
-   $('list').innerHTML=lines.length?lines.map(l=>`<div${lineInvolves(l,partner)?' class=partner':''} onclick="pick(this)">${l.replace(/</g,'&lt;')}</div>`).join(''):'<div>No decodes yet — waiting for RX slot</div>';
+   $('list').innerHTML=lines.length?lines.map(l=>`<div${partners.some(p=>lineInvolves(l,p))?' class=partner':''} onclick="pick(this)">${l.replace(/</g,'&lt;')}</div>`).join(''):'<div>No decodes yet — waiting for RX slot</div>';
    $('list').scrollTop=0}}
  let jr=document.getElementById('jttyrx');
  if(jr)jr.textContent=(s.jtty_rx||[]).join('\n');
@@ -4670,9 +4762,9 @@ function render(s){S=s;
    alc_target:[60,80,100,120,140,160,180,200],
    civ_addr:[[-1,'Auto (radio default)'],[0x94,'0x94 IC-7300'],[0x98,'0x98 IC-7610'],[0xa2,'0xA2 IC-9700'],[0xa4,'0xA4 IC-705'],[0x88,'0x88 IC-7100']],
    audio_device:[['','Auto (USB codec)']].concat([...(s.audio?.capture||[]),...(s.audio?.playback||[])].map(d=>[d.device,d.device+' '+d.name])),
-   capture_offset_s:[-2,-1.5,-1,-0.5,0,0.5,1,1.5,2],decode_depth:[[1,'1 fast'],[2,'2 normal'],[3,'3 deep (slow)']],last_df:[500,800,1000,1298,1500,1800,2000,2400],
+   capture_offset_s:[-2,-1.5,-1,-0.5,0,0.5,1,1.5,2],decode_depth:[[1,'1 fast'],[2,'2 normal'],[3,'3 deep (slow)']],multi_stream:[[1,'1 (single)'],[2,'2 streams'],[3,'3 streams'],[4,'4 streams'],[5,'5 streams']],last_df:[500,800,1000,1298,1500,1800,2000,2400],
    last_band:[['','(from radio)']].concat(s.bands),last_mode:[['','(from radio)']].concat(s.modes)};
-  const LABEL={call:'Callsign',grid:'Grid',operator:'Operator',rig_name:'Rig name (multi)',lat:'Latitude (0=from grid)',lon:'Longitude (0=from grid)',aprs_comment:'APRS comment',aprs_freq:'APRS frequency',my_sig:'My SIG (POTA etc)',my_sig_info:'My SIG info',civ_addr:'Icom CI-V address',audio_device:'Audio device (legacy/shared)',capture_offset_s:'FT8 capture offset (s)',tx_level:'TX level %',watchdog_min:'TX watchdog (min)',alc_target:'ALC target',key_wpm:'CW key WPM',ftcw_wpm:'FT-CW WPM',directed_cq:'Directed CQ',decoder_cmd:'Decoder command (blank=jt9)',decode_depth:'FT8 decode depth (jt9)',last_band:'Band (saved/restored)',last_mode:'Mode (saved/restored)',last_freq:'Frequency Hz (saved/restored)',last_df:'TX df Hz (saved/restored)',log_host:'Network log host',log_port:'Network log port',log_proto:'Network log protocol',qrz_user:'QRZ user',qrz_pass:'QRZ password (blank=keep saved)',kiss_port:'KISS TNC TCP port',gps_port:'GPS serial port',web_password:'Web password (blank=keep; rigdeck=login off)'};
+  const LABEL={call:'Callsign',grid:'Grid',operator:'Operator',rig_name:'Rig name (multi)',lat:'Latitude (0=from grid)',lon:'Longitude (0=from grid)',aprs_comment:'APRS comment',aprs_freq:'APRS frequency',my_sig:'My SIG (POTA etc)',my_sig_info:'My SIG info',civ_addr:'Icom CI-V address',audio_device:'Audio device (legacy/shared)',capture_offset_s:'FT8 capture offset (s)',tx_level:'TX level %',watchdog_min:'TX watchdog (min)',alc_target:'ALC target',key_wpm:'CW key WPM',ftcw_wpm:'FT-CW WPM',directed_cq:'Directed CQ',decoder_cmd:'Decoder command (blank=jt9)',decode_depth:'FT8 decode depth (jt9)',multi_stream:'Multi-stream QSOs (like RigDeck)',last_band:'Band (saved/restored)',last_mode:'Mode (saved/restored)',last_freq:'Frequency Hz (saved/restored)',last_df:'TX df Hz (saved/restored)',log_host:'Network log host',log_port:'Network log port',log_proto:'Network log protocol',qrz_user:'QRZ user',qrz_pass:'QRZ password (blank=keep saved)',kiss_port:'KISS TNC TCP port',gps_port:'GPS serial port',web_password:'Web password (blank=keep; rigdeck=login off)'};
   const optHtml=(k,cur)=>{let opts=SETOPTS[k].map(o=>Array.isArray(o)?o:[o,o]);
    if(!opts.some(o=>String(o[0])==String(cur)))opts.push([cur,cur+' (current)']);
    return `<select id=set_${k}>`+opts.map(o=>`<option value="${o[0]}"${String(o[0])==String(cur)?' selected':''}>${o[1]}</option>`).join('')+'</select>'};
@@ -4680,7 +4772,7 @@ function render(s){S=s;
      `<input id=set_${k} ${k=='qrz_pass'||k=='web_password'?'type=password placeholder="(saved; blank=keep)"':''} value="${(k=='qrz_pass'||k=='web_password')?'':(s.settings[k]??'').toString().replace(/"/g,'&quot;')}">`}</label>`;
   const GROUPS={general:['call','grid','operator','lat','lon','aprs_comment','aprs_freq','my_sig','my_sig_info'],
    audio:['audio_device','capture_offset_s'],tx:['tx_level','watchdog_min','alc_target','key_wpm','ftcw_wpm'],
-   ft8:['directed_cq','decoder_cmd','decode_depth','last_band','last_mode','last_freq','last_df'],
+   ft8:['multi_stream','directed_cq','decoder_cmd','decode_depth','last_band','last_mode','last_freq','last_df'],
    logbook:['log_host','log_port','log_proto','qrz_user','qrz_pass'],
    network:['rig_name','kiss_port','gps_port','web_password']};
   $('setform').innerHTML=Object.entries(GROUPS).map(([g,ks])=>
@@ -4888,7 +4980,7 @@ def sim_two_units(seed=20261229,count=24,verbose=False,mode="FT8"):
             a=A(); a.log=os.path.join(d,"log.db"); a.settings=os.path.join(d,"s.json")
             a.call=call; a.grid=grid; a.port=None; a.demo=True; a.decoder_cmd=None
             e=Engine(a); e.sent=[]
-            e._tx_msg=lambda msg,mode=None: e.sent.append(msg)
+            e._tx_msg=lambda msg,mode=None,df=None: e.sent.append(msg)
             e.settings.update({"call":call,"grid":grid,"watchdog_min":0,
                                "log_proto":"none","pskreporter":1})
             e.tx_enabled=True; e.radio.mode=mode
@@ -5103,6 +5195,81 @@ def sim_two_units(seed=20261229,count=24,verbose=False,mode="FT8"):
          PskReporter.run,Peers.run)=_saved_threads
 
 # ---------------- selftest ----------------
+def sim_multi_stream():
+    """Multi-stream sim: 5 callers answer one CQ in the same slot; each
+    gets a stream at its own df, all complete and log exactly once, a
+    6th caller is refused at max, banner/highlight data lists all
+    partners, and the mixed TX wav carries energy at every stream df."""
+    tmp=tempfile.mkdtemp(prefix="rigdeck-multi-")
+    _saved=(Engine._worker,Engine._waterfall_thread,Engine._wl_worker,
+            Engine._ft_loop,Engine._ft_decode_worker,PskReporter.run,Peers.run)
+    for _n in ("_worker","_waterfall_thread","_wl_worker","_ft_loop",
+               "_ft_decode_worker"): setattr(Engine,_n,lambda self:None)
+    PskReporter.run=lambda self:None; Peers.run=lambda self:None
+    try:
+        class A: pass
+        a=A(); a.log=os.path.join(tmp,"log.db"); a.settings=os.path.join(tmp,"s.json")
+        a.call="AC9HP"; a.grid="EM69"; a.port=None; a.demo=True; a.decoder_cmd=None
+        e=Engine(a); e.sent=[]
+        e._tx_msg=lambda msg,mode=None,df=None: e.sent.append((msg,df))
+        e.settings.update({"call":"AC9HP","grid":"EM69","watchdog_min":0,
+                           "log_proto":"none","multi_stream":5})
+        e.tx_enabled=True; e.radio.mode="FT8"; e.band="20m"
+        e.radio.freq=14074000; e.df=1500
+        callers=[("K1ABC","FN42"),("DL2XYZ","JO62"),("JA1XYZ","PM95"),
+                 ("VK2ABC","QF56"),("G4XYZ","IO91"),("PY2XYZ","GG66")]
+        def line(msg,snr=-10,df=900): return f"000000 {snr:+d} 0.1 {df} ~  {msg}"
+        e.set_auto("autocq"); e.sent.clear()
+        # 6 callers same slot: 5 streams (CQ adopted by 1st + 4 extras;
+        # CQ stream refills only if capacity -- it does not, 5 partners)
+        e.auto_step([line(f"AC9HP {c} {g}",-8-i,700+i*250)
+                     for i,(c,g) in enumerate(callers)])
+        partners=[q["call"] for q in e._qsos if q.get("call")]
+        assert len(partners)==5,partners
+        assert "PY2XYZ" not in partners,partners  # 6th refused at max
+        dfs=[q["df"] for q in e._qsos]
+        assert len(set(dfs))==5,dfs  # distinct df per stream
+        st=e.qso_status()
+        assert sorted(st["partners"])==sorted(partners),st
+        assert all(c in st["headline"] for c in partners),st["headline"]
+        # mixed wav energy at each df (real tones via ft8code if present,
+        # else synthetic sync tones -- mix/spectrum is what is tested)
+        wavs=[]
+        for q in e._qsos:
+            try: tones=ft8_tones(q["msg"],"FT8")
+            except Exception:
+                tones=[3,1,4,0,6,5,2]+[1]*65+[3,1,4,0,6,5,2]
+            wavs.append(ft8_wav(tones,q["df"],"FT8",rate=12000))
+        rate,samp=wav_samples(mix_wavs(wavs))
+        seg=samp[len(samp)//2:len(samp)//2+8192]
+        for q in e._qsos:
+            e_df=_goertzel_fast(seg,rate,q["df"]+25)
+            e_off=_goertzel_fast(seg,rate,q["df"]+160)  # between streams
+            assert e_df>e_off,(q["call"],q["df"],e_df,e_off)
+        # all 5 send R-report, then RR73: each logs exactly once
+        e.auto_step([line(f"AC9HP {c} R-12",-9,700+i*250)
+                     for i,(c,g) in enumerate(callers[:5])])
+        assert all(q["stage"]=="sent_rr73" for q in e._qsos),e._qsos
+        e.auto_step([line(f"AC9HP {c} RR73",-9,700+i*250)
+                     for i,(c,g) in enumerate(callers[:5])])
+        logged=[r[0] for r in e.log.rows()]
+        assert sorted(logged)==sorted(partners),logged
+        assert len(logged)==len(set(logged))==5,logged
+        # final 73 queued per stream, then streams clear + CQ refills
+        assert sum(1 for m,_ in e.sent if m.endswith(" 73"))>=5,e.sent
+        e._pending_tx_slot=None
+        e.auto_step([])
+        assert any(not q.get("call") for q in e._qsos),e._qsos
+        # max=1 restores single-stream replace behavior
+        e.settings["multi_stream"]=1; e.qso=None; e.sent.clear()
+        e.start_qso("K1ABC","FN42"); e.start_qso("DL2XYZ","JO62")
+        assert [q["call"] for q in e._qsos]==["DL2XYZ"],e._qsos
+        return {"streams":5,"logged":logged,"dfs":dfs}
+    finally:
+        (Engine._worker,Engine._waterfall_thread,Engine._wl_worker,
+         Engine._ft_loop,Engine._ft_decode_worker,PskReporter.run,
+         Peers.run)=_saved
+
 def selftest():
     import urllib.request as ur
     tmp=tempfile.mkdtemp()
@@ -5951,7 +6118,7 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
     e._ft_note_jt9_time(0.8,"FT8",1); assert e._depth_cap==1
     assert "AudioRing" in _src and "dropped stale" in _src
     e.tx_enabled=True; e.auto="autocq"; e.qso=None; _tx=[]
-    e._tx_msg=lambda m:_tx.append(m)
+    e._tx_msg=lambda m,**kw:_tx.append(m)
     e.auto_step(["000000 -10 0.1 1000 ~ CQ W1AW FN31"])
     assert e.qso and _tx and _tx[0].startswith("CQ AC9HP EM69"), _tx
     # RR73 heard while calling CQ, no exchange with N8IE (e.g. closing with
@@ -5967,7 +6134,8 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
     e.auto_step(["000000 -10 0.1 1000 ~ AC9HP W1AW R-12"])
     assert _tx[-1]=="W1AW AC9HP RR73", _tx
     e.auto_step(["000000 -10 0.1 1000 ~ AC9HP W1AW 73"])
-    assert e.qso is None and e.log.count()==_logn+1, (e.qso,e.log.count())
+    # logged once; Auto CQ immediately refills the CQ stream
+    assert e.qso and not e.qso["call"] and e.log.count()==_logn+1, (e.qso,e.log.count())
     # Hunt flow: premature RR73 no log; report -> R-report -> RR73 logs
     e.auto="manual"; e.start_qso("K3LR"); _logn=e.log.count()
     e.auto_step(["000000 -10 0.1 1000 ~ AC9HP K3LR RR73"])
@@ -6074,7 +6242,7 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
     assert _tx[-1]=="N2LEE AC9HP RR73",_tx
     _logn=e.log.count()
     e.auto_step(["000000 -10 0.1 1005 ~ AC9HP <...> 73"])
-    assert e.log.count()==_logn+1 and e.qso is None,(e.log.count(),e.qso)
+    assert e.log.count()==_logn+1 and e.qso and not e.qso["call"],(e.log.count(),e.qso)  # CQ refills
     # auto_tick must not advance while capture/decode in flight
     e.start_qso(None); _tx.clear(); e._capturing=1
     e._last_auto_step_at=time.time()-100; e._tx_started_at=0; e._tx_active_until=0
@@ -6117,7 +6285,7 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
     e.auto_step([])
     assert e.qso and e.qso["stage"]=="cq" and e.qso["repeats"]==0,e.qso
     e.cancel_queued_tx("selftest"); e.qso=None; e.auto="manual"
-    e._tx_msg=lambda m:_tx.append(m)
+    e._tx_msg=lambda m,**kw:_tx.append(m)
     e.tx_enabled=True; e.auto="autocq"; e.start_qso(None); _tx.clear()
     # ...and a late reply still adopts the partner and advances
     e.auto_step(["000000 -10 0.1 1000 ~ AC9HP W1AW FN31"])
@@ -6264,6 +6432,8 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
     # FT2 two-unit sim (sequencer/logging/ADIF MFSK-FT2/PSK/banner)
     _sim2=sim_two_units(seed=99,count=14,mode="FT2")
     assert _sim2["qsos"]==14,_sim2
+    _multi=sim_multi_stream()
+    print(f"MULTI OK: {_multi['streams']} streams logged {_multi['logged']} dfs {_multi['dfs']}")
     _sim=sim_two_units(seed=20261229,count=24)
     assert _sim["qsos"]==24 and _sim["audio_checked"]>=8,_sim
     print(f"SIM OK: {_sim['qsos']} two-unit QSOs, {_sim['tx']} TX, "
