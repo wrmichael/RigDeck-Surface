@@ -2657,7 +2657,7 @@ class Engine:
         self.psk_rx=""; self.jtty_rx=[]; self._jtty_busy=False; self._decoding=False; self._capturing=0; self.dt_median=None
         self._tx_slots=set(); self._tx_active_until=0; self._tx_started_at=0
         self._tx_gen=0; self._pending_tx_slot=None; self._last_tx_slot=0
-        self._processing=0; self._pending_msg=None; self._pending_gen=0; self._pending_msgs={}
+        self._processing=0; self._pending_msg=None; self._pending_gen=0; self._pending_msgs={}; self._inflight_msgs=set()
         self._tx_wav_cache={}
         self._decode_attempted_boundary=0; self._last_rx_boundary=0; self._dt_auto=0.0
         self._ring=None; self._ft_next_boundary=None; self._ft_queue=[]
@@ -3214,7 +3214,7 @@ class Engine:
         queued thread keys up later with banner showing NO QSO
         (Wayne: KF0VR TX after HALT/manual). A TX already on air
         finishes its slot."""
-        self._tx_gen+=1; self._pending_tx_slot=None; self._pending_msg=None; self._pending_msgs={}
+        self._tx_gen+=1; self._pending_tx_slot=None; self._pending_msg=None; self._pending_msgs={}; self._inflight_msgs=set()
         if reason: self.note(f"Queued TX cancelled ({reason})")
     def tx_audio(self,wav,label,slot_align=False,reserved=None,mode=None,_gen=None,_prescaled=False):
         """Key PTT (VOX=audio trips SignaLink), play on USB codec at tx_level,
@@ -3405,7 +3405,13 @@ class Engine:
             threading.Thread(target=lambda:self.tx_audio(
                 tone_wav(df,2),msg,mode=op_mode),daemon=True).start()
             return
-        if msg in self._pending_msgs: return  # already queued this slot
+        # Dedupe against the batch already collected/encoding/waiting
+        # for its slot too, not just the 0.45s collect window: multi-
+        # stream cleared _pending_msgs at collect end, so every RX
+        # decode advance re-queued the same CQ, bumped the generation
+        # and superseded the imminent TX slot (Wayne e35c478 log: TX
+        # waiting 29s, superseded before slot, CQ never sent).
+        if msg in self._pending_msgs or msg in self._inflight_msgs: return
         # replace queued msg to same recipient
         recip=msg.split()[0] if msg.split() else ""
         for m in [m for m in self._pending_msgs
@@ -3418,8 +3424,13 @@ class Engine:
             self.note(f"TX stream queued: {msg} @ {df}Hz "
                       f"({len(self._pending_msgs)} streams this slot)")
             return
-        self._tx_gen+=1; gen=self._tx_gen; self._pending_gen=gen
+        prev_slot=self._pending_tx_slot
         reserved=self._next_tx_slot(ft_period(op_mode))
+        # Reserving a LATER slot than a batch already waiting/on air
+        # must not supersede it (generation bump killed the imminent
+        # TX); only a same-slot replacement supersedes.
+        if not (prev_slot and reserved>prev_slot): self._tx_gen+=1
+        gen=self._tx_gen; self._pending_gen=gen
         self._pending_tx_slot=reserved; self._last_tx_slot=reserved
         self._reserve_tx_slot(reserved)
         def tx():
@@ -3430,6 +3441,7 @@ class Engine:
                     return
                 items=list(self._pending_msgs.items())
                 self._pending_msgs={}; self._pending_msg=None
+                self._inflight_msgs={m for m,_ in items}
                 level=self.settings.get("tx_level",50)
                 def _enc(item):
                     m,(md,mdf)=item; key=(m,mdf,md)
@@ -3454,16 +3466,32 @@ class Engine:
                 if len(items)>1:
                     self.note(f"TX {len(items)} streams mixed: "+
                               ", ".join(f"{m} @{d}Hz" for m,(_,d) in items))
+                ok=False
                 try:
-                    self.tx_audio(mixed,label,slot_align=True,reserved=reserved,
+                    ok=self.tx_audio(mixed,label,slot_align=True,reserved=reserved,
                                   mode=op_mode,_gen=gen,_prescaled=True)
                 finally:
+                    self._inflight_msgs.difference_update(m for m,_ in items)
                     if self._pending_tx_slot==reserved:
                         self._pending_tx_slot=None
+                if ok: self._maybe_requeue_cq([m for m,_ in items])
             except Exception as e:
                 self.note(f"TX encode FAILED: {e}"); self.last_tx=f"TX encode FAILED: {e}"
+                try: self._inflight_msgs.difference_update(m for m,_ in items)
+                except Exception: self._inflight_msgs=set()
                 if self._pending_tx_slot==reserved: self._pending_tx_slot=None
         threading.Thread(target=tx,daemon=True).start()
+    def _maybe_requeue_cq(self,sent_msgs):
+        """After a CQ actually keys, queue the next CQ for the next
+        alternate slot at once. Decode advance alone queues too late
+        (RX decode lands ~0.3s before the TX boundary, after encode
+        lead time), so cadence depended on decode posting jitter."""
+        if self.auto!="autocq" or not self.tx_enabled: return
+        if self._pending_msgs or self._inflight_msgs: return
+        if self._pending_tx_slot and self._pending_tx_slot>time.time(): return
+        cq=next((q for q in self._qsos if not q.get("call")),None)
+        if cq and cq.get("msg") in sent_msgs:
+            self._tx_msg(cq["msg"],df=cq.get("df"))
     def start_qso(self,call,grid="",snr=None,rx_df=None):
         # One stream. Logging requires got_report + closing RR73/73 (see
         # advance_qso): heard-only never logs. Band/freq/mode/df snapshot.
@@ -6288,10 +6316,14 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
     # timeout/superseded, generation/slot unchanged.
     del e.__dict__["_tx_msg"]
     e.tx_enabled=True; e.auto="autocq"; e.qso=None
-    e._pending_msg=None; e._pending_tx_slot=None
+    e._pending_msg=None; e._pending_tx_slot=None; e._inflight_msgs=set()
+    e._last_tx_slot=math.ceil(time.time()/15)*15  # reserved >=30s out
     e.start_qso(None)
+    time.sleep(0.8)  # past 0.45s collect: batch is inflight now.
+    # Wayne e35c478: post-collect decode advances re-queued the same
+    # CQ, superseding the imminent slot every cycle (waiting 29s).
     _gen,_slot=e._tx_gen,e._pending_tx_slot
-    assert e._pending_msg and e._pending_msg.startswith("CQ AC9HP") and _slot,_slot
+    assert any(m.startswith("CQ AC9HP") for m in e._inflight_msgs) and _slot,(e._inflight_msgs,_slot)
     _outn=len(e.activity)
     for _ in range(40):
         e.auto_step([]); e.auto_tick()
