@@ -2016,7 +2016,7 @@ DEFAULT_SETTINGS = {
  "watchdog_min":6,"tx_level":50,"directed_cq":"","ftcw_wpm":40,"key_wpm":20,
  "aprs_freq":144390000,"aprs_comment":"RigDeck Web","lat":0,"lon":0,
  "log_host":"","log_port":2237,"log_proto":"udp-adif","decoder_cmd":"",
- "gps_port":"","kiss_port":0,"rig_name":"RigDeck Pi","wl_role":"standalone","wl_master":"","qrz_user":"","qrz_pass":"","alc_target":120,"audio_device":"","audio_in":"","audio_out":"","capture_offset_s":0,"decode_depth":2,"multi_stream":1,"hl_partner_bg":"#7a5200","hl_partner_fg":"#ffe9a8","hl_caller_bg":"#6b3410","hl_caller_fg":"#ffe135","hl_owntx_bg":"#123a5a","hl_owntx_fg":"#d6efff","pskreporter":1,"last_band":"","last_freq":0,"last_mode":"","last_df":1500,
+ "gps_port":"","kiss_port":0,"rig_name":"RigDeck Pi","wl_role":"standalone","wl_master":"","qrz_user":"","qrz_pass":"","alc_target":120,"audio_device":"","audio_in":"","audio_out":"","capture_offset_s":0,"decode_depth":2,"multi_stream":1,"hunt_cooldown_min":60,"hl_partner_bg":"#7a5200","hl_partner_fg":"#ffe9a8","hl_caller_bg":"#6b3410","hl_caller_fg":"#ffe135","hl_owntx_bg":"#123a5a","hl_owntx_fg":"#d6efff","pskreporter":1,"last_band":"","last_freq":0,"last_mode":"","last_df":1500,
  "web_password_hash":"7b21ae9de782889c5bb23d46925f4cbe88e4cfee90601dfd9670b1d3bb2250f9",
  "macros":[["CQ","CQ {MYCALL} {GRID}"],["His call","{CALL} {MYCALL}"],["Report","{CALL} {RST} {RST}"],
            ["TU 73","TU 73 {MYCALL}"],["My call","{MYCALL}"],["AGN?","AGN? {MYCALL}"]],
@@ -2557,6 +2557,18 @@ class Engine:
     def max_streams(self):
         try: return max(1,min(5,int(self.settings.get("multi_stream",1))))
         except Exception: return 1
+    def hunt_cooldown_s(self):
+        try: return max(0,int(self.settings.get("hunt_cooldown_min",60)))*60
+        except Exception: return 3600
+    def _ignore_hunt(self,call):
+        cd=self.hunt_cooldown_s()
+        if call and cd>0:
+            self._hunt_ignore[call]=time.time()+cd
+            self.note(f"Auto hunt: {call} did not answer -- ignoring for {cd//60} min (Settings>FT8 hunt cooldown)")
+    def _hunt_ignored(self,call):
+        exp=self._hunt_ignore.get(call,0)
+        if exp and exp<=time.time(): del self._hunt_ignore[call]; return False
+        return bool(exp)
     def _alloc_df(self):
         used={q.get("df") for q in self._qsos}
         for off in (0,300,-300,600,-600,900,-900,1200,-1200):
@@ -2570,7 +2582,7 @@ class Engine:
             for m in [m for m in pm if m==q.get("msg")]: del pm[m]
             self._pending_msg=" + ".join(pm) or None
     def __init__(self, args):
-        self._qsos=[]; self._pending_msgs={}
+        self._qsos=[]; self._pending_msgs={}; self._hunt_ignore={}  # call->expiry, RigDeck ignore_ map
         self.args=args
         self.settings_path=args.settings
         self.started_at=time.time()
@@ -3372,7 +3384,7 @@ class Engine:
                     _call,_grid=parse_cq(l)
                     if _call and base_call(_call)!=base_call(self.settings.get("call")) \
                             and not any(q.get("call")==_call for q in self._qsos) \
-                            and not self.worked(_call,self.band):
+                            and not self.worked(_call,self.band) and not self._hunt_ignored(_call):
                         _m=re.match(r"\d{6}\s+([+-]?\d+)\s+[+-]?[0-9.]+\s+(\d+)\s",str(l).strip())
                         self.start_qso(_call,_grid,
                                        snr=int(_m.group(1)) if _m else None,
@@ -3664,7 +3676,7 @@ class Engine:
                 if q["repeats"]>=4:
                     self.note(f"QSO timeout: no progress with {partner} "
                               f"(last RX {rest or '?'})")
-                    self._drop_qso(q); return extras
+                    self._ignore_hunt(partner); self._drop_qso(q); return extras
                 if self.tx_enabled and msg: self._tx_msg(msg,df=q.get("df"))
                 return extras
             q["stage"]=new_stage; q["msg"]=msg
@@ -3693,7 +3705,7 @@ class Engine:
         q["repeats"]=q.get("repeats",0)+1
         if q["repeats"]>=4:
             self.note(f"QSO timeout: no real reply from {partner or 'CQ'}")
-            self._drop_qso(q); return extras
+            self._ignore_hunt(partner); self._drop_qso(q); return extras
         if self.tx_enabled and q.get("msg"):
             self._tx_msg(q["msg"],df=q.get("df"))
     def log_qso(self,call,band,mode,freq,rst_s,rst_r,grid,name="",comment="",when=None,df=None):
@@ -4307,6 +4319,8 @@ def make_handler(engine):
                 e.settings["wl_role"]=wl_role_norm(e.settings.get("wl_role"))
                 try: e.settings["multi_stream"]=max(1,min(5,int(e.settings.get("multi_stream",1))))
                 except Exception: e.settings["multi_stream"]=1
+                try: e.settings["hunt_cooldown_min"]=max(0,min(1440,int(e.settings.get("hunt_cooldown_min",60))))
+                except Exception: e.settings["hunt_cooldown_min"]=60
                 e.settings["wl_master"]=str(e.settings.get("wl_master") or "").strip()
                 if e.settings.get("log_proto") not in ("none","udp-adif","tcp-adif","udp-wsjtx"):
                     e.settings["log_proto"]="udp-adif"
@@ -4816,9 +4830,9 @@ function render(s){S=s;
    alc_target:[60,80,100,120,140,160,180,200],
    civ_addr:[[-1,'Auto (radio default)'],[0x94,'0x94 IC-7300'],[0x98,'0x98 IC-7610'],[0xa2,'0xA2 IC-9700'],[0xa4,'0xA4 IC-705'],[0x88,'0x88 IC-7100']],
    audio_device:[['','Auto (USB codec)']].concat([...(s.audio?.capture||[]),...(s.audio?.playback||[])].map(d=>[d.device,d.device+' '+d.name])),
-   capture_offset_s:[-2,-1.5,-1,-0.5,0,0.5,1,1.5,2],decode_depth:[[1,'1 fast'],[2,'2 normal'],[3,'3 deep (slow)']],multi_stream:[[1,'1 (single)'],[2,'2 streams'],[3,'3 streams'],[4,'4 streams'],[5,'5 streams']],last_df:[500,800,1000,1298,1500,1800,2000,2400],
+   capture_offset_s:[-2,-1.5,-1,-0.5,0,0.5,1,1.5,2],decode_depth:[[1,'1 fast'],[2,'2 normal'],[3,'3 deep (slow)']],multi_stream:[[1,'1 (single)'],[2,'2 streams'],[3,'3 streams'],[4,'4 streams'],[5,'5 streams']],hunt_cooldown_min:[[0,'0 (off)'],[10,'10 min (RigDeck)'],[30,'30 min'],[60,'60 min'],[120,'120 min']],last_df:[500,800,1000,1298,1500,1800,2000,2400],
    last_band:[['','(from radio)']].concat(s.bands),last_mode:[['','(from radio)']].concat(s.modes)};
-  const LABEL={call:'Callsign',grid:'Grid',operator:'Operator',rig_name:'Rig name (multi)',lat:'Latitude (0=from grid)',lon:'Longitude (0=from grid)',aprs_comment:'APRS comment',aprs_freq:'APRS frequency',my_sig:'My SIG (POTA etc)',my_sig_info:'My SIG info',civ_addr:'Icom CI-V address',audio_device:'Audio device (legacy/shared)',capture_offset_s:'FT8 capture offset (s)',tx_level:'TX level %',watchdog_min:'TX watchdog (min)',alc_target:'ALC target',key_wpm:'CW key WPM',ftcw_wpm:'FT-CW WPM',directed_cq:'Directed CQ',decoder_cmd:'Decoder command (blank=jt9)',decode_depth:'FT8 decode depth (jt9)',multi_stream:'Multi-stream QSOs (like RigDeck)',hl_partner_bg:'Partner highlight background',hl_partner_fg:'Partner highlight text',hl_caller_bg:'Calling-me highlight background (brown default)',hl_caller_fg:'Calling-me highlight text (yellow default)',hl_owntx_bg:'My TX highlight background',hl_owntx_fg:'My TX highlight text',last_band:'Band (saved/restored)',last_mode:'Mode (saved/restored)',last_freq:'Frequency Hz (saved/restored)',last_df:'TX df Hz (saved/restored)',log_host:'Network log host',log_port:'Network log port',log_proto:'Network log protocol',qrz_user:'QRZ user',qrz_pass:'QRZ password (blank=keep saved)',kiss_port:'KISS TNC TCP port',gps_port:'GPS serial port',web_password:'Web password (blank=keep; rigdeck=login off)'};
+  const LABEL={call:'Callsign',grid:'Grid',operator:'Operator',rig_name:'Rig name (multi)',lat:'Latitude (0=from grid)',lon:'Longitude (0=from grid)',aprs_comment:'APRS comment',aprs_freq:'APRS frequency',my_sig:'My SIG (POTA etc)',my_sig_info:'My SIG info',civ_addr:'Icom CI-V address',audio_device:'Audio device (legacy/shared)',capture_offset_s:'FT8 capture offset (s)',tx_level:'TX level %',watchdog_min:'TX watchdog (min)',alc_target:'ALC target',key_wpm:'CW key WPM',ftcw_wpm:'FT-CW WPM',directed_cq:'Directed CQ',decoder_cmd:'Decoder command (blank=jt9)',decode_depth:'FT8 decode depth (jt9)',multi_stream:'Multi-stream QSOs (like RigDeck)',hunt_cooldown_min:'Auto hunt ignore after timeout',hl_partner_bg:'Partner highlight background',hl_partner_fg:'Partner highlight text',hl_caller_bg:'Calling-me highlight background (brown default)',hl_caller_fg:'Calling-me highlight text (yellow default)',hl_owntx_bg:'My TX highlight background',hl_owntx_fg:'My TX highlight text',last_band:'Band (saved/restored)',last_mode:'Mode (saved/restored)',last_freq:'Frequency Hz (saved/restored)',last_df:'TX df Hz (saved/restored)',log_host:'Network log host',log_port:'Network log port',log_proto:'Network log protocol',qrz_user:'QRZ user',qrz_pass:'QRZ password (blank=keep saved)',kiss_port:'KISS TNC TCP port',gps_port:'GPS serial port',web_password:'Web password (blank=keep; rigdeck=login off)'};
   const optHtml=(k,cur)=>{let opts=SETOPTS[k].map(o=>Array.isArray(o)?o:[o,o]);
    if(!opts.some(o=>String(o[0])==String(cur)))opts.push([cur,cur+' (current)']);
    return `<select id=set_${k}>`+opts.map(o=>`<option value="${o[0]}"${String(o[0])==String(cur)?' selected':''}>${o[1]}</option>`).join('')+'</select>'};
@@ -4826,7 +4840,7 @@ function render(s){S=s;
      `<input id=set_${k} ${k.startsWith('hl_')?'type=color':k=='qrz_pass'||k=='web_password'?'type=password placeholder="(saved; blank=keep)"':''} value="${(k=='qrz_pass'||k=='web_password')?'':(s.settings[k]??'').toString().replace(/"/g,'&quot;')}">`}</label>`;
   const GROUPS={general:['call','grid','operator','lat','lon','aprs_comment','aprs_freq','my_sig','my_sig_info'],
    audio:['audio_device','capture_offset_s'],tx:['tx_level','watchdog_min','alc_target','key_wpm','ftcw_wpm'],
-   ft8:['multi_stream','directed_cq','decoder_cmd','decode_depth','hl_partner_bg','hl_partner_fg','hl_caller_bg','hl_caller_fg','hl_owntx_bg','hl_owntx_fg','last_band','last_mode','last_freq','last_df'],
+   ft8:['multi_stream','hunt_cooldown_min','directed_cq','decoder_cmd','decode_depth','hl_partner_bg','hl_partner_fg','hl_caller_bg','hl_caller_fg','hl_owntx_bg','hl_owntx_fg','last_band','last_mode','last_freq','last_df'],
    logbook:['log_host','log_port','log_proto','qrz_user','qrz_pass'],
    network:['rig_name','kiss_port','gps_port','web_password']};
   $('setform').innerHTML=Object.entries(GROUPS).map(([g,ks])=>
@@ -5319,6 +5333,18 @@ def sim_multi_stream():
         e.settings["multi_stream"]=1; e.qso=None; e.sent.clear()
         e.start_qso("K1ABC","FN42"); e.start_qso("DL2XYZ","JO62")
         assert [q["call"] for q in e._qsos]==["DL2XYZ"],e._qsos
+        # Hunt cooldown (RigDeck ignore_ map, Wayne 1hr): timeout ->
+        # same CQ skipped, next CQ hunted, expiry restores eligibility
+        e.settings.update({"multi_stream":1,"hunt_cooldown_min":60})
+        e.qso=None; e._hunt_ignore={}; e.sent.clear(); e.set_auto("autohunt")
+        e.auto_step([line("CQ W1AW/5MS FN31",-5,800)])
+        assert [q["call"] for q in e._qsos]==["W1AW/5MS"],e._qsos
+        for _ in range(4): e.auto_step([])
+        assert not e._qsos and e._hunt_ignored("W1AW/5MS"),e._hunt_ignore
+        e.auto_step([line("CQ W1AW/5MS FN31",-5,800),line("CQ N0XYZ EN34",-10,900)])
+        assert [q["call"] for q in e._qsos]==["N0XYZ"],e._qsos
+        e._hunt_ignore["W1AW/5MS"]=0  # expired
+        assert not e._hunt_ignored("W1AW/5MS")
         return {"streams":5,"logged":logged,"dfs":dfs}
     finally:
         (Engine._worker,Engine._waterfall_thread,Engine._wl_worker,
