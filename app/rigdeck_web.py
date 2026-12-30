@@ -3529,7 +3529,7 @@ class Engine:
         q={"call":call or "","step":0,"rst_s":"-10","rst_r":"-12","repeats":0,"mode":_op,"started_at":time.time(),
                   "stage":"hunt" if call else "cq","got_report":False,"grid":(grid or "").upper(),
                   "band":self.band,"freq":int(self.radio.freq),"df":self._alloc_df(),
-                  "logged":False,"last_rx":"","rx_df":rx_df,
+                  "logged":False,"last_rx":"","rx_df":rx_df,"_count_next":False,
                   "msg":(f"CQ {self.settings.get('directed_cq','')} {self.settings['call']} {self.settings['grid']}".replace("  "," ")
                          if not call else f"{call} {self.settings['call']} {self.settings['grid']}")}
         if snr is not None: q["rst_s"]=f"{max(-30,min(30,int(snr))):+03d}".replace("+0","+").replace("-0","-")
@@ -3561,7 +3561,12 @@ class Engine:
             self.start_qso(t["call"],t["grid"],snr=t["snr"],rx_df=t["df"])
         return True
     def advance_qso(self,lines=None,q=None):
-        # Real replies only. Repeat current msg up to 4 no-progress cycles,
+        # Real replies only. Repeat current msg up to 5 no-progress cycles
+        # (RigDeck maxRetries default). auto_step runs EVERY RX slot but
+        # TX/partner-reply slots alternate, so a no-reply advance counts
+        # only every other slot (_count_next toggle): counting every
+        # slot timed hunt partners out after just 2 TX (Wayne log
+        # 2026-12-30: W1AW/5MS/WA5DTR/N2BIA, 2 calls each, 0 QSOs).
         # then timeout (Auto CQ then restarts). A QSO is logged ONLY after
         # a completed exchange on this station: partner's report received
         # (got_report) and our RR73/R-report sent, then partner's RR73/73.
@@ -3680,14 +3685,14 @@ class Engine:
             q["last_rx"]=rest
             if new_stage==stage:
                 q["repeats"]=q.get("repeats",0)+1
-                if q["repeats"]>=4:
+                if q["repeats"]>=5:
                     self.note(f"QSO timeout: no progress with {partner} "
                               f"(last RX {rest or '?'})")
                     self._ignore_hunt(partner); self._drop_qso(q); return extras
                 if self.tx_enabled and msg: self._tx_msg(msg,df=q.get("df"))
                 return extras
             q["stage"]=new_stage; q["msg"]=msg
-            q["repeats"]=0; q["step"]+=1
+            q["repeats"]=0; q["_count_next"]=False; q["step"]+=1
             if self.tx_enabled: self._tx_msg(msg,df=q.get("df"))
             return extras
         if hashed_caller and not partner:
@@ -3709,8 +3714,11 @@ class Engine:
             if self.tx_enabled and q.get("msg"):
                 self._tx_msg(q["msg"],df=q.get("df"))
             return
-        q["repeats"]=q.get("repeats",0)+1
-        if q["repeats"]>=4:
+        if q.get("_count_next"):
+            q["repeats"]=q.get("repeats",0)+1; q["_count_next"]=False
+        else:
+            q["_count_next"]=True  # our TX slot: partner cannot reply
+        if q["repeats"]>=5:
             self.note(f"QSO timeout: no real reply from {partner or 'CQ'}")
             self._ignore_hunt(partner); self._drop_qso(q); return extras
         if self.tx_enabled and q.get("msg"):
@@ -3852,7 +3860,7 @@ class Engine:
         stage=q.get("stage","cq" if not partner else "hunt")
         heads=[(f"{x['call']} {x['grid']}".strip() if x.get("call") else "CQ")
                for x in qs]
-        left=[max(0,4-x.get("repeats",0)) for x in qs if x.get("call")]
+        left=[max(0,5-x.get("repeats",0)) for x in qs if x.get("call")]
         return {**base,"active":True,"partner":partner,"stage":stage,
                 "headline":("QSO: "+" + ".join(heads) if base["partners"]
                             else "CALLING CQ")
@@ -5219,13 +5227,17 @@ def sim_two_units(seed=20261229,count=24,verbose=False,mode="FT8"):
         _r=A.log.rows()[-1]; assert _r[4]=="-11" and _r[5]=="-09",_r
         A.auto_step([])  # sent_73 clears; Auto CQ starts a fresh CQ
         assert A.qso and A.qso['stage']=='cq' and not A.qso['call'],A.qso
-        # Timeout: hunt partner never replies -> 4 cycles -> clear
+        # Timeout: hunt partner never replies -> 5 partner slots (10 RX slots,
+        # TX alternates) -> clear; 2-call timeout was Wayne's hunt bug
         fresh(A); A.set_auto("autohunt")
         A.auto_step([line("CQ F/DL2XYZ JN18",-10,1500)])
         assert A.qso and A.qso["grid"]=="JN18"
         _qs=A.qso_status()
         assert _qs["headline"]=="QSO: F/DL2XYZ JN18" and _qs["next_tx"],_qs
         for _ in range(6):
+            if A.qso: A.auto_step([])
+        assert A.qso,"timed out after only 3 partner slots"
+        for _ in range(4):
             if A.qso: A.auto_step([])
         assert A.qso is None and A.log.count()==n0+1
         # WSJT-X UDP: heartbeat/QSO Logged/Logged ADIF, compound call+grid
@@ -5359,7 +5371,11 @@ def sim_multi_stream():
         e.qso=None; e._hunt_ignore={}; e.sent.clear(); e.set_auto("autohunt")
         e.auto_step([line("CQ W1AW/5MS FN31",-5,800)])
         assert [q["call"] for q in e._qsos]==["W1AW/5MS"],e._qsos
+        # Real pipeline advances EVERY RX slot, TX alternates: partner
+        # must get 5 calls, not 2 (Wayne hunt log 2026-12-30)
         for _ in range(4): e.auto_step([])
+        assert e._qsos and e._qsos[0]["repeats"]==2,e._qsos
+        for _ in range(6): e.auto_step([])
         assert not e._qsos and e._hunt_ignored("W1AW/5MS"),e._hunt_ignore
         e.auto_step([line("CQ W1AW/5MS FN31",-5,800),line("CQ N0XYZ EN34",-10,900)])
         assert [q["call"] for q in e._qsos]==["N0XYZ"],e._qsos
@@ -6327,7 +6343,7 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
     e._pending_tx_slot=int(time.time())+20; _qs=e.qso_status()
     assert _qs["partner"]=="W1AW" and _qs["headline"]=="QSO: W1AW FN31",_qs
     assert "Sent report -10" in _qs["detail"] and _qs["next_tx"]=="W1AW AC9HP -10"
-    assert _qs["repeats_left"]==2 and _qs["next_slot"]["in_s"]>=19
+    assert _qs["repeats_left"]==3 and _qs["next_slot"]["in_s"]>=19
     e._tx_active_until=time.time()+5; assert e.qso_status()["tx_now"]
     e._tx_active_until=0; e._pending_tx_slot=None; e.qso=None; e.auto="manual"; e.tx_enabled=False
     # Direct Auto CQ <-> Auto hunt switch, no HALT first (Wayne)
