@@ -3859,12 +3859,12 @@ UPDATE_FILES = [  # repo path -> local path relative to app dir's parent layout 
  ("image/pi/rigdeck-setclock.sh","rigdeck-setclock.sh"),
  ("image/pi/rigdeck-power.sh","rigdeck-power.sh"),
 ]
-def do_update(engine, base=None, restart=True):
+def do_update(engine, base=None, restart=True, force=False, appdir=None):
     """Fetch from GitHub main raw (or RIGDECK_UPDATE_BASE / file dir for tests).
     Backup, validate, atomic replace; any failure leaves current files intact."""
     base = base or os.environ.get("RIGDECK_UPDATE_BASE") or \
         "https://raw.githubusercontent.com/wrmichael/RigDeck-Surface/main"
-    appdir = os.path.dirname(os.path.abspath(__file__))
+    appdir = appdir or os.path.dirname(os.path.abspath(__file__))
     stamp = utcnow().strftime("%Y%m%d%H%M%S")
     backup = os.path.join(appdir, f".backup-{stamp}")
     staged = []
@@ -3876,6 +3876,11 @@ def do_update(engine, base=None, restart=True):
                                              headers={"User-Agent":"RigDeck-Web"})
                 commit = json.load(urllib.request.urlopen(req, timeout=10)).get("sha","")[:12]
             except Exception: pass
+        cur=(getattr(engine,"version_commit","") or read_commit() or "").strip()
+        if commit and cur and not force and (commit.startswith(cur) or cur.startswith(commit)):
+            msg=f"⚠ Already on latest version @ {commit} — no update needed, not restarting."
+            engine.update_status=msg; engine.note(msg)
+            return {"ok":True,"up_to_date":True,"message":msg,"commit":commit}
         for repo_path, local in UPDATE_FILES:
             url = base.rstrip("/")+"/"+repo_path
             if base.startswith("http"):
@@ -3889,6 +3894,11 @@ def do_update(engine, base=None, restart=True):
             if local=="rigdeck-web.service" and b"CAP_NET_BIND_SERVICE" not in data:
                 raise ValueError("rigdeck-web.service: no CAP_NET_BIND_SERVICE")
             staged.append((local, data))
+        if not force and all(os.path.exists(os.path.join(appdir,local)) and
+                open(os.path.join(appdir,local),"rb").read()==data for local,data in staged):
+            msg=f"⚠ Already on latest version" + (f" @ {commit}" if commit else "") + " — files identical, no update needed, not restarting."
+            engine.update_status=msg; engine.note(msg)
+            return {"ok":True,"up_to_date":True,"message":msg,"commit":commit}
         os.makedirs(backup, exist_ok=True)
         for local, data in staged:
             dest = os.path.join(appdir, local)
@@ -4330,7 +4340,7 @@ def make_handler(engine):
             if path=="/api/power":
                 return do_power(e, b.get("action",""), confirm=bool(b.get("confirm")))
             if path=="/api/update":
-                return do_update(e, restart=bool(b.get("restart",True)))
+                return do_update(e, restart=bool(b.get("restart",True)), force=bool(b.get("force",False)))
             if path=="/api/netlog_test":
                 return {"ok":True,"result":e.send_netlog("T1EST",e.band,r.mode,r.freq,"-10","-12",e.settings["grid"])}
             if path=="/api/qrz":
@@ -4670,8 +4680,10 @@ async function doPower(a){if(!confirm(a=='reboot'?'Reboot the Pi now?':'Shut dow
  $('powermsg').textContent='Sending '+a+'…';let r=await post('/api/power',{action:a,confirm:true});
  $('powermsg').textContent=r.message||r.error||'';if(r.ok&&a=='reboot')setTimeout(()=>location.reload(),75000)}
 async function doUpdate(){if(!confirm('Download latest RigDeck-Surface from GitHub and restart?'))return;
- $('updstat').textContent='Updating…';let r=await post('/api/update',{});$('updstat').textContent=r.message;
- if(r.ok)setTimeout(()=>location.reload(),6000)}
+ $('updstat').textContent='Checking…';let r=await post('/api/update',{});$('updstat').textContent=r.message;
+ if(r.up_to_date){if(!confirm(r.message+'\n\nUpdate anyway and restart?'))return;
+  $('updstat').textContent='Updating…';r=await post('/api/update',{force:true});$('updstat').textContent=r.message}
+ if(r.ok&&!r.up_to_date)setTimeout(()=>location.reload(),6000)}
 const TABS=[['operate','Operate'],['logger','SSB/CW Log'],['logbook','Logbook'],['psk','PSK31'],['jtty','JTTY'],['aprs','Packet/APRS'],['trainer','CW Trainer'],['map','Map'],['bbs','BBS/Packet'],['settings','Settings']];
 const SETSUB=[['general','General'],['radio','Radio'],['audio','Audio'],['tx','TX'],['ft8','FT8'],['logbook','Logbook'],['network','Network/Multi'],['logs','Logs/Diag'],['power','Power']];
 $('tabs').innerHTML=TABS.map(t=>`<button id="tabbtn-${t[0]}" class="${t[0]=='operate'?'on':''}" onclick="showTab('${t[0]}')">${t[1]}</button>`).join('');
@@ -5778,7 +5790,8 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
         p=os.path.join(src,repo_path); os.makedirs(os.path.dirname(p),exist_ok=True)
         orig=open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
                   local if local in ("rigdeck_surface.py","rigdeck_web.py","sim_test.py") else "../image/pi/"+local),"rb").read() \
-             if os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)),local)) or local.endswith(".sh") or "wifi" in local else b"# mock\n"*50
+             if os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                  local if local in ("rigdeck_surface.py","rigdeck_web.py","sim_test.py") else "../image/pi/"+local)) else b"# mock\n"*50
         open(p,"wb").write(orig)
     # point update at a copy of appdir so real files are not replaced in test:
     # do_update uses __file__ dir; instead test failure path + staged validation via bad base
@@ -5809,6 +5822,12 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
     assert "K3LR" in ur.urlopen(base+"/api/wl?op=csv").read().decode()
     req=ur.Request(base+"/api/cmd",data=b"c=halt",headers={"Content-Type":"application/x-www-form-urlencoded"})
     assert json.load(ur.urlopen(req))["ok"]
+    _appcopy=os.path.join(tmp,"appcopy"); os.makedirs(_appcopy)
+    for repo_path,local in UPDATE_FILES:
+        shutil.copy2(os.path.join(src,repo_path), os.path.join(_appcopy,local))
+    same=do_update(e, base=src, restart=True, appdir=_appcopy)
+    assert same.get("up_to_date") and "Already on latest" in same["message"] and "not restarting" in same["message"], same
+    assert "up_to_date" in HTML and "Update anyway" in HTML
     bad=do_update(e, base=os.path.join(tmp,"nonexistent"), restart=False)
     assert not bad["ok"] and "kept" in bad["message"]
     srv.server_close()
