@@ -4406,7 +4406,6 @@ canvas{width:100%;height:180px;background:#000;display:block;image-rendering:pix
 #qsost .txnow{color:#ff5b5b;font-weight:bold}
 #list{background:#0c141c;height:220px;overflow:auto;font-family:monospace;font-size:14px;padding:6px;white-space:pre-wrap}
 #list div{cursor:pointer;padding:1px} #list div:hover{background:#1d3a52}
-#list div:first-child{color:#ffd75e;font-weight:bold}
 #list div.partner{background:#7a5200;color:#ffe9a8;font-weight:bold;border-left:4px solid #f6b93b}
 .row{display:flex;flex-wrap:wrap} .row button{flex:1}
 input,select,textarea{background:#0c141c;color:#cfe8ff;border:1px solid #3a5a7a;padding:8px;margin:3px;font-size:15px}
@@ -6141,6 +6140,9 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
     # persists across polls and clears when the QSO ends (partner='')
     assert _qs["partner"]=="KD4UWU"
     assert "div.partner" in html and "lineInvolves(l,partner)" in html
+    # Wayne 2026-12-30: newest/top line was gold, looked like partner/me.
+    # Only the partner in process gets highlighted -- no first-child gold.
+    assert "#list div:first-child" not in html
     assert "'|'+partner" in html and "qso_status.partner" in html
     e.qso=None; assert e.qso_status()["partner"]==""  # highlight clears
     assert e.work_line("000000 -10 0.1 1000 ~ CQ KD4UWU EL96")
