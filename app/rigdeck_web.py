@@ -2016,7 +2016,7 @@ DEFAULT_SETTINGS = {
  "watchdog_min":6,"tx_level":50,"directed_cq":"","ftcw_wpm":40,"key_wpm":20,
  "aprs_freq":144390000,"aprs_comment":"RigDeck Web","lat":0,"lon":0,
  "log_host":"","log_port":2237,"log_proto":"udp-adif","decoder_cmd":"",
- "gps_port":"","kiss_port":0,"rig_name":"RigDeck Pi","wl_role":"standalone","wl_master":"","qrz_user":"","qrz_pass":"","alc_target":120,"audio_device":"","audio_in":"","audio_out":"","capture_offset_s":0,"decode_depth":2,"multi_stream":1,"pskreporter":1,"last_band":"","last_freq":0,"last_mode":"","last_df":1500,
+ "gps_port":"","kiss_port":0,"rig_name":"RigDeck Pi","wl_role":"standalone","wl_master":"","qrz_user":"","qrz_pass":"","alc_target":120,"audio_device":"","audio_in":"","audio_out":"","capture_offset_s":0,"decode_depth":2,"multi_stream":1,"hl_partner_bg":"#7a5200","hl_partner_fg":"#ffe9a8","hl_caller_bg":"#6b3410","hl_caller_fg":"#ffe135","hl_owntx_bg":"#123a5a","hl_owntx_fg":"#d6efff","pskreporter":1,"last_band":"","last_freq":0,"last_mode":"","last_df":1500,
  "web_password_hash":"7b21ae9de782889c5bb23d46925f4cbe88e4cfee90601dfd9670b1d3bb2250f9",
  "macros":[["CQ","CQ {MYCALL} {GRID}"],["His call","{CALL} {MYCALL}"],["Report","{CALL} {RST} {RST}"],
            ["TU 73","TU 73 {MYCALL}"],["My call","{MYCALL}"],["AGN?","AGN? {MYCALL}"]],
@@ -2799,13 +2799,14 @@ class Engine:
         """Cached /api/spec payload. Rows go out as ints 0..100, last 110
         only (canvas shows at most 110): 220x256 floats re-serialized on
         every live row (4/s) stole Pi CPU from jt9/TX playback."""
-        key=(self.spec_at,self.df,len(self.spec_rows))
+        dfs=sorted({int(q["df"]) for q in self._qsos if q.get("df")} | {int(self.df)})
+        key=(self.spec_at,self.df,tuple(dfs),len(self.spec_rows))
         if getattr(self,"_spec_cache_key",None)!=key:
             self._spec_cache_key=key
             q=lambda r:[int(round(v*100)) for v in r]
             self._spec_cache=json.dumps({"row":q(self.spec_row),
                 "rows":[q(r) for r in self.spec_rows[-110:]],
-                "df":self.df,"at":self.spec_at}).encode()
+                "df":self.df,"dfs":dfs,"at":self.spec_at}).encode()
         return self._spec_cache
     def _tx_active(self):
         """True while TX audio is actually playing (PTT on), not while
@@ -4300,6 +4301,9 @@ def make_handler(engine):
                     if k=="qrz_pass" and str(v or "") in ("","***"): continue
                     if k in DEFAULT_SETTINGS and k not in ("web_password_hash","ptt_method"):
                         e.settings[k]=v
+                for _hk in ("hl_partner_bg","hl_partner_fg","hl_caller_bg","hl_caller_fg","hl_owntx_bg","hl_owntx_fg"):
+                    if not re.fullmatch(r"#[0-9a-fA-F]{6}",str(e.settings.get(_hk) or "")):
+                        e.settings[_hk]=DEFAULT_SETTINGS[_hk]
                 e.settings["wl_role"]=wl_role_norm(e.settings.get("wl_role"))
                 try: e.settings["multi_stream"]=max(1,min(5,int(e.settings.get("multi_stream",1))))
                 except Exception: e.settings["multi_stream"]=1
@@ -4536,7 +4540,9 @@ canvas{width:100%;height:180px;background:#000;display:block;image-rendering:pix
 #qsost .txnow{color:#ff5b5b;font-weight:bold}
 #list{background:#0c141c;height:220px;overflow:auto;font-family:monospace;font-size:14px;padding:6px;white-space:pre-wrap}
 #list div{cursor:pointer;padding:1px} #list div:hover{background:#1d3a52}
-#list div.partner{background:#7a5200;color:#ffe9a8;font-weight:bold;border-left:4px solid #f6b93b}
+#list div.partner{background:var(--hl-partner-bg,#7a5200);color:var(--hl-partner-fg,#ffe9a8);font-weight:bold;border-left:4px solid #f6b93b}
+#list div.owntx{background:var(--hl-owntx-bg,#123a5a);color:var(--hl-owntx-fg,#d6efff);font-weight:bold;border-left:4px solid #4db2ff}
+#list div.callingme{background:var(--hl-caller-bg,#6b3410);color:var(--hl-caller-fg,#ffe135);font-weight:bold;border-left:4px solid #d98a2b}
 .row{display:flex;flex-wrap:wrap} .row button{flex:1}
 input,select,textarea{background:#0c141c;color:#cfe8ff;border:1px solid #3a5a7a;padding:8px;margin:3px;font-size:15px}
 .tab{display:none} .tab.on{display:block} h3{color:#ffd75e;margin:10px 0 4px}
@@ -4737,6 +4743,11 @@ async function jttySend(t){if(!t||!t.trim()){alert('Type a JTTY message first');
 function baseCall(c){let p=String(c||'').toUpperCase().replace(/[<>]/g,'').split('/').filter(Boolean);
  let cand=p.filter(x=>/\d/.test(x)&&/[A-Z]/.test(x));
  return cand.length?cand.sort((a,b)=>b.length-a.length)[0]:(p[0]||'')}
+function isOwnTx(l){return String(l).startsWith('TX ')}
+function callsMe(l,mycall){if(!mycall||isOwnTx(l))return false;
+ let msg=String(l),m=msg.match(/\s[~+]\s/);if(!m)return false;
+ let toks=msg.slice(m.index+3).trim().split(/\s+/);
+ return toks.length>1&&baseCall(toks[0])===baseCall(mycall)&&baseCall(toks[1])!==baseCall(mycall)}
 function lineInvolves(l,partner){if(!partner)return false;
  let msg=String(l),m=msg.match(/\s[~+]\s/);
  if(m)msg=msg.slice(m.index+3);
@@ -4745,11 +4756,14 @@ function lineInvolves(l,partner){if(!partner)return false;
  let pb=baseCall(partner);
  return msg.trim().split(/\s+/).some(t=>/[A-Z]/.test(t)&&/\d/.test(t)&&baseCall(t)===pb)}
 function render(s){S=s;
+ {let st=s.settings||{},root=document.documentElement.style;
+  [['hl_partner_bg','--hl-partner-bg'],['hl_partner_fg','--hl-partner-fg'],['hl_caller_bg','--hl-caller-bg'],['hl_caller_fg','--hl-caller-fg'],['hl_owntx_bg','--hl-owntx-bg'],['hl_owntx_fg','--hl-owntx-fg']].forEach(([k,v])=>{if(/^#[0-9a-f]{6}$/i.test(st[k]||''))root.setProperty(v,st[k])})}
  {let lines=(s.output||[]).map(l=>String(l));
   let partners=(s.qso_status&&s.qso_status.partners)||[];
-  let sig=(s.output_at||0)+'|'+(s.decode_total||0)+'|'+lines.length+'|'+(lines[0]||'')+'|'+partners.join(',');
+  let mycall=(s.settings&&s.settings.call)||'';
+  let sig=(s.output_at||0)+'|'+(s.decode_total||0)+'|'+lines.length+'|'+(lines[0]||'')+'|'+partners.join(',')+'|'+mycall;
   if(sig!==window._listSig){window._listSig=sig;
-   $('list').innerHTML=lines.length?lines.map(l=>`<div${partners.some(p=>lineInvolves(l,p))?' class=partner':''} onclick="pick(this)">${l.replace(/</g,'&lt;')}</div>`).join(''):'<div>No decodes yet — waiting for RX slot</div>';
+   $('list').innerHTML=lines.length?lines.map(l=>`<div${isOwnTx(l)?' class=owntx':partners.some(p=>lineInvolves(l,p))?' class=partner':callsMe(l,mycall)?' class=callingme':''} onclick="pick(this)">${l.replace(/</g,'&lt;')}</div>`).join(''):'<div>No decodes yet — waiting for RX slot</div>';
    $('list').scrollTop=0}}
  let jr=document.getElementById('jttyrx');
  if(jr)jr.textContent=(s.jtty_rx||[]).join('\n');
@@ -4804,15 +4818,15 @@ function render(s){S=s;
    audio_device:[['','Auto (USB codec)']].concat([...(s.audio?.capture||[]),...(s.audio?.playback||[])].map(d=>[d.device,d.device+' '+d.name])),
    capture_offset_s:[-2,-1.5,-1,-0.5,0,0.5,1,1.5,2],decode_depth:[[1,'1 fast'],[2,'2 normal'],[3,'3 deep (slow)']],multi_stream:[[1,'1 (single)'],[2,'2 streams'],[3,'3 streams'],[4,'4 streams'],[5,'5 streams']],last_df:[500,800,1000,1298,1500,1800,2000,2400],
    last_band:[['','(from radio)']].concat(s.bands),last_mode:[['','(from radio)']].concat(s.modes)};
-  const LABEL={call:'Callsign',grid:'Grid',operator:'Operator',rig_name:'Rig name (multi)',lat:'Latitude (0=from grid)',lon:'Longitude (0=from grid)',aprs_comment:'APRS comment',aprs_freq:'APRS frequency',my_sig:'My SIG (POTA etc)',my_sig_info:'My SIG info',civ_addr:'Icom CI-V address',audio_device:'Audio device (legacy/shared)',capture_offset_s:'FT8 capture offset (s)',tx_level:'TX level %',watchdog_min:'TX watchdog (min)',alc_target:'ALC target',key_wpm:'CW key WPM',ftcw_wpm:'FT-CW WPM',directed_cq:'Directed CQ',decoder_cmd:'Decoder command (blank=jt9)',decode_depth:'FT8 decode depth (jt9)',multi_stream:'Multi-stream QSOs (like RigDeck)',last_band:'Band (saved/restored)',last_mode:'Mode (saved/restored)',last_freq:'Frequency Hz (saved/restored)',last_df:'TX df Hz (saved/restored)',log_host:'Network log host',log_port:'Network log port',log_proto:'Network log protocol',qrz_user:'QRZ user',qrz_pass:'QRZ password (blank=keep saved)',kiss_port:'KISS TNC TCP port',gps_port:'GPS serial port',web_password:'Web password (blank=keep; rigdeck=login off)'};
+  const LABEL={call:'Callsign',grid:'Grid',operator:'Operator',rig_name:'Rig name (multi)',lat:'Latitude (0=from grid)',lon:'Longitude (0=from grid)',aprs_comment:'APRS comment',aprs_freq:'APRS frequency',my_sig:'My SIG (POTA etc)',my_sig_info:'My SIG info',civ_addr:'Icom CI-V address',audio_device:'Audio device (legacy/shared)',capture_offset_s:'FT8 capture offset (s)',tx_level:'TX level %',watchdog_min:'TX watchdog (min)',alc_target:'ALC target',key_wpm:'CW key WPM',ftcw_wpm:'FT-CW WPM',directed_cq:'Directed CQ',decoder_cmd:'Decoder command (blank=jt9)',decode_depth:'FT8 decode depth (jt9)',multi_stream:'Multi-stream QSOs (like RigDeck)',hl_partner_bg:'Partner highlight background',hl_partner_fg:'Partner highlight text',hl_caller_bg:'Calling-me highlight background (brown default)',hl_caller_fg:'Calling-me highlight text (yellow default)',hl_owntx_bg:'My TX highlight background',hl_owntx_fg:'My TX highlight text',last_band:'Band (saved/restored)',last_mode:'Mode (saved/restored)',last_freq:'Frequency Hz (saved/restored)',last_df:'TX df Hz (saved/restored)',log_host:'Network log host',log_port:'Network log port',log_proto:'Network log protocol',qrz_user:'QRZ user',qrz_pass:'QRZ password (blank=keep saved)',kiss_port:'KISS TNC TCP port',gps_port:'GPS serial port',web_password:'Web password (blank=keep; rigdeck=login off)'};
   const optHtml=(k,cur)=>{let opts=SETOPTS[k].map(o=>Array.isArray(o)?o:[o,o]);
    if(!opts.some(o=>String(o[0])==String(cur)))opts.push([cur,cur+' (current)']);
    return `<select id=set_${k}>`+opts.map(o=>`<option value="${o[0]}"${String(o[0])==String(cur)?' selected':''}>${o[1]}</option>`).join('')+'</select>'};
   const field=k=>`<label>${LABEL[k]||k} ${SETOPTS[k]?optHtml(k,s.settings[k]??''):
-     `<input id=set_${k} ${k=='qrz_pass'||k=='web_password'?'type=password placeholder="(saved; blank=keep)"':''} value="${(k=='qrz_pass'||k=='web_password')?'':(s.settings[k]??'').toString().replace(/"/g,'&quot;')}">`}</label>`;
+     `<input id=set_${k} ${k.startsWith('hl_')?'type=color':k=='qrz_pass'||k=='web_password'?'type=password placeholder="(saved; blank=keep)"':''} value="${(k=='qrz_pass'||k=='web_password')?'':(s.settings[k]??'').toString().replace(/"/g,'&quot;')}">`}</label>`;
   const GROUPS={general:['call','grid','operator','lat','lon','aprs_comment','aprs_freq','my_sig','my_sig_info'],
    audio:['audio_device','capture_offset_s'],tx:['tx_level','watchdog_min','alc_target','key_wpm','ftcw_wpm'],
-   ft8:['multi_stream','directed_cq','decoder_cmd','decode_depth','last_band','last_mode','last_freq','last_df'],
+   ft8:['multi_stream','directed_cq','decoder_cmd','decode_depth','hl_partner_bg','hl_partner_fg','hl_caller_bg','hl_caller_fg','hl_owntx_bg','hl_owntx_fg','last_band','last_mode','last_freq','last_df'],
    logbook:['log_host','log_port','log_proto','qrz_user','qrz_pass'],
    network:['rig_name','kiss_port','gps_port','web_password']};
   $('setform').innerHTML=Object.entries(GROUPS).map(([g,ks])=>
@@ -4843,12 +4857,13 @@ function pick(el){document.querySelectorAll('#list div').forEach(d=>d.style.back
 // RigDeck waterfall: 0-3000 Hz left-to-right, newest row on top scrolling
 // down, colors black->blue->cyan->yellow->white (web/index.html color()).
 function wfColor(v){const s=[[0,0,0],[10,20,110],[20,150,190],[240,220,60],[255,255,255]],
- t=Math.max(0,Math.min(.999,v))*4,i=t|0,f=t-i;
+ t=Math.pow(Math.max(0,Math.min(.999,v)),.55)*4,i=t|0,f=t-i;
  return `rgb(${s[i].map((c,k)=>Math.round(c+(s[i+1][k]-c)*f)).join(',')})`}
 let _specAt=-1,_specDf=-1,_specBusy=0;
 async function drawSpec(){if(_specBusy)return;_specBusy=1;
  let r;try{r=await fetchJson('/api/spec',3000)}catch(e){_specBusy=0;return}_specBusy=0;
- if(r.at===_specAt&&r.df===_specDf)return;_specAt=r.at;_specDf=r.df;
+ let dfsKey=(r.dfs||[r.df]).join(',');
+ if(r.at===_specAt&&dfsKey===_specDf)return;_specAt=r.at;_specDf=dfsKey;
  let c=$('wf'),x=c.getContext('2d');
  x.fillStyle='#000';x.fillRect(0,0,c.width,c.height);
  let rows=((r.rows&&r.rows.length)?r.rows:[r.row]).slice().reverse();
@@ -4862,7 +4877,7 @@ async function drawSpec(){if(_specBusy)return;_specBusy=1;
   x.beginPath();x.moveTo(px,0);x.lineTo(px,c.height);x.stroke();
   x.fillText(hz,Math.min(px+2,c.width-34),c.height-4)});
  let bw=(S&&S.mode=='FT4'?83:50)/3000*c.width;
- x.fillStyle='#ff5b5b';x.fillRect(r.df/3000*c.width,0,Math.max(2,bw),4)}
+ x.fillStyle='#ff5b5b';(r.dfs&&r.dfs.length?r.dfs:[r.df]).forEach(d=>x.fillRect(d/3000*c.width,0,Math.max(2,bw),4))}
 $('wf').onclick=e=>{let r=e.target.getBoundingClientRect();
  let hz=Math.round((e.clientX-r.left)/r.width*3000/10)*10;
  if(hz>=200&&hz<=2900)cmd('df',{df:hz})};
@@ -6358,11 +6373,22 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
     # classed in the list, partner is in the render signature so it
     # persists across polls and clears when the QSO ends (partner='')
     assert _qs["partner"]=="KD4UWU"
-    assert "div.partner" in html and "lineInvolves(l,partner)" in html
+    assert "div.partner" in html and "partners.some(p=>lineInvolves(l,p))" in html
     # Wayne 2026-12-30: newest/top line was gold, looked like partner/me.
-    # Only the partner in process gets highlighted -- no first-child gold.
+    # Only the partner in process gets amber -- no first-child gold.
+    # Own TX lines (TX CQ ...) get a distinct blue highlight, lines
+    # calling me (AC9HP ...) red like WSJT-X, partner stays amber.
+    # Priority owntx > partner > callingme so direction/partner clear.
     assert "#list div:first-child" not in html
-    assert "'|'+partner" in html and "qso_status.partner" in html
+    assert "div.owntx" in html and "isOwnTx(l)?' class=owntx'" in html
+    assert "div.callingme" in html and "callsMe(l,mycall)?' class=callingme'" in html
+    # Colors configurable (Wayne): caller brown/yellow default, all
+    # three highlights pickable in Settings>FT8 as color inputs
+    assert DEFAULT_SETTINGS["hl_caller_bg"]=="#6b3410" and DEFAULT_SETTINGS["hl_caller_fg"]=="#ffe135"
+    assert "var(--hl-caller-bg" in html and "type=color" in html and "hl_owntx_bg" in html
+    assert "Math.pow" in html and "r.dfs" in html  # waterfall gamma + multi df markers
+    assert "startsWith('TX ')" in html
+    assert "partners.join(',')" in html and "qso_status.partners" in html
     e.qso=None; assert e.qso_status()["partner"]==""  # highlight clears
     assert e.work_line("000000 -10 0.1 1000 ~ CQ KD4UWU EL96")
     assert not e.work_line("000000 -10 0.1 1000 ~ CQ AC9HP EM69")  # own call
