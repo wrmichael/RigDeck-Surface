@@ -2310,6 +2310,13 @@ class WorkedList:
         call=call.upper(); band=str(band).lower()
         if mode: return (call,band,mode.upper()) in self.entries
         return (call,band) in self._cb
+    def worked_today(self,call,band,mode=None):
+        # Latest worked date (YYYYMMDD int) is today UTC, same band+mode:
+        # POTA/WWFF/SOTA activators count again each UTC day/band/mode.
+        mode="SSB" if str(mode or "").upper() in ("USB","LSB") else mode
+        if not mode: return False
+        return self.entries.get((call.upper(),str(band).lower(),mode.upper()),0)\
+            ==int(utcnow().strftime("%Y%m%d"))
     def claim(self,unit,key):
         now=time.time()
         self.claims={u:v for u,v in self.claims.items() if now-v[1]<120}
@@ -3294,6 +3301,11 @@ class Engine:
         r=self.log.query1("SELECT COUNT(*) FROM qso WHERE call=? AND band=? AND mode=?",
                           (call.upper(),band,mode.upper()))
         return bool(r and r[0]) or self.worked_list.worked(call,band,mode)
+    def worked_today(self,call,band,mode=None):
+        mode=mode or (self.radio.mode if self.radio.mode in FT_MODES else "FT8")
+        r=self.log.query1("SELECT COUNT(*) FROM qso WHERE call=? AND band=? AND mode=? AND qso_date=?",
+                          (call.upper(),band,mode.upper(),utcnow().strftime("%Y%m%d")))
+        return bool(r and r[0]) or self.worked_list.worked_today(call,band,mode)
     def cancel_queued_tx(self,reason=""):
         """Cancel any queued (not yet keyed) FT TX. Every path that
         ends a QSO/CQ -- HALT, Manual, mode/band change, timeout,
@@ -3479,12 +3491,19 @@ class Engine:
                 _cands=[]
                 for l in lines:
                     _call,_grid=parse_cq(l)
-                    if not _call or base_call(_call)==base_call(self.settings.get("call")) \
-                            or any(q.get("call")==_call for q in self._qsos) \
-                            or self.worked(_call,self.band) or self._hunt_ignored(_call):
-                        continue
                     _tag=parse_cq_tag(l)
                     if _tag and _tag not in ("POTA","WWFF","SOTA"): continue
+                    # RigDeck proper: a POTA/WWFF/SOTA activator can be
+                    # worked again each UTC day on each band and mode --
+                    # only worked TODAY (band+mode) skips them, not
+                    # worked-before (Wayne 2026-12-30). Plain CQ: any
+                    # worked-before on band+mode skips.
+                    _dupe=(self.worked_today(_call,self.band) if _tag
+                           else self.worked(_call,self.band)) if _call else False
+                    if not _call or base_call(_call)==base_call(self.settings.get("call")) \
+                            or any(q.get("call")==_call for q in self._qsos) \
+                            or _dupe or self._hunt_ignored(_call):
+                        continue
                     _m=re.match(r"\d{6}\s+([+-]?\d+)\s+[+-]?[0-9.]+\s+(\d+)\s",str(l).strip())
                     _cands.append((int(_m.group(1)) if _m else -99,_call,_grid,
                                    int(_m.group(2)) if _m else None,
@@ -5628,6 +5647,27 @@ def sim_multi_stream():
         assert e._qsos[0]["tx_parity"]==1,e._qsos
         e.qso=None; e.auto_step([line("CQ POTA K4DDD FN42",-5,900)])
         assert [q["call"] for q in e._qsos]==["K4DDD"],e._qsos
+        # POTA/SOTA daily (Wayne 2026-12-30, RigDeck workedToday):
+        # worked yesterday -> hunted again despite worked-before;
+        # worked today same band+mode -> skipped; plain CQ dupe skipped
+        _today=int(utcnow().strftime("%Y%m%d"))
+        _yday=int((utcnow()-datetime.timedelta(days=1)).strftime("%Y%m%d"))
+        e.worked_list.entries[("K4DDD",e.band.lower(),"FT8")]=_yday
+        e.worked_list.entries[("K4EEE",e.band.lower(),"FT8")]=_today
+        e.worked_list.entries[("K4FFF",e.band.lower(),"FT8")]=_yday
+        assert e.worked("K4DDD",e.band) and not e.worked_today("K4DDD",e.band)
+        assert e.worked_today("K4EEE",e.band)
+        e.qso=None; e._hunt_ignore={}
+        e.auto_step([line("CQ POTA K4DDD FN42",-5,900)])
+        assert [q["call"] for q in e._qsos]==["K4DDD"],e._qsos
+        e.qso=None; e.auto_step([line("CQ SOTA K4DDD FN42",-5,900)])
+        assert [q["call"] for q in e._qsos]==["K4DDD"],e._qsos
+        e.qso=None; e.auto_step([line("CQ POTA K4EEE FN42",-5,900)])
+        assert not e._qsos,e._qsos
+        e.qso=None; e.auto_step([line("CQ K4FFF FN42",-5,900)])
+        assert not e._qsos,e._qsos
+        for _c in ("K4DDD","K4EEE","K4FFF"):
+            e.worked_list.entries.pop((_c,e.band.lower(),"FT8"),None)
         # Pre-armed repeat (Wayne DT +0.5/+0.6): after a partner TX
         # keys, the repeat is queued at once for the next slot (wav
         # cached, keys boundary+0.5) instead of from the decode post
