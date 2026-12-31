@@ -4326,6 +4326,17 @@ UPDATE_FILES = [  # repo path -> local path relative to app dir's parent layout 
  ("image/pi/rigdeck-setclock.sh","rigdeck-setclock.sh"),
  ("image/pi/rigdeck-power.sh","rigdeck-power.sh"),
 ]
+def _update_files_in(src):
+    """UPDATE_FILES as a downloaded rigdeck_web.py lists it ([] if it cannot be read)."""
+    import ast
+    try:
+        for node in ast.parse(src.decode() if isinstance(src,bytes) else src).body:
+            if isinstance(node,ast.Assign) and any(getattr(t,"id","")=="UPDATE_FILES" for t in node.targets):
+                v=ast.literal_eval(node.value)
+                return [(str(a),str(b)) for a,b in v if "/" not in b and ".." not in b]
+    except Exception:
+        pass
+    return []
 def do_update(engine, base=None, restart=True, force=False, appdir=None):
     """Fetch from GitHub main raw (or RIGDECK_UPDATE_BASE / file dir for tests).
     Backup, validate, atomic replace; any failure leaves current files intact."""
@@ -4336,20 +4347,27 @@ def do_update(engine, base=None, restart=True, force=False, appdir=None):
     backup = os.path.join(appdir, f".backup-{stamp}")
     staged = []
     try:
-        commit = ""
+        commit = ""; full_sha = ""
         if base.startswith("http"):
             try:
                 req = urllib.request.Request("https://api.github.com/repos/wrmichael/RigDeck-Surface/commits/main",
                                              headers={"User-Agent":"RigDeck-Web"})
-                commit = json.load(urllib.request.urlopen(req, timeout=10)).get("sha","")[:12]
+                full_sha = json.load(urllib.request.urlopen(req, timeout=10)).get("sha","")
+                commit = full_sha[:12]
             except Exception: pass
         cur=(getattr(engine,"version_commit","") or read_commit() or "").strip()
         if commit and cur and not force and (commit.startswith(cur) or cur.startswith(commit)):
             msg=f"⚠ Already on latest version @ {commit} — no update needed, not restarting."
             engine.update_status=msg; engine.note(msg)
             return {"ok":True,"up_to_date":True,"message":msg,"commit":commit}
-        for repo_path, local in UPDATE_FILES:
-            url = base.rstrip("/")+"/"+repo_path
+        # Files from that exact commit: .../main/... goes through a 5-minute cache, so an update
+        # right after a push mixed old and new files under the new commit's name.
+        fbase = base.rstrip("/")
+        if full_sha and fbase.startswith("http") and fbase.endswith("/main"):
+            fbase = fbase[:-len("main")] + full_sha
+        files = list(UPDATE_FILES)
+        for repo_path, local in files:
+            url = fbase+"/"+repo_path
             if base.startswith("http"):
                 req = urllib.request.Request(url, headers={"User-Agent":"RigDeck-Web"})
                 data = urllib.request.urlopen(req, timeout=20).read()
@@ -4361,6 +4379,10 @@ def do_update(engine, base=None, restart=True, force=False, appdir=None):
             if local=="rigdeck-web.service" and b"CAP_NET_BIND_SERVICE" not in data:
                 raise ValueError("rigdeck-web.service: no CAP_NET_BIND_SERVICE")
             staged.append((local, data))
+            if local=="rigdeck_web.py":
+                # the new version's own file list: files it adds come in this same update
+                for extra in _update_files_in(data):
+                    if extra not in files: files.append(extra)
         if not force and all(os.path.exists(os.path.join(appdir,local)) and
                 open(os.path.join(appdir,local),"rb").read()==data for local,data in staged):
             msg=f"⚠ Already on latest version" + (f" @ {commit}" if commit else "") + " — files identical, no update needed, not restarting."
