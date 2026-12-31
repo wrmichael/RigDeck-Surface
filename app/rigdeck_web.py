@@ -3482,6 +3482,18 @@ class Engine:
                 or (parity is not None and int(b//period)%2!=parity):
             b+=period
         return b
+    def _queue_qso_tx(self,q,msg):
+        """Queue a partner stream's TX and count it: repeats = ACTUAL
+        TX attempts at this stage (Wayne 2026-12-30: counting decode
+        slots gave 9 calls/partner -- while TXing, decodes land only
+        on partner slots, so the every-other-slot counter ticked half
+        as fast). Deduped (already pending/inflight) queues don't
+        count; advance_qso times out at 5 without queueing a 6th."""
+        if not self.tx_enabled or not msg: return
+        if msg not in self._pending_msgs and msg not in self._inflight_msgs \
+                and q.get("stage") not in ("cq","sent_73"):
+            q["repeats"]=q.get("repeats",0)+1
+        self._tx_msg(msg,df=q.get("df"))
     def _tx_msg(self,msg,mode=None,df=None):
         """Queue one stream's message for the next TX slot. Multi-stream:
         messages queued within a short collect window are mixed into ONE
@@ -3614,7 +3626,7 @@ class Engine:
         q={"call":call or "","step":0,"rst_s":"-10","rst_r":"-12","repeats":0,"mode":_op,"started_at":time.time(),
                   "stage":"hunt" if call else "cq","got_report":False,"grid":(grid or "").upper(),
                   "band":self.band,"freq":int(self.radio.freq),"df":self._alloc_df(),
-                  "logged":False,"last_rx":"","rx_df":rx_df,"_count_next":False,
+                  "logged":False,"last_rx":"","rx_df":rx_df,
                   # Answer parity: opposite the partner's RX slot (None
                   # for our own CQ, whose parity is ours to choose)
                   "tx_parity":(tx_parity_for(rx_slot_s,_op) if call else None),
@@ -3626,7 +3638,7 @@ class Engine:
         self.note(f"TX queued {q['msg']} [df {q['df']} Hz stream "
                   f"{len(self._qsos)}/{self.max_streams()}"
                   f"{' NO RADIO' if self.radio.demo else ''} ptt={self.radio.ptt_method}]")
-        if self.tx_enabled: self._tx_msg(q["msg"],df=q["df"])
+        if self.tx_enabled: self._queue_qso_tx(q,q["msg"])
         else: self.note("TX not sent: TX disabled (Enable TX)")
         return q
     def work_line(self,line):
@@ -3650,12 +3662,11 @@ class Engine:
                            rx_slot_s=decode_slot_s(line))
         return True
     def advance_qso(self,lines=None,q=None,boundary=None):
-        # Real replies only. Repeat current msg up to 5 no-progress cycles
-        # (RigDeck maxRetries default). auto_step runs EVERY RX slot but
-        # TX/partner-reply slots alternate, so a no-reply advance counts
-        # only every other slot (_count_next toggle): counting every
-        # slot timed hunt partners out after just 2 TX (Wayne log
-        # 2026-12-30: W1AW/5MS/WA5DTR/N2BIA, 2 calls each, 0 QSOs).
+        # Real replies only. Repeat current msg up to 5 actual TX
+        # attempts (RigDeck maxRetries default; _tx_msg counts them).
+        # Counting decode slots was wrong both ways: every slot timed
+        # partners out after 2 TX, every-other-slot gave 9 calls
+        # (Wayne hunt logs 2026-12-30).
         # then timeout (Auto CQ then restarts). A QSO is logged ONLY after
         # a completed exchange on this station: partner's report received
         # (got_report) and our RR73/R-report sent, then partner's RR73/73.
@@ -3776,16 +3787,15 @@ class Engine:
                 new_stage=stage; msg=q["msg"]  # repeat: no progress
             q["last_rx"]=rest
             if new_stage==stage:
-                q["repeats"]=q.get("repeats",0)+1
-                if q["repeats"]>=5:
+                if q.get("repeats",0)>=5:
                     self.note(f"QSO timeout: no progress with {partner} "
                               f"(last RX {rest or '?'})")
                     self._ignore_hunt(partner); self._drop_qso(q); return extras
-                if self.tx_enabled and msg: self._tx_msg(msg,df=q.get("df"))
+                self._queue_qso_tx(q,msg)
                 return extras
             q["stage"]=new_stage; q["msg"]=msg
-            q["repeats"]=0; q["_count_next"]=False; q["step"]+=1
-            if self.tx_enabled: self._tx_msg(msg,df=q.get("df"))
+            q["repeats"]=0; q["step"]+=1
+            self._queue_qso_tx(q,msg)
             return extras
         if hashed_caller and not partner:
             self.note("Hashed caller <...> answering CQ (jt9 hash table "
@@ -3806,15 +3816,10 @@ class Engine:
             if self.tx_enabled and q.get("msg"):
                 self._tx_msg(q["msg"],df=q.get("df"))
             return
-        if q.get("_count_next"):
-            q["repeats"]=q.get("repeats",0)+1; q["_count_next"]=False
-        else:
-            q["_count_next"]=True  # our TX slot: partner cannot reply
-        if q["repeats"]>=5:
+        if q.get("repeats",0)>=5:
             self.note(f"QSO timeout: no real reply from {partner or 'CQ'}")
             self._ignore_hunt(partner); self._drop_qso(q); return extras
-        if self.tx_enabled and q.get("msg"):
-            self._tx_msg(q["msg"],df=q.get("df"))
+        self._queue_qso_tx(q,q.get("msg"))
     def log_qso(self,call,band,mode,freq,rst_s,rst_r,grid,name="",comment="",when=None,df=None):
         # when = QSO start (epoch or datetime): ADIF QSO_DATE/TIME_ON is
         # time ON, not the closing-73 time Log.add stamps by default.
@@ -5319,18 +5324,17 @@ def sim_two_units(seed=20261229,count=24,verbose=False,mode="FT8"):
         _r=A.log.rows()[-1]; assert _r[4]=="-11" and _r[5]=="-09",_r
         A.auto_step([])  # sent_73 clears; Auto CQ starts a fresh CQ
         assert A.qso and A.qso['stage']=='cq' and not A.qso['call'],A.qso
-        # Timeout: hunt partner never replies -> 5 partner slots (10 RX slots,
-        # TX alternates) -> clear; 2-call timeout was Wayne's hunt bug
+        # Timeout: hunt partner never replies -> exactly 5 actual TX
+        # attempts -> clear (decode-slot counting gave 2, then 9)
         fresh(A); A.set_auto("autohunt")
         A.auto_step([line("CQ F/DL2XYZ JN18",-10,1500)])
         assert A.qso and A.qso["grid"]=="JN18"
         _qs=A.qso_status()
         assert _qs["headline"]=="QSO: F/DL2XYZ JN18" and _qs["next_tx"],_qs
-        for _ in range(6):
-            if A.qso: A.auto_step([])
-        assert A.qso,"timed out after only 3 partner slots"
-        for _ in range(4):
-            if A.qso: A.auto_step([])
+        for _ in range(4): A.auto_step([])
+        assert A.qso and A.qso["repeats"]==5,A.qso
+        assert sum(1 for m in A.sent if m.startswith("F/DL2XYZ "))==5,A.sent
+        A.auto_step([])
         assert A.qso is None and A.log.count()==n0+1
         # WSJT-X UDP: heartbeat/QSO Logged/Logged ADIF, compound call+grid
         fresh(A); A.settings.update({"log_proto":"udp-wsjtx",
@@ -5463,12 +5467,15 @@ def sim_multi_stream():
         e.qso=None; e._hunt_ignore={}; e.sent.clear(); e.set_auto("autohunt")
         e.auto_step([line("CQ W1AW/5MS FN31",-5,800)])
         assert [q["call"] for q in e._qsos]==["W1AW/5MS"],e._qsos
-        # Real pipeline advances EVERY RX slot, TX alternates: partner
-        # must get 5 calls, not 2 (Wayne hunt log 2026-12-30)
+        # repeats = actual TX attempts: exactly 5 calls, then timeout
+        # + cooldown on the next no-reply advance (Wayne 2026-12-30:
+        # decode-slot counting gave 2, then 9 calls/partner)
         for _ in range(4): e.auto_step([])
-        assert e._qsos and e._qsos[0]["repeats"]==2,e._qsos
-        for _ in range(6): e.auto_step([])
+        assert e._qsos and e._qsos[0]["repeats"]==5,e._qsos
+        assert sum(1 for m,_ in e.sent if m.startswith("W1AW/5MS "))==5,e.sent
+        e.auto_step([])
         assert not e._qsos and e._hunt_ignored("W1AW/5MS"),e._hunt_ignore
+        assert sum(1 for m,_ in e.sent if m.startswith("W1AW/5MS "))==5,e.sent
         e.auto_step([line("CQ W1AW/5MS FN31",-5,800),line("CQ N0XYZ EN34",-10,900)])
         assert [q["call"] for q in e._qsos]==["N0XYZ"],e._qsos
         e._hunt_ignore["W1AW/5MS"]=0  # expired
@@ -6612,6 +6619,35 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
             _lines=jt9_decode_wav(samples_wav(_slot,_r),_m,2)
             assert _lines and parse_cq(_lines[0])==("AC9HP","EM69"),(_m,_lines)
             assert parse_ft_decode(_lines[0])["df"]==1500,(_m,_lines)
+    # Hunt vs real jt9 loopback: partner CQ wav -> jt9 decode -> hunt
+    # answers on opposite parity at held df -> our TX wav -> jt9
+    # decodes it (DT~0 at boundary+0.5); no replies = exactly 5 TX
+    # attempts then timeout+cooldown (Wayne 2026-12-30).
+    if shutil.which("jt9") and shutil.which("ft8code"):
+        def _slot_wav(msg,df):
+            _r,_s=wav_samples(ft8_wav(ft8_tones(msg,"FT8"),df,"FT8",rate=12000))
+            return samples_wav([0.0]*int(0.5*_r)+_s+[0.0]*int(2*_r),_r)
+        _cq=jt9_decode_wav(_slot_wav("CQ W7XYZ DN31",800),"FT8",2)
+        assert _cq and parse_cq(_cq[0])==("W7XYZ","DN31"),_cq
+        _real_tx=e._tx_msg; _hunt_tx=[]
+        e._tx_msg=lambda msg,mode=None,df=None: _hunt_tx.append((msg,df))
+        try:
+            e.qso=None; e._hunt_ignore={}; e.tx_enabled=True
+            e.auto="autohunt"; e.df=960
+            e.auto_step(_cq,boundary=1500000000.0)  # RX parity 0
+            assert e._qsos and e._qsos[0]["call"]=="W7XYZ",e._qsos
+            assert e._qsos[0]["tx_parity"]==1,e._qsos  # answer opposite
+            assert _hunt_tx==[("W7XYZ AC9HP EM69",960)],_hunt_tx
+            _ans=jt9_decode_wav(_slot_wav(_hunt_tx[0][0],_hunt_tx[0][1]),"FT8",2)
+            assert _ans and parse_ft_decode(_ans[0])["message"]=="W7XYZ AC9HP EM69",_ans
+            assert parse_ft_decode(_ans[0])["df"]==960,_ans
+            _dt=float(_ans[0].split()[2]); assert abs(_dt)<=0.3,_ans
+            for _ in range(4): e.auto_step([])
+            assert e._qsos[0]["repeats"]==5 and len(_hunt_tx)==5,(_hunt_tx,e._qsos)
+            e.auto_step([])
+            assert not e._qsos and e._hunt_ignored("W7XYZ") and len(_hunt_tx)==5
+        finally:
+            e._tx_msg=_real_tx; e.auto="manual"; e.qso=None
     # Mode/band preset frequencies via API
     post("/api/cmd",{"action":"band","band":"20m"})
     assert post("/api/cmd",{"action":"mode","mode":"FT2"})["state"]["freq"]==14084000
