@@ -259,7 +259,8 @@ class Board:
             "psk": {"seq": 0, "f": 1000, "afc": 1000, "q": 0, "text": ""},
             "cwdec": {"seq": 0, "clr": 0, "f": 700, "afc": 700, "wpm": 0, "q": 0, "key": False, "text": ""},
             "wl": wl,
-            "log": {"n": n_cur, "all": n_all, "behind": False, "ok": 0, "fail": 0, "unsent": 0, "last": []},
+            "log": {"n": n_cur, "all": n_all, "behind": False, "ok": 0, "fail": 0,
+                    "unsent": e.unsent_count() if hasattr(e, "unsent_count") else 0, "last": []},
             "msg": self.msg or (e.activity[-1] if e.activity else ""),
             "net": "Pi / Surface: " + " ".join(str(p) for p in (e.peers.me().get("ip"),) if p),
             "ver": "Pi " + str(getattr(self.W, "VERSION", "")) + "@" + str(e.version_commit or ""),
@@ -356,6 +357,18 @@ class Board:
             if g("confirm") != "yes":
                 return {"ok": False, "err": "Not confirmed"}
             pi_cmd("/api/log_clear_current", {})
+        elif c == "logsync":
+            if not hasattr(e, "send_unsent"):
+                return {"ok": False, "err": "Send unsent is not on this Pi version yet"}
+            if not e.unsent_count():
+                self.msg = "Nothing unsent: the logger has every contact"
+                return {"ok": True}
+            def run():
+                r = e.send_unsent()
+                self.msg = ("Send unsent: %d sent" % r["sent"]) + (", the logger did not answer, %d left" % r["left"]
+                                                                    if r["left"] else "")
+            threading.Thread(target=run, daemon=True).start()
+            self.msg = "Sending %d unsent contact(s)..." % e.unsent_count()
         elif c == "logtest":
             j = pi_cmd("/api/netlog_test", {})
             self.msg = (j or {}).get("result", "") if isinstance(j, dict) else ""

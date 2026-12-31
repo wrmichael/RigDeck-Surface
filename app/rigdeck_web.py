@@ -2173,7 +2173,7 @@ DEFAULT_SETTINGS = {
  "watchdog_min":6,"tx_level":50,"directed_cq":"","ftcw_wpm":40,"key_wpm":20,
  "aprs_freq":144390000,"aprs_comment":"RigDeck Web","lat":0,"lon":0,
  "log_host":"","log_port":2237,"log_proto":"udp-adif","decoder_cmd":"",
- "gps_port":"","kiss_port":0,"rig_name":"RigDeck Pi","wl_role":"standalone","wl_master":"","qrz_user":"","qrz_pass":"","alc_target":120,"audio_device":"","audio_in":"","audio_out":"","capture_offset_s":0,"decode_depth":2,"multi_stream":1,"hunt_cooldown_min":60,"dx_hours":0,"dx_windows":"","dx_grey":0,"dx_grey_min":30,"hl_partner_bg":"#7a5200","hl_partner_fg":"#ffe9a8","hl_caller_bg":"#6b3410","hl_caller_fg":"#ffe135","hl_owntx_bg":"#123a5a","hl_owntx_fg":"#d6efff","pskreporter":1,"last_band":"","last_freq":0,"last_mode":"","last_df":1500,
+ "gps_port":"","kiss_port":0,"rig_name":"RigDeck Pi","wl_role":"standalone","wl_master":"","qrz_user":"","qrz_pass":"","alc_target":120,"audio_device":"","audio_in":"","audio_out":"","capture_offset_s":0,"decode_depth":2,"multi_stream":1,"hunt_cooldown_min":60,"dx_hours":0,"dx_windows":"","dx_grey":0,"dx_grey_min":30,"hl_partner_bg":"#7a5200","hl_partner_fg":"#ffe9a8","hl_caller_bg":"#6b3410","hl_caller_fg":"#ffe135","hl_owntx_bg":"#123a5a","hl_owntx_fg":"#d6efff","pskreporter":1,"last_band":"","last_freq":0,"last_mode":"","last_df":1500,"last_auto":"manual","last_txen":0,
  "web_password_hash":"7b21ae9de782889c5bb23d46925f4cbe88e4cfee90601dfd9670b1d3bb2250f9",
  "macros":[["CQ","CQ {MYCALL} {GRID}"],["His call","{CALL} {MYCALL}"],["Report","{CALL} {RST} {RST}"],
            ["TU 73","TU 73 {MYCALL}"],["My call","{MYCALL}"],["AGN?","AGN? {MYCALL}"]],
@@ -2920,7 +2920,8 @@ class Engine:
     def _migrate(self):
         # Extra columns/tables only; tkinter app ignores them, schema compatible.
         cols=[r[1] for r in self.log.query("PRAGMA table_info(qso)")]
-        for c,typ in (("name","TEXT"),("archived","INTEGER DEFAULT 0"),("operator","TEXT"),("my_sig_info","TEXT")):
+        for c,typ in (("name","TEXT"),("archived","INTEGER DEFAULT 0"),("operator","TEXT"),("my_sig_info","TEXT"),
+                      ("netlog_sent","INTEGER")):   # network log: 1 sent, 0 not taken (Send unsent), NULL before this
             if c not in cols: self.log.write(f"ALTER TABLE qso ADD COLUMN {c} {typ}")
     def set_ptt(self,method,source):
         """Only way PTT changes. Logs old->new + who asked, so a revert to
@@ -2949,14 +2950,55 @@ class Engine:
                 try: os.fsync(fd)
                 finally: os.close(fd)
             except Exception: pass
+    def restore_op(self,delay=20):
+        """After a restart: back to the saved operating mode (Manual / Auto CQ / Auto hunt) and TX on/off, once
+        the radio and audio have had time to start. The TX watchdog still applies. Called by the program's start
+        only (not by Engines the selftest makes)."""
+        auto=str(self.settings.get("last_auto") or "manual"); txen=bool(int(self.settings.get("last_txen") or 0))
+        def go():
+            time.sleep(delay)
+            try:
+                if not self.tx_enabled and self.auto=="manual":    # the operator has not changed anything meanwhile
+                    if auto in ("autocq","autohunt") and txen: self.set_auto(auto)
+                    elif txen: self.tx_enabled=True
+                    if auto!="manual" or txen:
+                        self.note(f"Restored after the restart: {auto}, TX {'on' if txen else 'off'}")
+                self.last_present=time.time()
+            finally:
+                self._op_restored=True
+        threading.Thread(target=go,daemon=True).start()
+    def unsent_count(self):
+        try: return int(self.log.query1("SELECT COUNT(*) FROM qso WHERE netlog_sent=0 AND COALESCE(archived,0)=0")[0])
+        except Exception: return 0
+    def send_unsent(self):
+        """Send unsent: the contacts the network logger did not take, oldest first (one run at a time)."""
+        if not hasattr(self,"_unsent_lock"): self._unsent_lock=threading.Lock()
+        if not self._unsent_lock.acquire(blocking=False):
+            return {"sent":0,"failed":0,"left":self.unsent_count(),"busy":True}
+        try: return self._send_unsent()
+        finally: self._unsent_lock.release()
+    def _send_unsent(self):
+        rows=self.log.query("SELECT id,call,band,mode,freq_hz,rst_sent,rst_rcvd,grid FROM qso "
+                            "WHERE netlog_sent=0 AND COALESCE(archived,0)=0 ORDER BY id")
+        ok=bad=0
+        for rid,call,band,mode,fhz,rs,rr,grid in rows:
+            r=self.send_netlog(call,band,mode,fhz or 0,rs,rr,grid,rid=rid,retry=False)
+            if r.startswith("sent"): ok+=1
+            else:
+                bad+=1; break                      # the logger is still not there: stop, keep the rest
+        return {"sent":ok,"failed":bad,"left":self.unsent_count()}
     def persist_state(self,force=False):
         """Save band/freq/mode/df so a reboot returns to the same place.
         Throttled for knob tuning (poll); forced on band/mode/freq buttons."""
-        state=(self.band,int(self.radio.freq),self.radio.mode,int(self.df))
+        restored=getattr(self,"_op_restored",False)
+        state=(self.band,int(self.radio.freq),self.radio.mode,int(self.df),
+               self.auto if restored else None,int(bool(self.tx_enabled)) if restored else None)
         if state==getattr(self,"_persisted_state",None): return
         if not force and time.time()-getattr(self,"_persist_at",0)<5: return
         self.settings.update({"last_band":state[0],"last_freq":state[1],
                               "last_mode":state[2],"last_df":state[3]})
+        if restored:   # operating mode and TX on/off come back after a restart, like the board (not before restore_op)
+            self.settings.update({"last_auto":state[4],"last_txen":state[5]})
         try: self.save_settings()
         except Exception: return
         self._persisted_state=state; self._persist_at=time.time()
@@ -4158,8 +4200,11 @@ class Engine:
         self.worked_list.add_lines(
             f"{call.upper()},{band},{mode.upper()},{(when_dt or utcnow()):%Y%m%d}")
         # in the background: a logger that does not answer (TCP, 3 s) must not hold up the next TX slot
-        threading.Thread(target=self.send_netlog,args=(call,band,mode,freq,rst_s,rst_r,grid),
-                         kwargs={"df":df},daemon=True).start()
+        if getattr(self,"netlog_inline",False):     # tests that read the packets right after log_qso
+            self.send_netlog(call,band,mode,freq,rst_s,rst_r,grid,df=df,rid=rid)
+        else:
+            threading.Thread(target=self.send_netlog,args=(call,band,mode,freq,rst_s,rst_r,grid),
+                             kwargs={"df":df,"rid":rid},daemon=True).start()
         return rid
     def adif(self, archived=None, only_id=None):
         q="SELECT call,band,mode,freq_hz,rst_sent,rst_rcvd,grid,qso_date,time_on,comment,name,operator,my_sig_info FROM qso"
@@ -4187,15 +4232,22 @@ class Engine:
                          freq,fields.get("RST_SENT",""),fields.get("RST_RCVD",""),fields.get("GRIDSQUARE",""),
                          fields.get("COMMENT","imported")); n+=1
         return n
-    def send_netlog(self,call,band,mode,freq,rst_s,rst_r,grid,df=None):
+    def send_netlog(self,call,band,mode,freq,rst_s,rst_r,grid,df=None,rid=None,rec=None,retry=True):
+        """rid: the contact's row (marked sent / not sent); rec: an ADIF record to send instead (the test)."""
         proto=self.settings.get("log_proto") or "udp-adif"
         if proto=="none": return "off (file only)"
         host=self.settings.get("log_host")
         if not host: return "not configured"
         port=int(self.settings.get("log_port",2237))
-        # only the newest record (was: the whole log exported for its last line, on every contact)
-        _last=self.log.query1("SELECT MAX(id) FROM qso")
-        rec=self.adif(only_id=_last[0]).strip().splitlines()[-1] if _last and _last[0] is not None else ""
+        if rec is None:
+            if rid is None:
+                _last=self.log.query1("SELECT MAX(id) FROM qso"); rid=_last[0] if _last else None
+            # only that record (was: the whole log exported for its last line, on every contact)
+            rec=self.adif(only_id=rid).strip().splitlines()[-1] if rid is not None else ""
+        def mark(v):
+            if rid is not None:
+                try: self.log.write("UPDATE qso SET netlog_sent=? WHERE id=?",(v,int(rid)))
+                except Exception: pass
         try:
             if proto=="tcp-adif":
                 with socket.create_connection((host,port),timeout=3) as s:
@@ -4223,9 +4275,14 @@ class Engine:
                     s.sendto(rec.encode(),(host,port))
             label={"tcp-adif":"TCP ADIF","udp-adif":"UDP ADIF","udp-wsjtx":"UDP WSJT-X"}.get(proto,proto)
             self.note(f"sent {call.upper()} to {host}:{port} ({label})")
+            mark(1)
+            if retry and rid is not None and self.unsent_count():
+                self.note(f"the logger is back: sending {self.unsent_count()} unsent contact(s)")
+                self.send_unsent()
             return f"sent to {host}"
         except Exception as e:
             self.note(f"could not send {call.upper()} to {host}:{port}: {e}")
+            mark(0)
             return f"failed: {e}"
     def _kiss_server(self):
         try:
@@ -4877,7 +4934,14 @@ def make_handler(engine):
             if path=="/api/update":
                 return do_update(e, restart=bool(b.get("restart",True)), force=bool(b.get("force",False)))
             if path=="/api/netlog_test":
-                return {"ok":True,"result":e.send_netlog("T1EST",e.band,r.mode,r.freq,"-10","-12",e.settings["grid"])}
+                # a test record of its own (call T1EST, like the board's; ShackLog shows it and does not log it),
+                # not the newest real contact
+                _t=utcnow(); _f=lambda n,v: f"<{n}:{len(str(v))}>{v}"
+                _rec=" ".join([_f("CALL","T1EST"),_f("BAND",e.band),_f("MODE","SSB"),_f("FREQ",f"{r.freq/1e6:.6f}"),
+                               _f("RST_SENT","59"),_f("RST_RCVD","59"),_f("QSO_DATE",_t.strftime("%Y%m%d")),
+                               _f("TIME_ON",_t.strftime("%H%M%S")),_f("STATION_CALLSIGN",e.settings.get("call","")),
+                               _f("COMMENT","RigDeck test - delete me"),"<EOR>"])
+                return {"ok":True,"result":e.send_netlog("T1EST",e.band,"SSB",r.freq,"59","59","",rec=_rec)}
             if path=="/api/qrz":
                 call=str(b.get("call","") or "").strip().upper()
                 try:
@@ -5321,7 +5385,7 @@ function render(s){S=s;
    audio_device:[['','Auto (USB codec)']].concat([...(s.audio?.capture||[]),...(s.audio?.playback||[])].map(d=>[d.device,d.device+' '+d.name])),
    capture_offset_s:[-2,-1.5,-1,-0.5,0,0.5,1,1.5,2],decode_depth:[[1,'1 fast'],[2,'2 normal'],[3,'3 deep (slow)']],multi_stream:[[1,'1 (single)'],[2,'2 streams'],[3,'3 streams'],[4,'4 streams'],[5,'5 streams']],hunt_cooldown_min:[[0,'0 (off)'],[10,'10 min (RigDeck)'],[30,'30 min'],[60,'60 min'],[120,'120 min']],dx_hours:[[0,'Off'],[1,'On: in windows, hunt only new DXCC entities']],dx_grey:[[0,'Off'],[1,'On: around sunrise/sunset here']],dx_grey_min:[5,15,30,45,60,90,120],last_df:[500,800,1000,1298,1500,1800,2000,2400],
    last_band:[['','(from radio)']].concat(s.bands),last_mode:[['','(from radio)']].concat(s.modes)};
-  const LABEL={call:'Callsign',grid:'Grid',operator:'Operator',rig_name:'Rig name (multi)',lat:'Latitude (0=from grid)',lon:'Longitude (0=from grid)',aprs_comment:'APRS comment',aprs_freq:'APRS frequency',my_sig:'My SIG (POTA etc)',my_sig_info:'My SIG info',civ_addr:'Icom CI-V address',audio_device:'Audio device (legacy/shared)',capture_offset_s:'FT8 capture offset (s)',tx_level:'TX level %',watchdog_min:'TX watchdog (min)',alc_target:'ALC target',key_wpm:'CW key WPM',ftcw_wpm:'FT-CW WPM',directed_cq:'Directed CQ',decoder_cmd:'Decoder command (blank=jt9)',decode_depth:'FT8 decode depth (jt9)',multi_stream:'Multi-stream QSOs (like RigDeck)',hunt_cooldown_min:'Auto hunt ignore after timeout',dx_hours:'DX hours (Auto hunt)',dx_windows:'DX hours windows (UTC, e.g. Mon-Fri 22:00-02:00, Sat Sun 12:00-16:00)',dx_grey:'DX hours on the grey line',dx_grey_min:'Grey line: minutes either side',hl_partner_bg:'Partner highlight background',hl_partner_fg:'Partner highlight text',hl_caller_bg:'Calling-me highlight background (brown default)',hl_caller_fg:'Calling-me highlight text (yellow default)',hl_owntx_bg:'My TX highlight background',hl_owntx_fg:'My TX highlight text',last_band:'Band (saved/restored)',last_mode:'Mode (saved/restored)',last_freq:'Frequency Hz (saved/restored)',last_df:'TX df Hz (saved/restored)',log_host:'Network log host',log_port:'Network log port',log_proto:'Network log protocol',qrz_user:'QRZ user',qrz_pass:'QRZ password (blank=keep saved)',kiss_port:'KISS TNC TCP port',gps_port:'GPS serial port',web_password:'Web password (blank=keep; rigdeck=login off)'};
+  const LABEL={call:'Callsign',grid:'Grid',operator:'Operator',rig_name:'Rig name (multi)',lat:'Latitude (0=from grid)',lon:'Longitude (0=from grid)',aprs_comment:'APRS comment',aprs_freq:'APRS frequency',my_sig:'My SIG (POTA etc)',my_sig_info:'My SIG info',civ_addr:'Icom CI-V address',audio_device:'Audio device (legacy/shared)',capture_offset_s:'FT8 capture offset (s)',tx_level:'TX level %',watchdog_min:'TX watchdog (min)',alc_target:'ALC target',key_wpm:'CW key WPM',ftcw_wpm:'FT-CW WPM',directed_cq:'Directed CQ',decoder_cmd:'Decoder command (blank=jt9)',decode_depth:'FT8 decode depth (jt9)',multi_stream:'Multi-stream QSOs (like RigDeck)',hunt_cooldown_min:'Auto hunt ignore after timeout',dx_hours:'DX hours (Auto hunt)',dx_windows:'DX hours windows (UTC, e.g. Mon-Fri 22:00-02:00, Sat Sun 12:00-16:00)',dx_grey:'DX hours on the grey line',dx_grey_min:'Grey line: minutes either side',hl_partner_bg:'Partner highlight background',hl_partner_fg:'Partner highlight text',hl_caller_bg:'Calling-me highlight background (brown default)',hl_caller_fg:'Calling-me highlight text (yellow default)',hl_owntx_bg:'My TX highlight background',hl_owntx_fg:'My TX highlight text',last_band:'Band (saved/restored)',last_mode:'Mode (saved/restored)',last_freq:'Frequency Hz (saved/restored)',last_df:'TX df Hz (saved/restored)',last_auto:'Operating mode (saved/restored)',last_txen:'TX on (saved/restored, 1/0)',log_host:'Network log host',log_port:'Network log port',log_proto:'Network log protocol',qrz_user:'QRZ user',qrz_pass:'QRZ password (blank=keep saved)',kiss_port:'KISS TNC TCP port',gps_port:'GPS serial port',web_password:'Web password (blank=keep; rigdeck=login off)'};
   const optHtml=(k,cur)=>{let opts=SETOPTS[k].map(o=>Array.isArray(o)?o:[o,o]);
    if(!opts.some(o=>String(o[0])==String(cur)))opts.push([cur,cur+' (current)']);
    return `<select id=set_${k}>`+opts.map(o=>`<option value="${o[0]}"${String(o[0])==String(cur)?' selected':''}>${o[1]}</option>`).join('')+'</select>'};
@@ -5329,7 +5393,7 @@ function render(s){S=s;
      `<input id=set_${k} ${k.startsWith('hl_')?'type=color':k=='qrz_pass'||k=='web_password'?'type=password placeholder="(saved; blank=keep)"':''} value="${(k=='qrz_pass'||k=='web_password')?'':(s.settings[k]??'').toString().replace(/"/g,'&quot;')}">`}</label>`;
   const GROUPS={general:['call','grid','operator','lat','lon','aprs_comment','aprs_freq','my_sig','my_sig_info'],
    audio:['audio_device','capture_offset_s'],tx:['tx_level','watchdog_min','alc_target','key_wpm','ftcw_wpm'],
-   ft8:['multi_stream','hunt_cooldown_min','dx_hours','dx_windows','dx_grey','dx_grey_min','directed_cq','decoder_cmd','decode_depth','hl_partner_bg','hl_partner_fg','hl_caller_bg','hl_caller_fg','hl_owntx_bg','hl_owntx_fg','last_band','last_mode','last_freq','last_df'],
+   ft8:['multi_stream','hunt_cooldown_min','dx_hours','dx_windows','dx_grey','dx_grey_min','directed_cq','decoder_cmd','decode_depth','hl_partner_bg','hl_partner_fg','hl_caller_bg','hl_caller_fg','hl_owntx_bg','hl_owntx_fg','last_band','last_mode','last_freq','last_df','last_auto','last_txen'],
    logbook:['log_host','log_port','log_proto','qrz_user','qrz_pass'],
    network:['rig_name','kiss_port','gps_port','web_password']};
   $('setform').innerHTML=Object.entries(GROUPS).map(([g,ks])=>
@@ -5716,9 +5780,10 @@ def sim_two_units(seed=20261229,count=24,verbose=False,mode="FT8"):
             def socket(*a,**k): return _FakeSock()
         _real_socket=globals()["socket"]; globals()["socket"]=_FakeSocketMod
         try:
+            A.netlog_inline=True
             A.log_qso("PJ4/K1ABC","20m","FT8",14074000,"-07","-12","FK52",df=830)
         finally:
-            globals()["socket"]=_real_socket
+            globals()["socket"]=_real_socket; A.netlog_inline=False
         assert [struct.unpack(">I",d[8:12])[0] for d,_ in _pkts]==[0,5,12],_pkts
         assert all(d[:4]==struct.pack(">I",0xADBCCBDA) for d,_ in _pkts)
         _joined=b"".join(d for d,_ in _pkts)
@@ -7229,6 +7294,7 @@ if __name__=="__main__":
     class Args: pass
     ea=Args(); ea.__dict__.update(a.__dict__); ea.port=a.port_serial
     engine=Engine(ea)
+    engine.restore_op()
     print(engine.startup_line, flush=True)  # journal: which build started
     bound=bind_servers(engine,a.bind,web_ports(a.port,a.fallback_port))
     engine.bound_ports=[port for port,srv,err in bound if srv]

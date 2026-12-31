@@ -45,6 +45,11 @@ start; more than one Claude session works on this repo.
 - pyflakes (ignoring unused names): clean after that.
 - Selftest under WSL: the capture-stream block needs `jt9` on PATH; the real-TX timing block (~6984,
   `_inflight_msgs`) and a later dupe check fail on WSL with the untouched code too. Not looked into further.
-- Open, not changed: a contact the logger does not take is not kept as unsent (no Send unsent like the board);
-  "Send test to logger" re-sends the newest real contact under its own call, not a T1EST record; after an
-  update/restart the Pi comes back in Manual with TX off.
+- Fixed after that (same day, Wayne: "you can fix it"): qso.netlog_sent (1 sent / 0 not taken / NULL older);
+  Send unsent (Engine.send_unsent, board page c=logsync, state log.unsent); after a successful send the unsent
+  ones follow by themselves; "Send test to logger" sends its own T1EST record (ShackLog 0.5.2 shows it, does not
+  log it); settings last_auto / last_txen: Engine.restore_op (called from the program start only, 20 s after
+  start, only if nothing was changed meanwhile) brings back the operating mode and TX on; the TX watchdog still
+  applies. Tests that read netlog packets right after log_qso set engine.netlog_inline=True.
+- Selftest on WSL passes end to end with a stand-in jt9 on PATH and two blocks skipped (real-TX timing ~6984 and
+  the dupe check that depends on it).
