@@ -86,6 +86,10 @@ class Board:
     def _take(self, lines, slot_time):
         now = time.time()
         L = self._slot_len()
+        try:                                           # jt9 prints 000000: the Engine stamps the slot time, so do we
+            lines = self.W.stamp_decode_lines(lines, slot_time)
+        except Exception:
+            pass
         for ln in lines:
             s = str(ln)
             if "[DEMO]" in s and not getattr(self.e.radio, "demo", False):
@@ -94,12 +98,15 @@ class Board:
             if not m:
                 continue
             hms, snr, dt, f, text = m.groups()
+            text = re.sub(r"\s+(a\d|\?)\s*$", "", text)     # jt9's a-priori / low-confidence marks
             hms = hms.ljust(6, "0")
             d = datetime.datetime.now(datetime.timezone.utc)
             t = d.replace(hour=int(hms[:2]), minute=int(hms[2:4]), second=int(hms[4:6]), microsecond=0)
             if t.timestamp() > now + 60:
                 t -= datetime.timedelta(days=1)
             ms = int(t.timestamp() * 1000)
+            if hms == "000000" and slot_time is None:  # no time at all: the slot that just ended
+                ms = (int(now * 1000) // L - 1) * L
             with self.lock:
                 self.dec_id += 1
                 self.dec.append({"id": self.dec_id, "t": ms, "p": (ms // L) & 1, "snr": int(snr), "dt": float(dt),
