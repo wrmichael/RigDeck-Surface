@@ -369,7 +369,7 @@ class Board:
                     "unsent": e.unsent_count() if hasattr(e, "unsent_count") else 0, "last": []},
             "msg": self.msg or (e.activity[-1] if e.activity else ""),
             "net": "Pi / Surface: " + " ".join(str(p) for p in (e.peers.me().get("ip"),) if p),
-            "ver": "Pi " + str(getattr(self.W, "VERSION", "")) + "@" + str(e.version_commit or ""),
+            "ver": self.W.version_text(e.version_commit or ""),
             "site": "", "k0dog": False, "conlog": False, "betan": False,
         }
         if r.mode in ("APRS", "PKT"):

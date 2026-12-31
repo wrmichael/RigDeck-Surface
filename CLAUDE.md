@@ -5,6 +5,14 @@ Owner: Wayne Michael, AC9HP. Pi / Surface version of RigDeck (Python, `app/rigde
 `git -c user.name="Wayne Michael" -c user.email="wrmichael@users.noreply.github.com" commit`. Pull before you
 start; more than one Claude session works on this repo.
 
+## Version (Wayne, 2026-12-31: "pick one way to do version and make it so")
+- One number, `VERSION` in `app/rigdeck_web.py` (and the same in `app/rigdeck_surface.py`), MAJOR.MINOR.PATCH,
+  started at 1.1.0. **Raise PATCH with every change pushed** (MINOR for a big feature), in the same commit, and
+  put the number in the commit message.
+- Shown everywhere through `version_text(commit)`: `Pi 1.1.0 (02ab59c)`, the short commit the Update button
+  installed (/api/health, the multi page, peers, the board page, /api/state, the classic header). PSK Reporter
+  gets `RigDeck Pi 1.1.0` without the commit.
+
 ## Board page (2026-12-31, commit 6ea236f, PC session)
 - Wayne chose "Same page": `/` now serves the RigDeck board firmware's own web page, `app/board.html` (a copy of
   the RigDeck repo's `main/web/index.html`). The earlier page is at `/classic`; `"web_page": "classic"` in

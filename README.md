@@ -301,7 +301,7 @@ checked 2026-12-28; tkinter/VNC GUI aligned too, shared DB + settings):
   dropdowns with the current value selected.
 - **PSK Reporter spotting** (default on, Settings>FT8 checkbox): FT8/FT4/FT2 decodes
   uploaded as IPFIX UDP datagrams to report.pskreporter.info:4739, receiver =
-  Settings call/grid, software `RigDeck-Pi`. First datagram ~20s after first
+  Settings call/grid, software `RigDeck Pi <version>`. First datagram ~20s after first
   spots, then every ~5 min (or when full); each callsign at most once/5 min.
   Upload status in Logs/Diag diagnostics and Settings.
 - **Decode timing**: capture starts 2s before slot boundary and trims lead-in

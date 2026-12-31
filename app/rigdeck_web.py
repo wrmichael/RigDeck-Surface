@@ -79,7 +79,11 @@ except Exception:  # standalone fallback (same schema/conventions)
         return row
     def audio_row(width=96, seconds=0.25): return None
 
-VERSION = "web-1.0.0"
+VERSION = "1.1.0"   # Pi version: raise it with every change pushed (see CLAUDE.md)
+def version_text(commit=""):
+    """The one way the Pi's version is shown everywhere (pages, peers, logs):
+    "Pi 1.1.0 (02ab59c)", the commit the Update button installed."""
+    return f"Pi {VERSION}" + (f" ({commit[:7]})" if commit else "")
 def read_commit(paths=None):
     """Commit recorded by the Update button (.rigdeck-commit beside the
     app, or ~/.rigdeck-commit); '' if never updated that way."""
@@ -2250,7 +2254,7 @@ class Peers:
         self.e=engine; self.list={}; self.lock=threading.Lock()
     def me(self):
         return {"ip":local_ip(),"name":unique_rig_name(self.e.settings.get("rig_name","RigDeck Pi")),
-                "call":self.e.settings.get("call",""),"ver":VERSION+("@"+self.e.version_commit[:7] if self.e.version_commit else "")}
+                "call":self.e.settings.get("call",""),"ver":version_text(self.e.version_commit)}
     def heard(self,peer,src_ip):
         if not peer or peer["ip"]!=src_ip or peer["ip"]==local_ip(): return False
         with self.lock:
@@ -2633,7 +2637,7 @@ class PskReporter:
     def enabled(self):
         return str(self.e.settings.get("pskreporter",1)).strip().lower() \
             not in ("0","false","off","no","")
-    def software(self): return f"RigDeck-Pi {VERSION}"
+    def software(self): return f"RigDeck Pi {VERSION}"
     def status(self):
         with self.lock:
             return {"enabled":self.enabled(),"queued":len(self.queue),
@@ -2942,7 +2946,7 @@ class Engine:
         why=[]
         if self.radio.demo: why.append(self.radio.status)
         if self.radio.mode_warning: why.append(self.radio.mode_warning)
-        return {"ver":VERSION,"upd":"","name":unique_rig_name(self.settings.get("rig_name","RigDeck Pi")),
+        return {"ver":version_text(self.version_commit),"upd":"","name":unique_rig_name(self.settings.get("rig_name","RigDeck Pi")),
           "call":self.settings.get("call",""),"ok":not why,"why":", ".join(why),
           "ser":not self.radio.demo,"civ":not self.radio.demo,"aud":not self.radio.demo,
           "clk":bool(time_sync_status()["synced"]),"wd":False,"txon":bool(self.radio.tx),"txen":bool(self.tx_enabled),
@@ -4422,7 +4426,7 @@ class Engine:
         except Exception as e:
             self.note(f"log count failed: {e!r}"); return -1
     def state(self):
-        return {"version":VERSION,"commit":self.version_commit,"freq":self.radio.freq,
+        return {"version":version_text(self.version_commit),"commit":self.version_commit,"freq":self.radio.freq,
           "freq_mhz":f"{self.radio.freq/1e6:.6f}","band":self.band,"mode":self.radio.mode,
           "utc":utcnow().strftime("%H:%M:%S"),"demo":False,"no_radio":self.radio.demo,"radio":self.radio.name,
           "radio_status":self.radio.status,"port":self.radio.port,"tx":self.radio.tx,
@@ -5410,7 +5414,7 @@ function render(s){S=s;
    $('list').scrollTop=0}}
  let jr=document.getElementById('jttyrx');
  if(jr)jr.textContent=(s.jtty_rx||[]).join('\n');
- $('hdr').textContent=(s.dx_hours&&s.dx_hours.window?('DX'+(s.dx_hours.ready?'':' (no cty.dat)')+'  '):'')+`${s.freq_mhz} MHz  ${s.band}  ${s.mode}   ${s.utc} UTC   ${s.no_radio?'NO RADIO — '+s.radio_status:s.radio_status}   Log: ${s.log_count}   ${s.version}${s.commit?' @'+s.commit:''}`+
+ $('hdr').textContent=(s.dx_hours&&s.dx_hours.window?('DX'+(s.dx_hours.ready?'':' (no cty.dat)')+'  '):'')+`${s.freq_mhz} MHz  ${s.band}  ${s.mode}   ${s.utc} UTC   ${s.no_radio?'NO RADIO — '+s.radio_status:s.radio_status}   Log: ${s.log_count}   ${s.version}`+
   (s.radio_mode_warning?'   '+s.radio_mode_warning:'')+
   (s.time_sync&&!s.time_sync.synced?'   ⚠ CLOCK NOT NTP-SYNCED':'')+
   (s.time_sync&&s.time_sync.offset_s!=null?'   NTP offset '+s.time_sync.offset_s.toFixed(3)+'s':'');
