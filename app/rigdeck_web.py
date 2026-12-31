@@ -6681,6 +6681,21 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
             assert e._qsos[0]["repeats"]==5 and len(_hunt_tx)==5,(_hunt_tx,e._qsos)
             e.auto_step([])
             assert not e._qsos and e._hunt_ignored("W7XYZ") and len(_hunt_tx)==5
+            # Full hunt QSO, every stage jt9-decoded both ways (Wayne
+            # 2026-12-30: show sent AND received): CQ -> grid ->
+            # report -> R-report -> RR73 -> 73, logged once.
+            e._hunt_ignore={}; _hunt_tx.clear(); _log0=e.log.count()
+            e.auto_step(_cq,boundary=1500000000.0)
+            assert _hunt_tx==[("W7XYZ AC9HP EM69",960)],_hunt_tx
+            for _rx,_txpfx in (("AC9HP W7XYZ -12","W7XYZ AC9HP R"),
+                               ("AC9HP W7XYZ RR73","W7XYZ AC9HP 73")):
+                _rl=jt9_decode_wav(_slot_wav(_rx,800),"FT8",2)
+                assert _rl and parse_ft_decode(_rl[0])["message"]==_rx,_rl
+                e.auto_step(_rl,boundary=1500000030.0)
+                assert _hunt_tx[-1][0].startswith(_txpfx),_hunt_tx
+                _tl=jt9_decode_wav(_slot_wav(_hunt_tx[-1][0],960),"FT8",2)
+                assert _tl and parse_ft_decode(_tl[0])["message"]==_hunt_tx[-1][0],_tl
+            assert e.log.count()==_log0+1,(e.log.count(),_log0)
         finally:
             e._tx_msg=_real_tx; e.auto="manual"; e.qso=None
     # Mode/band preset frequencies via API
