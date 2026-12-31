@@ -2783,7 +2783,14 @@ class Engine:
         """Force+verify USB (Kenwood MD2) for digital modes; warn loudly.
         Called on connect, band/mode change, and before every TX."""
         r=self.radio; before=r.mode_warning
-        ok=r.ensure_usb(reason,mode=mode or (self.qso or {}).get("mode"))
+        _m=mode or (self.qso or {}).get("mode")
+        if reason=="before TX" and getattr(self,"_usb_ok",None)==_m \
+                and time.time()-getattr(self,"_usb_ok_at",0)<30:
+            return True  # verified USB seconds ago; MD2+readback here
+            # pushed first hunt call late into the answer slot
+        ok=r.ensure_usb(reason,mode=_m)
+        if ok and reason=="before TX":
+            self._usb_ok=_m; self._usb_ok_at=time.time()
         if r.mode_warning and r.mode_warning!=before:
             self.note(r.mode_warning)
         elif ok and before and not r.mode_warning:
@@ -3299,7 +3306,7 @@ class Engine:
     def tx_audio(self,wav,label,slot_align=False,reserved=None,mode=None,_gen=None,_prescaled=False,parity=None):
         """Key PTT (VOX=audio trips SignaLink), play on USB codec at tx_level,
         log send-side diagnostics to Logs/Diag; sent message line to Operate. Returns ok."""
-        self.resolve_audio()
+        if not self.audio_out: self.resolve_audio()
         level=self.settings.get("tx_level",50)
         diag=(f"TX {label} ptt={self.radio.ptt_method} audio_out={self.audio_out or 'NONE'} "
               f"({self.audio_out_label}) tx_level={level}% df={self.df}Hz "
@@ -3330,10 +3337,18 @@ class Engine:
             self._reserve_tx_slot(target)
             # Nominal start boundary+0.5s FT8/FT4, +0.25s FT2 (jt9 DT=0
             # there; loopback-verified for all three).
-            wait=(target+(0.25 if op_mode=="FT2" else 0.5))-time.time()
-            if wait>0.05:
+            # Key early by the aplay/ALSA/VOX startup lead so the RF
+            # envelope starts at boundary+0.5 (DT 0 at the far end,
+            # Wayne 2026-12-30: YY5VAL decoded us DT +0.5/+0.6).
+            nominal=0.25 if op_mode=="FT2" else 0.5
+            lead=0.06 if op_mode=="FT2" else 0.12
+            if self.radio.ptt_method!="vox": lead+=0.2  # CAT PTT settle below
+            wait=(target+nominal-lead)-time.time()
+            if wait>0.02:
                 self.note(f"TX waiting {wait:.1f}s for next {op_mode} slot {int(target)%86400}")
                 time.sleep(wait)
+            self.note(f"TX start {time.time()-target:+.2f}s vs slot boundary "
+                      f"(target +{nominal:.2f}s, DT {time.time()-target-nominal:+.2f})")
             if _gen is not None and _gen!=self._tx_gen:
                 self.note(f"TX superseded before slot {int(target)%86400}: {label} not sent")
                 return False
@@ -3579,7 +3594,7 @@ class Engine:
                 # collect other streams this slot; shorten when the
                 # answer slot is already starting (late jt9 post) --
                 # streams queue synchronously, 0.1s still catches them
-                time.sleep(0.45 if reserved>time.time()+1 else 0.1)
+                time.sleep(0.45 if reserved>time.time()+1 else 0.03)
                 if gen!=self._tx_gen:
                     self.note("TX superseded while collecting streams")
                     return
@@ -3588,16 +3603,8 @@ class Engine:
                 self._inflight_msgs={m for m,_ in items}
                 level=self.settings.get("tx_level",50)
                 def _enc(item):
-                    m,(md,mdf)=item; key=(m,mdf,md)
-                    wav=self._tx_wav_cache.get(key)
-                    if wav is None:
-                        wav=ft8_wav(ft8_tones(m,md),mdf,md)
-                        expect=ft_tx_seconds(md)
-                        if abs(wav_seconds(wav)-expect)>0.2:
-                            raise RuntimeError(f"{md} wav {wav_seconds(wav):.1f}s != {expect}s — TX aborted")
-                        if len(self._tx_wav_cache)>=16: self._tx_wav_cache.clear()
-                        self._tx_wav_cache[key]=wav
-                    return wav
+                    m,(md,mdf)=item
+                    return self._encode_tx_wav(m,mdf,md)
                 if len(items)>1:
                     # parallel: 5x 48k GFSK serial would miss the slot
                     from concurrent.futures import ThreadPoolExecutor
@@ -3624,26 +3631,80 @@ class Engine:
                                   mode=op_mode,_gen=gen,_prescaled=True,parity=_parity)
                 finally:
                     self._inflight_msgs.difference_update(m for m,_ in items)
-                    if self._pending_tx_slot==reserved:
+                    if self._pending_tx_slot==reserved and self._pending_gen==gen:
                         self._pending_tx_slot=None
                 if ok: self._maybe_requeue_cq([m for m,_ in items])
             except Exception as e:
                 self.note(f"TX encode FAILED: {e}"); self.last_tx=f"TX encode FAILED: {e}"
                 try: self._inflight_msgs.difference_update(m for m,_ in items)
                 except Exception: self._inflight_msgs=set()
-                if self._pending_tx_slot==reserved: self._pending_tx_slot=None
+                if self._pending_tx_slot==reserved and self._pending_gen==gen:
+                    self._pending_tx_slot=None
         threading.Thread(target=tx,daemon=True).start()
+    def _encode_tx_wav(self,msg,df,mode):
+        """Encode+cache one stream wav (ft8code subprocess + GFSK)."""
+        key=(msg,int(df),mode)
+        wav=self._tx_wav_cache.get(key)
+        if wav is None:
+            wav=ft8_wav(ft8_tones(msg,mode),int(df),mode)
+            expect=ft_tx_seconds(mode)
+            if abs(wav_seconds(wav)-expect)>0.2:
+                raise RuntimeError(f"{mode} wav {wav_seconds(wav):.1f}s != {expect}s — TX aborted")
+            if len(self._tx_wav_cache)>=24: self._tx_wav_cache.clear()
+            self._tx_wav_cache[key]=wav
+        return wav
+    def _precompute_next_tx(self,q):
+        """Encode likely next-stage messages while waiting for the
+        partner slot, so a progress reply (decode posts ~1s into
+        the answer slot) keys immediately instead of spending the
+        late-start window in ft8code+GFSK+scale (DT +0.5)."""
+        me=self.settings.get("call",""); partner=q.get("call")
+        if not partner: return
+        mode=q.get("mode") or "FT8"; df=int(q.get("df") or self.df)
+        cands=[]
+        if q.get("stage")=="hunt" and q.get("rst_s"):
+            cands=[f"{partner} {me} R{q['rst_s']}",f"{partner} {me} RR73"]
+        elif q.get("stage")=="sent_report":
+            cands=[f"{partner} {me} RR73"]
+        elif q.get("stage") in ("sent_rreport","sent_rr73"):
+            cands=[f"{partner} {me} 73"]
+        level=self.settings.get("tx_level",50)
+        def run():
+            for m in cands:
+                try:
+                    wav=self._encode_tx_wav(m,df,mode)
+                    _k=(((m,df),),level)
+                    if _k not in self._tx_wav_cache:
+                        if len(self._tx_wav_cache)>=24: self._tx_wav_cache.clear()
+                        self._tx_wav_cache[_k]=scale_wav(mix_wavs([wav]),level)
+                except Exception:
+                    pass  # precompute only; real TX path reports errors
+        if cands: threading.Thread(target=run,daemon=True).start()
     def _maybe_requeue_cq(self,sent_msgs):
-        """After a CQ actually keys, queue the next CQ for the next
-        alternate slot at once. Decode advance alone queues too late
-        (RX decode lands ~0.3s before the TX boundary, after encode
-        lead time), so cadence depended on decode posting jitter."""
-        if self.auto!="autocq" or not self.tx_enabled: return
+        """After a TX actually keys, pre-arm the next one for the next
+        alternate slot at once: next CQ, and each partner stream's
+        repeat. Queueing repeats from decode advance alone starts
+        every hunt TX late -- jt9 posts ~1s INTO the answer slot,
+        then collect+encode+CAT+aplay put RF at boundary+1.0..1.1
+        (far-end DT +0.5/+0.6, Wayne YY5VAL 2026-12-30; some
+        partners' decoders drop DT that late, and it eats the
+        pileup race). Pre-armed: wav encode is cached, tx_audio
+        waits and keys at boundary+0.5. A partner reply in the
+        intervening RX slot supersedes the pre-armed repeat with
+        the next-stage message (same slot, generation bump).
+        Pre-arm counts as the repeat attempt it will be; advance
+        dedupes against it and only times out once it has fired."""
+        if not self.tx_enabled: return
         if self._pending_msgs or self._inflight_msgs: return
         if self._pending_tx_slot and self._pending_tx_slot>time.time(): return
-        cq=next((q for q in self._qsos if not q.get("call")),None)
-        if cq and cq.get("msg") in sent_msgs:
-            self._tx_msg(cq["msg"],df=cq.get("df"))
+        for q in list(self._qsos):
+            if q.get("msg") not in sent_msgs: continue
+            if not q.get("call"):
+                if self.auto=="autocq":
+                    self._tx_msg(q["msg"],df=q.get("df"))
+            elif q.get("stage")!="sent_73" and q.get("repeats",0)<5:
+                self._queue_qso_tx(q,q["msg"])
+                self._precompute_next_tx(q)
     def start_qso(self,call,grid="",snr=None,rx_df=None,rx_slot_s=None):
         # One stream. Logging requires got_report + closing RR73/73 (see
         # advance_qso): heard-only never logs. Band/freq/mode/df snapshot.
@@ -3822,6 +3883,9 @@ class Engine:
                 new_stage=stage; msg=q["msg"]  # repeat: no progress
             q["last_rx"]=rest
             if new_stage==stage:
+                if q.get("msg") in self._pending_msgs \
+                        or q.get("msg") in self._inflight_msgs:
+                    return extras  # pre-armed repeat not fired yet
                 if q.get("repeats",0)>=5:
                     self.note(f"QSO timeout: no progress with {partner} "
                               f"(last RX {rest or '?'})")
@@ -3851,6 +3915,9 @@ class Engine:
             if self.tx_enabled and q.get("msg"):
                 self._tx_msg(q["msg"],df=q.get("df"))
             return
+        if q.get("msg") in self._pending_msgs \
+                or q.get("msg") in self._inflight_msgs:
+            return extras  # pre-armed repeat queued for next slot, on time
         if q.get("repeats",0)>=5:
             self.note(f"QSO timeout: no real reply from {partner or 'CQ'}")
             self._ignore_hunt(partner); self._drop_qso(q); return extras
@@ -5527,6 +5594,27 @@ def sim_multi_stream():
         assert e._qsos[0]["tx_parity"]==1,e._qsos
         e.qso=None; e.auto_step([line("CQ POTA K4DDD FN42",-5,900)])
         assert [q["call"] for q in e._qsos]==["K4DDD"],e._qsos
+        # Pre-armed repeat (Wayne DT +0.5/+0.6): after a partner TX
+        # keys, the repeat is queued at once for the next slot (wav
+        # cached, keys boundary+0.5) instead of from the decode post
+        # ~1s into the answer slot. Counts as that attempt; advance
+        # must not timeout while it is still queued; cap is 5 total.
+        e.qso=None; e._hunt_ignore={}; e.sent.clear(); e.set_auto("autohunt")
+        e.auto_step([line("CQ K6FFF FN42",-5,900)])
+        _q=e._qsos[0]; assert _q["repeats"]==1,e._qsos
+        e._maybe_requeue_cq([_q["msg"]])
+        assert _q["repeats"]==2 and len(e.sent)==2,(e.sent,_q)
+        e._inflight_msgs={_q["msg"]}
+        for _ in range(3): e.auto_step([])  # decode posts, pre-arm pending
+        assert e._qsos and _q["repeats"]==2,(e._qsos,e.sent)
+        e._inflight_msgs=set()
+        e._maybe_requeue_cq([_q["msg"]]); e._maybe_requeue_cq([_q["msg"]])
+        e._maybe_requeue_cq([_q["msg"]])
+        assert _q["repeats"]==5 and len(e.sent)==5,(e.sent,_q)
+        e._maybe_requeue_cq([_q["msg"]])  # no 6th call pre-armed
+        assert _q["repeats"]==5 and len(e.sent)==5,(e.sent,_q)
+        e.auto_step([])  # fired + no reply -> timeout + cooldown
+        assert not e._qsos and e._hunt_ignored("K6FFF"),e._hunt_ignore
         assert parse_cq_tag(line("CQ DX W3CCC FN42"))=="DX"
         assert parse_cq_tag(line("CQ W2BBB FN42"))==""
         # Raw jt9 lines print 000000: boundary, not the line stamp,
