@@ -185,6 +185,15 @@ On the Pi image it runs as `rigdeck-web.service`: **http://rigdeck.local/** (por
 (VNC GUI on :5900 stays). Run anywhere: `python3 app/rigdeck_web.py --demo`
 then http://127.0.0.1/ (or :8080 fallback) . Selftest: `python3 app/rigdeck_web.py --selftest`.
 
+**The page at `/` is the RigDeck board's own web page** (`app/board.html`, a copy of the firmware's
+`main/web/index.html`), answered by `app/rigdeck_board.py` in the board's format (`/api/state?since=`,
+`/api/spec?b=1`, `POST /api/cmd` with `c=`). Working there: Operate (decodes, waterfall, click to work, CQ,
+Manual / Auto CQ / Auto answer, Enable / Halt TX, Tune, TX Hz, bands, FT8 / FT4 / FT-CW, dial), the Log tab
+(list, search, delete), Log QSO, and Settings (call, grid, unit name, network log, QRZ, TX level, watchdog,
+worked-before list, DX hours; the rest is kept but not used). Board features the Pi does not have yet say so in
+the page's banner. The earlier page is at **`/classic`** (`"web_page": "classic"` in `~/.rigdeck-web.json` puts it back at `/`).
+To refresh the board page, copy `main/web/index.html` from the RigDeck repo over `app/board.html`.
+
 Compatibility with RigDeck / RigDeck-Surface:
 - Same SQLite log file as the tkinter GUI (`/home/pi/rigdeck-log.db` on Pi),
   same `qso` schema (web adds nullable columns the GUI ignores) — logs are

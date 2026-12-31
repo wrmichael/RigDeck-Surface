@@ -1,0 +1,387 @@
+"""The RigDeck board's own web page on RigDeck Web (Pi / Surface).
+
+board.html is a copy of the board firmware's main/web/index.html (RigDeck repo). This module answers it in the
+board's format: /api/state?since=..., /api/spec?b=1 and POST /api/cmd with c=<command>, by reading and driving
+the same Engine the classic page (/classic) uses. Commands the Pi does not have yet answer
+{"ok": false, "err": "... not on the Pi version yet"}, which the page shows in its banner.
+"""
+import collections
+import datetime
+import json
+import os
+import re
+import threading
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PAGE_FILE = os.path.join(HERE, "board.html")
+
+# board mode name <-> Pi mode name (the board's "CW" button is FT-CW)
+MODE_TO_PI = {"CW": "FT-CW"}
+MODE_FROM_PI = {"FT-CW": "CW"}
+# radio's own mode -> the board's CI-V mode number (radio.rmode)
+RMODE = {"LSB": 0, "USB": 1, "AM": 2, "CW": 3, "RTTY": 4, "FM": 5, "CW-R": 7, "RTTY-R": 8}
+LOG_PROTO = ["none", "tcp-adif", "udp-adif", "udp-wsjtx"]          # board logProto 0..3
+OP = {"manual": 0, "autocq": 1, "autohunt": 2}
+
+# board setting -> Pi setting (kind: str, int, proto)
+CFG_MAP = {"call": ("call", str), "grid": ("grid", str), "rigName": ("rig_name", str), "op": ("operator", str),
+           "mySig": ("my_sig", str), "mySigInfo": ("my_sig_info", str), "logHost": ("log_host", str),
+           "logPort": ("log_port", int), "logProto": ("log_proto", "proto"), "qrzUser": ("qrz_user", str),
+           "qrzPass": ("qrz_pass", str), "txLevel": ("tx_level", int), "watchdogMin": ("watchdog_min", int),
+           "wlMaster": ("wl_master", str), "cwWpm": ("ftcw_wpm", int), "keyWpm": ("key_wpm", int),
+           "aprsFreq": ("aprs_freq", int), "aprsComment": ("aprs_comment", str), "kissPort": ("kiss_port", int),
+           "dxOn": ("dx_hours", int), "dxWin": ("dx_windows", str), "dxGrey": ("dx_grey", int),
+           "dxGreyMin": ("dx_grey_min", int), "ftMultiN": ("multi_stream", int)}
+SECRET = {"qrzPass"}
+
+# What a board shows for settings the Pi does not use (kept in settings["board_cfg"] when changed).
+DEFAULT_CFG = {
+    "macro1": "CQ|CQ CQ DE {MYCALL} {MYCALL} K", "macro2": "His call|{CALL}", "macro3": "Report|{CALL} UR {RST} {RST} BK",
+    "macro4": "TU 73|TU 73 DE {MYCALL} E E", "macro5": "My call|{MYCALL}", "macro6": "AGN?|AGN?", "msetOn": "1",
+    "mset1": "General~CQ|CQ CQ DE {MYCALL} {MYCALL} K~His call|{CALL}~Report|{CALL} UR {RST} {RST} BK~TU 73|TU 73 DE {MYCALL} E E~My call|{MYCALL}~AGN?|AGN?",
+    "prioOn": "0", "prio": "pota,sota,dx,ses,-weak,strong", "dxKm": "2500", "dnw": "", "opMode": "0", "cqParity": "0",
+    "useRR73": "1", "maxRetries": "5", "consoleLog": "1", "betaNotice": "0", "confirmQso": "0", "uiTheme": "0",
+    "uiMeter": "0", "radioType": "0", "pttMethod": "0", "asetOn": "1", "loginOn": "0", "talkOn": "0",
+}
+
+
+def load_page():
+    try:
+        with open(PAGE_FILE, encoding="utf-8") as f:
+            html = f.read()
+    except OSError:
+        return None
+    # the classic page owns /api/spec's own format; the board page asks for its own
+    return html.replace('fetch("/api/spec"', 'fetch("/api/spec?b=1"')
+
+
+class Board:
+    def __init__(self, engine):
+        self.e = engine
+        self.lock = threading.Lock()
+        self.dec = collections.deque(maxlen=400)       # {"id","t","p","snr","dt","f","m","line"}
+        self.dec_id = 0
+        self.msg = ""
+        self.spec_seq = 0
+        self._spec_key = None
+        self.page = load_page()
+        orig = engine.add_decodes
+
+        def add_decodes(lines, slot_time=None):
+            orig(lines, slot_time)
+            try:
+                self._take(lines, slot_time)
+            except Exception as ex:                    # the page must never break decoding
+                engine.note(f"board page: decode not listed: {ex!r}")
+        engine.add_decodes = add_decodes
+
+    # ------------------------------------------------------------------ decodes
+    def _slot_len(self):
+        return 7500 if self.e.radio.mode == "FT4" else 15000
+
+    def _take(self, lines, slot_time):
+        now = time.time()
+        L = self._slot_len()
+        for ln in lines:
+            s = str(ln)
+            if "[DEMO]" in s and not getattr(self.e.radio, "demo", False):
+                continue
+            m = re.match(r"\s*(\d{4,6})\s+(-?\d+)\s+(-?[\d.]+)\s+(\d+)\s+\S\s+(.*)$", s)
+            if not m:
+                continue
+            hms, snr, dt, f, text = m.groups()
+            hms = hms.ljust(6, "0")
+            d = datetime.datetime.now(datetime.timezone.utc)
+            t = d.replace(hour=int(hms[:2]), minute=int(hms[2:4]), second=int(hms[4:6]), microsecond=0)
+            if t.timestamp() > now + 60:
+                t -= datetime.timedelta(days=1)
+            ms = int(t.timestamp() * 1000)
+            with self.lock:
+                self.dec_id += 1
+                self.dec.append({"id": self.dec_id, "t": ms, "p": (ms // L) & 1, "snr": int(snr), "dt": float(dt),
+                                 "f": int(f), "m": text.strip(), "line": s})
+
+    # ------------------------------------------------------------------ settings
+    def cfg(self):
+        e = self.e
+        st = e.settings
+        out = dict(DEFAULT_CFG)
+        out.update({k: str(v) for k, v in (st.get("board_cfg") or {}).items()})
+        for bk, (pk, kind) in CFG_MAP.items():
+            if bk in SECRET:
+                continue
+            v = st.get(pk, "")
+            if kind == "proto":
+                v = LOG_PROTO.index(v) if v in LOG_PROTO else 2
+            out[bk] = "" if v is None else str(v)
+        out["qrzPassSet"] = bool(st.get("qrz_pass"))
+        out["txFreq"] = str(e.df)
+        out["opMode"] = str(OP.get(e.auto, 0))
+        out["wlRole"] = {"off": "0", "master": "1", "copy": "2"}.get(str(st.get("wl_role", "")), "0")
+        return out
+
+    def set(self, form, pi_cmd):
+        e = self.e
+        pi, extra = {}, dict(e.settings.get("board_cfg") or {})
+        for k, v in form.items():
+            if k in ("c", "msetFor"):
+                continue
+            if k in CFG_MAP:
+                pk, kind = CFG_MAP[k]
+                if k in SECRET and not v:
+                    continue
+                if kind == "proto":
+                    try:
+                        v = LOG_PROTO[int(v)]
+                    except (ValueError, IndexError):
+                        continue
+                elif kind is int:
+                    try:
+                        v = int(float(v)) if v != "" else 0
+                    except ValueError:
+                        return {"ok": False, "err": f"{k}: not a number"}
+                pi[pk] = v
+            elif k == "wlRole":
+                pi["wl_role"] = {"0": "off", "1": "master", "2": "copy"}.get(v, "off")
+            elif k == "txFreq":
+                pi_cmd("/api/cmd", {"action": "df", "df": int(float(v or 0))})
+            elif k == "opMode":
+                pass
+            else:
+                extra[k] = v
+        e.settings["board_cfg"] = extra
+        if pi:
+            pi_cmd("/api/settings", pi)
+        else:
+            try:
+                e.save_settings()
+            except Exception:
+                pass
+        return {"ok": True}
+
+    # ------------------------------------------------------------------ state
+    def _qso(self):
+        e = self.e
+        q = e.qso or {}
+        me = (e.settings.get("call") or "").upper()
+        grid = (e.settings.get("grid") or "")[:4]
+        dx = (q.get("call") or "").upper()
+        rs = q.get("rst_s") or ""
+        m = ["", "", "", "", "", f"CQ {me} {grid}".strip(), ""]
+        if dx:
+            r = rs if str(rs).startswith(("+", "-")) else ("+" + str(rs) if str(rs).isdigit() else str(rs))
+            m[:5] = [f"{dx} {me} {grid}", f"{dx} {me} {r}", f"{dx} {me} R{r}", f"{dx} {me} RR73", f"{dx} {me} 73"]
+        nxt = q.get("msg") or ""
+        n = m.index(nxt) + 1 if nxt and nxt in m else (6 if e.auto == "autocq" and not dx else 0)
+
+        def num(v):
+            try:
+                return int(str(v).replace("+", ""))
+            except ValueError:
+                return -99
+        return ({"dx": dx, "grid": q.get("grid") or "", "rs": num(rs) if dx else -99,
+                 "rr": num(q.get("rst_r")) if dx and q.get("got_report") else -99,
+                 "try": int(q.get("repeats") or 0), "m": m}, n, nxt)
+
+    def state(self, query):
+        e, r = self.e, self.e.radio
+        try:
+            since = int((query.get("since") or ["0"])[0])
+        except ValueError:
+            since = 0
+        L = self._slot_len()
+        now = int(time.time() * 1000)
+        qso, msgn, nxt = self._qso()
+        last = e.last_tx or ""
+        mt = re.match(r"TX (.*?) ptt=", last)
+        last = mt.group(1) if mt else last[:40]
+        hw = (getattr(r, "hw_mode_name", "") or "").upper()
+        ts = {}
+        try:
+            import rigdeck_web as W
+            ts = W.time_sync_status()
+        except Exception:
+            pass
+        with self.lock:
+            dec = [{k: v for k, v in d.items() if k != "line"} for d in self.dec if d["id"] > since]
+            dec_id = self.dec_id
+        wl = {}
+        try:
+            w = e.worked_list.status()
+            wl = {"role": {"off": 0, "master": 1, "copy": 2}.get(w.get("role"), 0), "on": w.get("role") != "off",
+                  "call": e.settings.get("call", ""), "n": w.get("n", 0), "seq": w.get("seq", 0), "queued": 0,
+                  "ago": int(time.time() - (w.get("last_sync_at") or time.time())), "claims": 0,
+                  "err": w.get("last_error", "")}
+        except Exception:
+            pass
+        n_cur = n_all = -1
+        try:
+            n_cur = e.log.query1("SELECT COUNT(*) FROM qso WHERE COALESCE(archived,0)=0")[0]
+            n_all = e.log.count()
+        except Exception:
+            pass
+        wdl = None
+        try:
+            wdl = e.state_watchdog_left() if hasattr(e, "state_watchdog_left") else None
+        except Exception:
+            pass
+        if wdl is None and e.tx_enabled:
+            try:
+                wdl = max(0, int(float(e.settings.get("watchdog_min", 6)) * 60 - (time.time() - e.last_present)))
+            except Exception:
+                wdl = None
+        tx_on = bool(r.tx)
+        out = {
+            "utc": now, "clk": {"ok": bool(ts.get("synced", True)), "src": "ntp" if ts.get("ntp") else "pi", "age": 1},
+            "mode": MODE_FROM_PI.get(r.mode, r.mode), "op": OP.get(e.auto, 0), "mset": 1,
+            "radio": {"ser": not getattr(r, "demo", False), "aud": bool(getattr(e, "audio_in", True)),
+                      "civ": not getattr(r, "demo", False), "model": r.name, "fw": "", "freq": int(r.freq),
+                      "band": e.band, "rmode": RMODE.get(hw.replace("-D", "").replace("DATA", "").strip(), 1),
+                      "data": 1 if ("DATA" in hw or hw.endswith("-D")) else 0, "ptt": tx_on, "s": 0, "po": 0, "swr": 0,
+                      "alc": 0, "alcFull": 120, "ng": 0, "proto": 0, "wpm": -1, "bk": 0, "cwp": 1},
+            "slot": {"len": L, "t": now % L, "par": (now // L) & 1},
+            "tx": {"en": bool(e.tx_enabled), "wait": bool(e.tx_enabled and nxt and not tx_on), "on": tx_on,
+                   "msg": msgn, "par": int((e.qso or {}).get("tx_parity") or 0), "text": nxt if tx_on else "",
+                   "last": last, "freq": int(e.df), "lvl": int(e.settings.get("tx_level", 50) or 0), "txLvl": 0,
+                   "tune": False, "wd": False, "rf": False, "wdLeft": -1 if wdl is None else int(wdl),
+                   "wdMin": int(float(e.settings.get("watchdog_min", 0) or 0))},
+            "qso": qso, "lvl": -30, "dec": dec, "decId": dec_id, "decMs": 0,
+            "psk": {"seq": 0, "f": 1000, "afc": 1000, "q": 0, "text": ""},
+            "cwdec": {"seq": 0, "clr": 0, "f": 700, "afc": 700, "wpm": 0, "q": 0, "key": False, "text": ""},
+            "wl": wl,
+            "log": {"n": n_cur, "all": n_all, "behind": False, "ok": 0, "fail": 0, "unsent": 0, "last": []},
+            "msg": self.msg or (e.activity[-1] if e.activity else ""),
+            "net": "Pi / Surface: " + " ".join(str(p) for p in (e.peers.me().get("ip"),) if p),
+            "ver": "Pi " + str(getattr(__import__("rigdeck_web"), "VERSION", "")) + "@" + str(e.version_commit or ""),
+            "site": "", "k0dog": False, "conlog": False, "betan": False,
+        }
+        if (query.get("cfg") or ["0"])[0] == "1":
+            out["cfg"] = self.cfg()
+        return out
+
+    # ------------------------------------------------------------------ waterfall
+    def spec(self):
+        e = self.e
+        key = e.spec_at
+        if key != self._spec_key:
+            self._spec_key = key
+            self.spec_seq += 1
+        row = list(e.spec_row or [])
+        # the Pi's rows are 0..1 (already levelled); the board's are dB-like bytes it levels itself
+        d = "".join("%02x" % max(0, min(255, int(60 + v * 90))) for v in row)
+        return json.dumps({"seq": self.spec_seq, "hz": 3000 / max(1, len(row)), "d": d}).encode()
+
+    # ------------------------------------------------------------------ commands
+    def cmd(self, form, pi_cmd):
+        """form: {name: value} from the board page's POST; pi_cmd(path, body) runs a classic-page command."""
+        e = self.e
+        c = form.get("c", "")
+        g = form.get
+
+        def hz():
+            return int(float(g("hz") or 0))
+        if c in ("ping", "time", "free"):
+            return {"ok": True}
+        if c == "mode":
+            m = MODE_TO_PI.get(g("m"), g("m"))
+            pi_cmd("/api/cmd", {"action": "mode", "mode": m})
+        elif c == "band":
+            import rigdeck_web as W
+            pi_cmd("/api/cmd", {"action": "band", "band": W.band_for_freq(hz())})
+        elif c in ("freq", "qsy"):
+            pi_cmd("/api/cmd", {"action": "freq", "mhz": hz() / 1e6})
+        elif c == "txen":
+            pi_cmd("/api/cmd", {"action": "tx", "on": g("v") == "1"})
+        elif c == "txfreq":
+            pi_cmd("/api/cmd", {"action": "df", "df": hz()})
+        elif c == "op":
+            pi_cmd("/api/cmd", {"action": "auto", "auto": {"1": "autocq", "2": "autohunt"}.get(g("v"), "manual")})
+        elif c == "cq":
+            pi_cmd("/api/cmd", {"action": "cq"})
+        elif c == "call":
+            try:
+                want = int(g("id") or 0)
+            except ValueError:
+                want = 0
+            with self.lock:
+                d = next((x for x in self.dec if x["id"] == want), None)
+            if not d:
+                return {"ok": False, "err": "That decode is no longer in the list"}
+            pi_cmd("/api/cmd", {"action": "work", "line": d["line"]})
+        elif c == "dx":
+            if not g("call"):
+                return {"ok": False, "err": "Enter a call"}
+            pi_cmd("/api/cmd", {"action": "work", "call": g("call").upper(), "grid": g("grid") or ""})
+        elif c in ("halt", "cwstop"):
+            pi_cmd("/api/cmd", {"action": "tx", "on": False})
+        elif c == "tune":
+            if g("v") == "1":
+                pi_cmd("/api/cmd", {"action": "tune"})
+        elif c == "clear":
+            pi_cmd("/api/cmd", {"action": "clear"})
+            with self.lock:
+                self.dec.clear()
+        elif c == "set":
+            return self.set(form, pi_cmd)
+        elif c == "logread":
+            return self.logread(form)
+        elif c == "logtrash":
+            return {"ok": True, "items": [], "total": 0, "keep": False}
+        elif c == "logqso":
+            call = (g("call") or "").upper().strip()
+            if not call:
+                return {"ok": False, "err": "Enter a call"}
+            body = {"call": call, "mode": (g("mode") or "AUTO").replace("AUTO", e.radio.mode),
+                    "rst_sent": g("rs") or "", "rst_rcvd": g("rr") or "", "grid": g("grid") or "",
+                    "name": g("name") or "", "comment": g("comment") or ""}
+            if g("freq"):
+                body["mhz"] = float(g("freq")) / (1e6 if float(g("freq")) > 1e5 else 1)
+            j = pi_cmd("/api/log_manual", body)
+            return {"ok": True, "dupe": bool(j.get("dupe")) if isinstance(j, dict) else False}
+        elif c == "logdel":
+            try:
+                pi_cmd("/api/log_delete", {"id": int(g("i"))})
+            except (TypeError, ValueError):
+                return {"ok": False, "err": "No such contact"}
+        elif c == "clearlog":
+            if g("confirm") != "yes":
+                return {"ok": False, "err": "Not confirmed"}
+            pi_cmd("/api/log_clear_current", {})
+        elif c == "logtest":
+            j = pi_cmd("/api/netlog_test", {})
+            self.msg = (j or {}).get("result", "") if isinstance(j, dict) else ""
+        elif c == "reboot":
+            return {"ok": False, "err": "Restart the Pi from its own screen or the classic page (/classic)"}
+        else:
+            return {"ok": False, "err": f"\"{c}\" is not on the Pi version yet (the classic page is at /classic)"}
+        return {"ok": True}
+
+    def logread(self, form):
+        e = self.e
+        try:
+            frm = max(0, int(form.get("from") or 0))
+            n = max(1, min(200, int(form.get("n") or 25)))
+        except ValueError:
+            frm, n = 0, 25
+        where, args = [], []
+        if form.get("file", "cur") != "all":
+            where.append("COALESCE(archived,0)=0")
+        q = (form.get("q") or "").strip().upper()
+        if q:
+            where.append("UPPER(call) LIKE ?")
+            args.append("%" + q + "%")
+        w = (" WHERE " + " AND ".join(where)) if where else ""
+        total = e.log.query1("SELECT COUNT(*) FROM qso" + w, tuple(args))[0]
+        rows = e.log.query("SELECT id,call,band,mode,freq_hz,rst_sent,rst_rcvd,grid,qso_date,time_on,comment,"
+                           "COALESCE(name,'') FROM qso" + w + " ORDER BY id DESC LIMIT ? OFFSET ?",
+                           tuple(args) + (n, frm))
+        items = []
+        for rid, call, band, mode, fhz, rs, rr, grid, date, ton, com, name in rows:
+            f = {"CALL": call or "", "QSO_DATE": date or "", "TIME_ON": ton or "", "BAND": band or "",
+                 "MODE": mode or "", "RST_SENT": rs or "", "RST_RCVD": rr or "", "GRIDSQUARE": grid or "",
+                 "NAME": name or "", "COMMENT": com or ""}
+            if fhz:
+                f["FREQ"] = "%.6f" % (fhz / 1e6)
+            items.append({"i": rid, "f": f})
+        return {"ok": True, "total": total, "items": items}

@@ -4315,6 +4315,8 @@ UPDATE_FILES = [  # repo path -> local path relative to app dir's parent layout 
  ("app/rigdeck_surface.py","rigdeck_surface.py"),
  ("app/rigdeck_web.py","rigdeck_web.py"),
  ("app/sim_test.py","sim_test.py"),
+ ("app/rigdeck_board.py","rigdeck_board.py"),
+ ("app/board.html","board.html"),
  ("image/pi/firstboot.sh","firstboot.sh"),
  ("image/pi/rigdeck-gui.sh","rigdeck-gui.sh"),
  ("image/pi/rigdeck-wifi-setup.py","rigdeck-wifi-setup.py"),
@@ -4491,6 +4493,12 @@ def bind_servers(engine, bind="0.0.0.0", ports=(80,8080)):
 
 # ---------------- HTTP ----------------
 def make_handler(engine):
+    # The RigDeck board's own web page (app/board.html) at /, the classic page at /classic.
+    try:
+        import rigdeck_board
+        board=rigdeck_board.Board(engine)
+    except Exception as _be:
+        board=None; engine.note(f"board page not loaded: {_be!r}")
     class H(BaseHTTPRequestHandler):
         def log_message(self,*a): pass
         def _send(self, code, body, ctype="application/json", extra=None):
@@ -4544,7 +4552,9 @@ def make_handler(engine):
                                    and "text/html" in (self.headers.get("Accept") or "")):
                     return self._send(200, LOGIN_HTML, "text/html; charset=utf-8")
                 return self._send(401,{"error":"login required"})
-            if u.path=="/": return self._send(200, HTML, "text/html; charset=utf-8")
+            if u.path=="/" and board and board.page and engine.settings.get("web_page","board")!="classic":
+                return self._send(200, board.page, "text/html; charset=utf-8")
+            if u.path in ("/","/classic"): return self._send(200, HTML, "text/html; charset=utf-8")
             if u.path=="/api/logs":
                 return self._send(200,{"logs":[{"name":n,"view":f"/logs/{n}.txt","download":f"/logs/{n}.txt?download=1"} for n in LOG_NAMES],
                   "ssh":"ssh pi@rigdeck.local","scp":["scp pi@rigdeck.local:/boot/firmware/rigdeck-setup.log .",
@@ -4566,7 +4576,9 @@ def make_handler(engine):
                         lat,lon=grid_to_latlon(grid); pts.append({"call":call,"lat":lat,"lon":lon,"grid":grid,"kind":"log"})
                     except Exception: pass
                 return self._send(200,{"points":pts,"home":grid_to_latlon(engine.settings.get("grid","EM69"))})
+            if u.path=="/api/state" and board and "since" in q: return self._send(200, board.state(q))
             if u.path=="/api/state": return self._send(200, engine.state())
+            if u.path=="/api/spec" and board and "b" in q: return self._send(200, board.spec())
             if u.path=="/api/spec": return self._send(200, engine.spec_json())
             if u.path=="/log.adi": return self._send(200, engine.adif(0), "text/plain")
             if u.path=="/archive.adi": return self._send(200, engine.adif(), "text/plain")
@@ -4610,10 +4622,15 @@ def make_handler(engine):
                 if op=="shared": return self._send(200, "OK\n", "text/plain", {"Access-Control-Allow-Origin":"*"})
                 return self._send(200, "ERR unknown op\n", "text/plain")
             if u.path=="/api/cmd" and b"c=" in raw[:64]:
-                form=parse_qs(raw.decode(errors="ignore")); c=(form.get("c") or [""])[0]
+                form=parse_qs(raw.decode(errors="ignore"),keep_blank_values=True); c=(form.get("c") or [""])[0]
                 if c=="halt": engine.qso=None; engine.tx_enabled=False; engine.auto="manual"; engine.cancel_queued_tx("multi HALT"); engine.radio.ptt(False)
                 elif c=="txen": engine.tx_enabled=(form.get("v") or ["0"])[0]=="1"
                 elif c=="cwstop": engine.radio.ptt(False)
+                elif board and self._authed():          # the board page's own commands
+                    engine.last_present=time.time()
+                    try: return self._send(200, board.cmd({k:v[0] for k,v in form.items()}, self.cmd))
+                    except Exception as e: return self._send(500,{"ok":False,"err":str(e)})
+                elif board: return self._send(401,{"ok":False,"err":"login required"})
                 engine.note(f"Multi cmd {c}")
                 return self._send(200, {"ok":True}, extra={"Access-Control-Allow-Origin":"*"})
             if not self._authed(): return self._send(401,{"error":"login required"})
@@ -6103,7 +6120,12 @@ def selftest():
     # /multi, health/peers all open, no prompt in tiles. A changed password
     # turns login on; cookie, k= and X-RD-Auth token all accepted.
     assert not auth_required(e)
-    assert "RigDeck Web" in ur.urlopen(base+"/").read().decode()
+    assert "RigDeck Web" in ur.urlopen(base+"/classic").read().decode()
+    _bp=ur.urlopen(base+"/").read().decode()
+    assert "RigDeck Web" in _bp or 'fetch("/api/spec?b=1"' in _bp      # the board's page when board.html is there
+    _bs=json.load(ur.urlopen(base+"/api/state?since=0&cfg=1"))
+    assert "slot" in _bs and "cfg" in _bs and isinstance(_bs["dec"],list)
+    assert "d" in json.load(ur.urlopen(base+"/api/spec?b=1"))
     assert "RigDeck stations" in ur.urlopen(base+"/multi").read().decode()
     assert json.load(ur.urlopen(base+"/api/health"))["call"]=="AC9HP"
     assert "me" in json.load(ur.urlopen(base+"/api/peers"))
@@ -6131,7 +6153,7 @@ def selftest():
     assert not auth_required(e)
     def get(path):
         return ur.urlopen(ur.Request(base+path,headers={"Cookie":cookie}))
-    html=get("/").read().decode()
+    html=get("/classic").read().decode()   # the classic page (/ is the board page)
     assert "RigDeck Web" in html and "Update" in html and "Logs" in html and "BBS" in html
     st=json.load(get("/api/state")); assert st["no_radio"] and not st["demo"] and st["freq"]==14074000
     assert st["radio_status"].startswith("NO RADIO"), st["radio_status"]
@@ -6432,9 +6454,9 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
     for repo_path,local in UPDATE_FILES:
         p=os.path.join(src,repo_path); os.makedirs(os.path.dirname(p),exist_ok=True)
         orig=open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                  local if local in ("rigdeck_surface.py","rigdeck_web.py","sim_test.py") else "../image/pi/"+local),"rb").read() \
+                  local if local in ("rigdeck_surface.py","rigdeck_web.py","sim_test.py","rigdeck_board.py","board.html") else "../image/pi/"+local),"rb").read() \
              if os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                  local if local in ("rigdeck_surface.py","rigdeck_web.py","sim_test.py") else "../image/pi/"+local)) else b"# mock\n"*50
+                  local if local in ("rigdeck_surface.py","rigdeck_web.py","sim_test.py","rigdeck_board.py","board.html") else "../image/pi/"+local)) else b"# mock\n"*50
         open(p,"wb").write(orig)
     # point update at a copy of appdir so real files are not replaced in test:
     # do_update uses __file__ dir; instead test failure path + staged validation via bad base
