@@ -1824,6 +1824,31 @@ def parse_cq(line):
     return call,grid
 def parse_cq_call(line):
     return parse_cq(line)[0]
+def parse_cq_tag(line):
+    """Directed-CQ tag ('DX','POTA',...) or '' for a plain CQ.
+    RigDeck proper leaves directed CQs to the operator except parks/
+    summits (POTA/WWFF/SOTA); Auto hunt must do the same."""
+    toks=decode_tokens(line)
+    if len(toks)<3 or toks[0]!="CQ": return ""
+    rest=[t.strip("<>") for t in toks[1:]]
+    if len(rest)>=2 and _GRID_RE.match(rest[-1]) and rest[-1] not in ("RR73","RRR"):
+        rest=rest[:-1]
+    return rest[0].upper() if len(rest)>=2 else ""
+def decode_slot_s(line):
+    """Seconds-of-day of the RX slot a stamped decode line came from
+    ('HHMMSS ...'), or None. Raw jt9 lines print 000000 (sliced wav);
+    the decode worker passes the true slot boundary to auto_step --
+    this is only for operator-tapped (stamped) lines and tests."""
+    m=re.match(r"(\d{2})(\d{2})(\d{2})\s",str(line).strip())
+    if not m: return None
+    return int(m.group(1))*3600+int(m.group(2))*60+int(m.group(3))
+def tx_parity_for(rx_slot,mode="FT8"):
+    """Answer-slot parity opposite an RX slot (epoch boundary or
+    seconds-of-day; both give the same parity). FT4/FT2 stamped
+    seconds truncate the .5 boundary, so round to the slot grid."""
+    if rx_slot is None: return None
+    period=ft_period(mode)
+    return (int(round(rx_slot/period))+1)%2
 def parse_decode_target(line):
     """Station to call when operator taps a decode line (Wayne: tapping
     only highlighted, and the old JS regex took the FIRST call-like token
@@ -3145,7 +3170,7 @@ class Engine:
                 self._last_rx_boundary=int(boundary)
                 self.add_decodes(lines,boundary)  # UI first, then TX decision
                 posted=time.time()-(boundary+ft_period(mode))
-                self.auto_step(lines)
+                self.auto_step(lines,boundary)  # boundary: raw jt9 lines print 000000
                 try: self.pskreporter.add_decodes(
                         lines,mode,self.radio.freq,boundary)
                 except Exception as ex:
@@ -3236,7 +3261,7 @@ class Engine:
         finishes its slot."""
         self._tx_gen+=1; self._pending_tx_slot=None; self._pending_msg=None; self._pending_msgs={}; self._inflight_msgs=set()
         if reason: self.note(f"Queued TX cancelled ({reason})")
-    def tx_audio(self,wav,label,slot_align=False,reserved=None,mode=None,_gen=None,_prescaled=False):
+    def tx_audio(self,wav,label,slot_align=False,reserved=None,mode=None,_gen=None,_prescaled=False,parity=None):
         """Key PTT (VOX=audio trips SignaLink), play on USB codec at tx_level,
         log send-side diagnostics to Logs/Diag; sent message line to Operate. Returns ok."""
         self.resolve_audio()
@@ -3259,8 +3284,14 @@ class Engine:
             now=time.time()
             # Never TX mid-slot / consecutive: a stale reservation moves to
             # the next slot that leaves an RX slot after the last TX.
-            target=reserved if reserved and reserved>now else \
-                self._next_tx_slot(period,now)
+            # A parity (answer) reservation <=~2.2s past is NOT stale (jt9 posts
+            # +0.7..1.9s after slot end, encode+CAT adds ~1s; DT<=~1.7 still
+            # decodes, waiting a full cycle halves hunt rate):
+            # key now, late in the answer slot, or the partner never
+            # hears us at all.
+            target=reserved if reserved and \
+                reserved>now-(min(2.2,period*0.15) if parity is not None else 0) else \
+                self._next_tx_slot(period,now,parity=parity)
             self._reserve_tx_slot(target)
             # Nominal start boundary+0.5s FT8/FT4, +0.25s FT2 (jt9 DT=0
             # there; loopback-verified for all three).
@@ -3356,7 +3387,7 @@ class Engine:
             with self._auto_lock:
                 for q in list(self._qsos): self.advance_qso([],q)
             self._last_auto_step_at=time.time()
-    def auto_step(self,lines):
+    def auto_step(self,lines,boundary=None):
         self._last_auto_step_at=time.time()
         if not self.tx_enabled:
             if self.auto in ("autocq","autohunt") and time.time()-self._auto_why_at>30:
@@ -3372,42 +3403,83 @@ class Engine:
                     self._drop_qso(q)
             extras=[]
             for q in list(self._qsos):
-                ex=self.advance_qso(lines,q)
+                ex=self.advance_qso(lines,q,boundary=boundary)
                 if ex: extras+=ex
             # Extra callers answering our CQ in the same slot each get
             # their own stream (multi-stream), up to the configured max.
             for call,grid,snr,df in extras:
                 if len(self._qsos)>=self.max_streams(): break
                 if any(q.get("call")==call for q in self._qsos): continue
-                q=self.start_qso(call,grid,snr=snr,rx_df=df)
-                if q: self.advance_qso(lines,q)
+                q=self.start_qso(call,grid,snr=snr,rx_df=df,
+                                 rx_slot_s=boundary if boundary is not None else (decode_slot_s(lines[0]) if lines else None))
+                if q: self.advance_qso(lines,q,boundary=boundary)
             if self.auto=="autocq":
                 if not any(not q.get("call") for q in self._qsos) \
                         and len(self._qsos)<self.max_streams():
                     self.start_qso(None)
             elif self.auto=="autohunt":
+                # RigDeck proper (qso.cpp Sequencer::better, prio off):
+                # answer the STRONGEST eligible CQ, directed CQs left to
+                # the operator except POTA/WWFF/SOTA. Pi took the first
+                # CQ in jt9 list order and hunted directed CQs too
+                # (Wayne 2026-12-30: WF1I/KN4ODS/W1AW-4NC, no replies).
+                # TX stays on the user's held TX df like RigDeck
+                # (cfg.txFreq), NOT the partner's CQ df -- that is where
+                # the pileup is; Auto CQ QSOs at the same df prove TX.
+                _cands=[]
                 for l in lines:
-                    if len(self._qsos)>=self.max_streams(): break
                     _call,_grid=parse_cq(l)
-                    if _call and base_call(_call)!=base_call(self.settings.get("call")) \
-                            and not any(q.get("call")==_call for q in self._qsos) \
-                            and not self.worked(_call,self.band) and not self._hunt_ignored(_call):
-                        _m=re.match(r"\d{6}\s+([+-]?\d+)\s+[+-]?[0-9.]+\s+(\d+)\s",str(l).strip())
-                        self.start_qso(_call,_grid,
-                                       snr=int(_m.group(1)) if _m else None,
-                                       rx_df=int(_m.group(2)) if _m else None)
-    def _next_tx_slot(self,period,now=None):
+                    if not _call or base_call(_call)==base_call(self.settings.get("call")) \
+                            or any(q.get("call")==_call for q in self._qsos) \
+                            or self.worked(_call,self.band) or self._hunt_ignored(_call):
+                        continue
+                    _tag=parse_cq_tag(l)
+                    if _tag and _tag not in ("POTA","WWFF","SOTA"): continue
+                    _m=re.match(r"\d{6}\s+([+-]?\d+)\s+[+-]?[0-9.]+\s+(\d+)\s",str(l).strip())
+                    _cands.append((int(_m.group(1)) if _m else -99,_call,_grid,
+                                   int(_m.group(2)) if _m else None,
+                                   boundary if boundary is not None else decode_slot_s(l)))
+                _cands.sort(key=lambda c:-c[0])  # strongest first, ties: list order
+                for _snr,_call,_grid,_rdf,_slot in _cands:
+                    if len(self._qsos)>=self.max_streams(): break
+                    if any(q.get("call")==_call for q in self._qsos): continue
+                    self.note(f"Auto hunt: answering {_call} ({_snr:+d}dB"
+                              f"{'' if _rdf is None else f' @{_rdf}Hz'}) on held TX df "
+                              f"{self.df}Hz, strongest of {len(_cands)} eligible CQ(s)")
+                    self.start_qso(_call,_grid,snr=_snr,rx_df=_rdf,rx_slot_s=_slot)
+    def _next_tx_slot(self,period,now=None,parity=None):
         """Next allowable TX slot boundary. FT8/FT4 alternate: never TX in
         the slot right after a TX slot (Wayne: switches to TX too soon
         after a TX, consecutive slots), never reuse a reserved slot. A
         pending future slot is reused so a newer message (reply) supersedes
         a queued repeat for the same slot instead of queueing a second TX
-        right behind it."""
+        right behind it.
+
+        parity (0/1, hunt/manual/reply streams): TX only in slots of
+        that parity -- the slot opposite the partner's. Without it, a
+        jt9 decode posting <0.4s before (or after) the slot end reserved
+        the SAME parity as the CQ station: we TXed while they TXed,
+        they never heard us, and every repeat stayed locked on the
+        wrong parity (Auto CQ unaffected: its parity is arbitrary).
+        RigDeck proper holds txParity in the sequencer the same way.
+        A parity slot that started <=~2.2s ago is still taken (late
+        start, DT <=~+1.7s decodes) rather than waiting a full cycle:
+        jt9 posting + encode routinely lands 2s into the answer slot."""
         now=time.time() if now is None else now
-        if self._pending_tx_slot and self._pending_tx_slot>now+0.4:
+        if self._pending_tx_slot \
+                and (self._pending_tx_slot>now+0.4
+                     or (parity is not None
+                         and self._pending_tx_slot>=now-min(2.2,period*0.15))) \
+                and (parity is None
+                     or int(self._pending_tx_slot//period)%2==parity):
             return self._pending_tx_slot
-        b=math.ceil((now+0.4)/period)*period
-        while b in self._tx_slots or b<=self._last_tx_slot+period:
+        if parity is None:
+            b=math.ceil((now+0.4)/period)*period
+        else:
+            b=math.floor(now/period)*period
+            if now-b>min(2.2,period*0.15): b+=period  # too late for this slot
+        while b in self._tx_slots or b<=self._last_tx_slot+period \
+                or (parity is not None and int(b//period)%2!=parity):
             b+=period
         return b
     def _tx_msg(self,msg,mode=None,df=None):
@@ -3445,7 +3517,9 @@ class Engine:
                       f"({len(self._pending_msgs)} streams this slot)")
             return
         prev_slot=self._pending_tx_slot
-        reserved=self._next_tx_slot(ft_period(op_mode))
+        _parity=next((q.get("tx_parity") for q in self._qsos
+                      if q.get("msg")==msg),None)
+        reserved=self._next_tx_slot(ft_period(op_mode),parity=_parity)
         # Reserving a LATER slot than a batch already waiting/on air
         # must not supersede it (generation bump killed the imminent
         # TX); only a same-slot replacement supersedes.
@@ -3455,7 +3529,10 @@ class Engine:
         self._reserve_tx_slot(reserved)
         def tx():
             try:
-                time.sleep(0.45)  # collect other streams this slot
+                # collect other streams this slot; shorten when the
+                # answer slot is already starting (late jt9 post) --
+                # streams queue synchronously, 0.1s still catches them
+                time.sleep(0.45 if reserved>time.time()+1 else 0.1)
                 if gen!=self._tx_gen:
                     self.note("TX superseded while collecting streams")
                     return
@@ -3481,7 +3558,15 @@ class Engine:
                         wavs=list(ex.map(_enc,items))
                 else:
                     wavs=[_enc(items[0])]
-                mixed=scale_wav(mix_wavs(wavs),level)
+                # Cache the scaled/mixed wav too: repeat hunt calls are
+                # identical, and re-scaling 606k samples in Python ate
+                # the late-start window into the answer slot.
+                _mkey=(tuple((m,d) for m,(md,d) in items),level)
+                mixed=self._tx_wav_cache.get(_mkey)
+                if mixed is None:
+                    mixed=scale_wav(mix_wavs(wavs),level)
+                    if len(self._tx_wav_cache)>=16: self._tx_wav_cache.clear()
+                    self._tx_wav_cache[_mkey]=mixed
                 label=" + ".join(m for m,_ in items)
                 if len(items)>1:
                     self.note(f"TX {len(items)} streams mixed: "+
@@ -3489,7 +3574,7 @@ class Engine:
                 ok=False
                 try:
                     ok=self.tx_audio(mixed,label,slot_align=True,reserved=reserved,
-                                  mode=op_mode,_gen=gen,_prescaled=True)
+                                  mode=op_mode,_gen=gen,_prescaled=True,parity=_parity)
                 finally:
                     self._inflight_msgs.difference_update(m for m,_ in items)
                     if self._pending_tx_slot==reserved:
@@ -3512,7 +3597,7 @@ class Engine:
         cq=next((q for q in self._qsos if not q.get("call")),None)
         if cq and cq.get("msg") in sent_msgs:
             self._tx_msg(cq["msg"],df=cq.get("df"))
-    def start_qso(self,call,grid="",snr=None,rx_df=None):
+    def start_qso(self,call,grid="",snr=None,rx_df=None,rx_slot_s=None):
         # One stream. Logging requires got_report + closing RR73/73 (see
         # advance_qso): heard-only never logs. Band/freq/mode/df snapshot.
         # Multi-stream: appends up to max_streams at a free df; at max=1
@@ -3530,6 +3615,9 @@ class Engine:
                   "stage":"hunt" if call else "cq","got_report":False,"grid":(grid or "").upper(),
                   "band":self.band,"freq":int(self.radio.freq),"df":self._alloc_df(),
                   "logged":False,"last_rx":"","rx_df":rx_df,"_count_next":False,
+                  # Answer parity: opposite the partner's RX slot (None
+                  # for our own CQ, whose parity is ours to choose)
+                  "tx_parity":(tx_parity_for(rx_slot_s,_op) if call else None),
                   "msg":(f"CQ {self.settings.get('directed_cq','')} {self.settings['call']} {self.settings['grid']}".replace("  "," ")
                          if not call else f"{call} {self.settings['call']} {self.settings['grid']}")}
         if snr is not None: q["rst_s"]=f"{max(-30,min(30,int(snr))):+03d}".replace("+0","+").replace("-0","-")
@@ -3558,9 +3646,10 @@ class Engine:
                 self.qso=None; self.cancel_queued_tx("manual tap-to-call")
             self.note(f"Manual call: {t['call']}{' '+t['grid'] if t['grid'] else ''} "
                       f"-- TX enabled, calling next FT slot")
-            self.start_qso(t["call"],t["grid"],snr=t["snr"],rx_df=t["df"])
+            self.start_qso(t["call"],t["grid"],snr=t["snr"],rx_df=t["df"],
+                           rx_slot_s=decode_slot_s(line))
         return True
-    def advance_qso(self,lines=None,q=None):
+    def advance_qso(self,lines=None,q=None,boundary=None):
         # Real replies only. Repeat current msg up to 5 no-progress cycles
         # (RigDeck maxRetries default). auto_step runs EVERY RX slot but
         # TX/partner-reply slots alternate, so a no-reply advance counts
@@ -3586,7 +3675,7 @@ class Engine:
         me=self.settings.get("call",""); partner=q.get("call","")
         stage=q.get("stage","cq" if not partner else "hunt")
         completable=bool(q.get("got_report")) and stage in ("sent_rr73","sent_rreport")
-        reply=None; reply_snr=None; reply_df=None; hashed_caller=False; extras=[]
+        reply=None; reply_snr=None; reply_df=None; reply_slot=None; hashed_caller=False; extras=[]
         for l in (lines or []):
             toks=decode_tokens(l)
             if len(toks)<2 or toks[0].strip("<>")!=me: continue
@@ -3627,12 +3716,15 @@ class Engine:
                 self.note(f"Dupe caller {caller} on {q.get('band') or self.band} "
                           f"-- already worked, answering anyway")
             reply=toks; reply_df=_df
+            reply_slot=boundary if boundary is not None else decode_slot_s(l)
             m=re.match(r"\d{6}\s+([+-]?\d+)\s",str(l).strip())
             reply_snr=m.group(1) if m else None
             if partner: break  # partner stream: no extras to collect
         if reply:
             partner=reply[1].strip("<>"); q["call"]=partner
             if reply_df is not None: q["rx_df"]=reply_df
+            if reply_slot is not None:  # lock answer parity to partner's slot
+                q["tx_parity"]=tx_parity_for(reply_slot,q.get("mode") or "FT8")
             rest=reply[2] if len(reply)>2 else ""
             self.note(f"RX reply from {partner}: {' '.join(reply)}")
             if rest in ("RR73","73","RRR"):
@@ -5381,6 +5473,35 @@ def sim_multi_stream():
         assert [q["call"] for q in e._qsos]==["N0XYZ"],e._qsos
         e._hunt_ignore["W1AW/5MS"]=0  # expired
         assert not e._hunt_ignored("W1AW/5MS")
+        # Hunt candidate = strongest eligible CQ (RigDeck proper), not
+        # first in jt9 order; directed CQ DX skipped, CQ POTA hunted
+        # (Wayne 2026-12-30 hunt no-replies at held TX df)
+        e.qso=None; e._hunt_ignore={}; e.sent.clear()
+        e.auto_step([line("CQ K1AAA FN42",-18,700),line("CQ DX W3CCC FN42",10,800),
+                     line("CQ W2BBB FN42",-2,2314)])
+        assert [q["call"] for q in e._qsos]==["W2BBB"],e._qsos
+        assert e._qsos[0]["df"]==e.df and e._qsos[0]["rx_df"]==2314,e._qsos
+        # line() slot 000000 = parity 0 RX, so answer parity must be 1
+        assert e._qsos[0]["tx_parity"]==1,e._qsos
+        e.qso=None; e.auto_step([line("CQ POTA K4DDD FN42",-5,900)])
+        assert [q["call"] for q in e._qsos]==["K4DDD"],e._qsos
+        assert parse_cq_tag(line("CQ DX W3CCC FN42"))=="DX"
+        assert parse_cq_tag(line("CQ W2BBB FN42"))==""
+        # Raw jt9 lines print 000000: boundary, not the line stamp,
+        # decides parity (odd RX slot -> answer parity 0)
+        e.qso=None; e.auto_step([line("CQ K5EEE FN42",-5,900)],boundary=1500000015.0)
+        assert e._qsos[0]["tx_parity"]==0,e._qsos
+        # Answer-slot parity: jt9 posting late must not reserve the CQ
+        # station's own parity (TX while they TX, locked wrong on
+        # repeats). B = parity-0 boundary; answer parity is 1.
+        _B=1500000000.0; assert int(_B//15)%2==0
+        e._tx_slots=set(); e._pending_tx_slot=None; e._last_tx_slot=0
+        assert e._next_tx_slot(15.0,now=_B+14.8,parity=1)==_B+15   # posted -0.2s
+        assert e._next_tx_slot(15.0,now=_B+16.0,parity=1)==_B+15   # posted +1s: late start
+        assert e._next_tx_slot(15.0,now=_B+17.0,parity=1)==_B+15   # jt9+encode ~2s: still answer slot
+        assert e._next_tx_slot(15.0,now=_B+18.0,parity=1)==_B+45   # too late: next answer slot
+        assert e._next_tx_slot(15.0,now=_B+16.0,parity=0)==_B+30
+        assert e._next_tx_slot(15.0,now=_B+14.8)==_B+30            # no parity: old behavior
         return {"streams":5,"logged":logged,"dfs":dfs}
     finally:
         (Engine._worker,Engine._waterfall_thread,Engine._wl_worker,
