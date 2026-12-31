@@ -71,6 +71,7 @@ class Board:
         self._spec_key = None
         self.page = load_page()
         self.psk_buf, self.psk_base, self._psk_last = "", 0, ""   # PSK31 text with a running position (board: psk.seq)
+        self.jt_buf, self.jt_base, self._jt_seen = "", 0, 0       # JTTY lines, the same way (board: jtty.seq)
         self.aprs_seen = {}                                       # call -> [first ms, last ms, count, info]
         self.aprs_msgs = []                                       # messages sent from this page: {n,t,f,to,x,out,ack,tries}
         self.aprs_n = 0
@@ -225,6 +226,32 @@ class Board:
         return {"seq": seq, "f": int(self.e.df), "afc": int(self.e.df), "q": 0,
                 "text": self.psk_buf[since - self.psk_base:] if since < seq else ""}
 
+    def _jtty_state(self, query):
+        e = self.e
+        lst = e.jtty_rx
+        if len(lst) < self._jt_seen:
+            self._jt_seen = 0
+        heard = 0
+        for line in lst[self._jt_seen:]:          # "HH:MM:SS 1502Hz TEXT" or "HH:MM:SS TX TEXT"
+            m = re.match(r"\d\d:\d\d:\d\d (?:(\d+)Hz |(TX) )?(.*)$", line)
+            if m and m.group(1):
+                heard = int(m.group(1))
+            self.jt_buf += ("[TX] " + m.group(3) if m and m.group(2) else m.group(3) if m else line) + "\n"
+        self._jt_seen = len(lst)
+        if heard:
+            self._jt_heard = heard
+        if len(self.jt_buf) > 4000:
+            cut = len(self.jt_buf) - 4000
+            self.jt_buf, self.jt_base = self.jt_buf[cut:], self.jt_base + cut
+        seq = self.jt_base + len(self.jt_buf)
+        try:
+            since = int((query.get("jt") or ["0"])[0])
+        except ValueError:
+            since = 0
+        since = max(self.jt_base, min(since, seq))
+        return {"seq": seq, "f": int(e.df), "heard": getattr(self, "_jt_heard", 0), "q": 0,
+                "text": self.jt_buf[since - self.jt_base:] if since < seq else ""}
+
     def _aprs_state(self):
         e, W = self.e, self.W
         now = int(time.time() * 1000)
@@ -347,6 +374,8 @@ class Board:
         }
         if r.mode in ("APRS", "PKT"):
             out["aprs"] = self._aprs_state()
+        if r.mode == "JTTY":
+            out["jtty"] = self._jtty_state(query)
         if (query.get("cfg") or ["0"])[0] == "1":
             out["cfg"] = self.cfg()
         return out
@@ -412,13 +441,24 @@ class Board:
             pi_cmd("/api/cmd", {"action": "clear"})
             with self.lock:
                 self.dec.clear()
-        elif c in ("psktx", "aprsbeacon", "aprsmsg") and not e.tx_enabled:
+        elif c in ("aprsbeacon", "aprsmsg") and not e.tx_enabled:
             return {"ok": False, "err": "Press Enable TX first"}
         elif c == "psktx":
             t = (g("text") or "").rstrip("\n")
             if not t.strip():
                 return {"ok": False, "err": "Nothing to send"}
             threading.Thread(target=lambda: pi_cmd("/api/psk_send", {"text": t}), daemon=True).start()
+        elif c == "jttytx":
+            if e.radio.mode != "JTTY":
+                return {"ok": False, "err": "Switch to JTTY first"}
+            t = self.W.jtty_normalize(g("text") or "")
+            if not t:
+                return {"ok": False, "err": "Nothing to send"}
+            threading.Thread(target=lambda: pi_cmd("/api/jtty_send", {"text": t}), daemon=True).start()
+        elif c == "jttyfreq":
+            pi_cmd("/api/cmd", {"action": "df", "df": hz()})
+        elif c == "jttyclr":
+            pass
         elif c == "pskfreq":
             pi_cmd("/api/cmd", {"action": "df", "df": hz()})
         elif c == "aprsbeacon":
