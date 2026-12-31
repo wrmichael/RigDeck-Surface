@@ -3785,7 +3785,23 @@ class Engine:
         reply=None; reply_snr=None; reply_df=None; reply_slot=None; hashed_caller=False; extras=[]
         for l in (lines or []):
             toks=decode_tokens(l)
-            if len(toks)<2 or toks[0].strip("<>")!=me: continue
+            if len(toks)<2: continue
+            if partner and toks[1].strip("<>")==partner \
+                    and toks[0].strip("<>") not in (me,"CQ") \
+                    and q.get("busy_with")!=toks[0].strip("<>"):
+                # Partner heard working someone else. RigDeck proper
+                # (qso.cpp onDecodes) does NOT abandon them for this:
+                # it only collects CQs + messages to us, repeats to
+                # maxRetries (5), then ignore-list + hunt the next CQ
+                # (multi-stream extras hunt beside the main contact).
+                # Pi matches; just make the busy state visible once
+                # per other station so the wait is not a mystery.
+                q["busy_with"]=toks[0].strip("<>")
+                self.note(f"{partner} busy with {q['busy_with']} "
+                          f"({' '.join(toks)}) -- holding like RigDeck, "
+                          f"{max(0,5-q.get('repeats',0))} call(s) left "
+                          f"before cooldown + next CQ")
+            if toks[0].strip("<>")!=me: continue
             caller=toks[1].strip("<>")
             rest=toks[2] if len(toks)>2 else ""
             _dfm=re.match(r"\d{6}\s+[+-]?\d+\s+[+-]?[0-9.]+\s+(\d+)\s",str(l).strip())
@@ -3833,6 +3849,7 @@ class Engine:
             if reply_slot is not None:  # lock answer parity to partner's slot
                 q["tx_parity"]=tx_parity_for(reply_slot,q.get("mode") or "FT8")
             rest=reply[2] if len(reply)>2 else ""
+            q.pop("busy_with",None)
             self.note(f"RX reply from {partner}: {' '.join(reply)}")
             if rest in ("RR73","73","RRR"):
                 # completable checked above: got_report + RR73/R-report sent
@@ -5582,6 +5599,23 @@ def sim_multi_stream():
         assert [q["call"] for q in e._qsos]==["N0XYZ"],e._qsos
         e._hunt_ignore["W1AW/5MS"]=0  # expired
         assert not e._hunt_ignored("W1AW/5MS")
+        # Busy partner (Wayne 2026-12-30): RigDeck proper does not
+        # abandon a hunted station heard working someone else -- it
+        # repeats to maxRetries, then ignore + next CQ. Pi matches:
+        # busy note once, no early abandon, no stealing another CQ
+        # at 1 stream, timeout still after exactly 5 calls.
+        e.qso=None; e._hunt_ignore={}; e.sent.clear(); e.set_auto("autohunt")
+        e.auto_step([line("CQ K7GGG FN42",-5,800)])
+        _busy=[line("W9ZZZ K7GGG -10",-8,800),line("CQ N0XYZ EN34",20,900)]
+        e.auto_step(_busy); e.auto_step(_busy)
+        assert [q["call"] for q in e._qsos]==["K7GGG"],e._qsos
+        assert e._qsos[0].get("busy_with")=="W9ZZZ",e._qsos
+        assert sum("busy with W9ZZZ" in n for n in e.activity)==1,e.activity[-5:]
+        for _ in range(4): e.auto_step([])
+        assert not e._qsos and e._hunt_ignored("K7GGG"),(e._qsos,e._hunt_ignore)
+        assert sum(1 for m,_ in e.sent if m.startswith("K7GGG "))==5,e.sent
+        e.auto_step([line("CQ K7GGG FN42",-5,800),line("CQ N0XYZ EN34",-10,900)])
+        assert [q["call"] for q in e._qsos]==["N0XYZ"],e._qsos
         # Hunt candidate = strongest eligible CQ (RigDeck proper), not
         # first in jt9 order; directed CQ DX skipped, CQ POTA hunted
         # (Wayne 2026-12-30 hunt no-replies at held TX df)
