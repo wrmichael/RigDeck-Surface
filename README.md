@@ -153,16 +153,28 @@ TX/PTT only operates when a real radio is connected and you press Enable TX/CQ.
   1. Flash `.img.xz` to SD, boot the Pi. With no saved Wi-Fi and no
      Ethernet it broadcasts AP **RigDeck-Setup** (password `rigdeck-setup`).
   2. Join that AP from a phone/PC, open **http://10.42.0.1/**, pick your
-     home Wi-Fi + password. The AP drops, the Pi joins home Wi-Fi, and the
-     first-boot GUI/VNC package install runs over that Wi-Fi.
+     home Wi-Fi + password, and optionally a second network (phone
+     hotspot). Both are saved: home priority 100 beats phone hotspot 50
+     when both are in range, and away from home the Pi joins the phone
+     hotspot by itself (a second network not in range during setup is
+     still saved). The AP drops, the Pi joins the best saved Wi-Fi, and
+     the first-boot GUI/VNC package install runs over that Wi-Fi.
+     **No Wi-Fi at all:** tap **Skip Wi-Fi — stay on this hotspot**; the
+     RigDeck-Setup AP stays up (also on later boots) and RigDeck radio
+     control opens at **http://10.42.0.1/** offline. No internet means
+     no Update/PSK Reporter/QRZ, and first-boot packages (jt9/GUI) are
+     deferred until a Wi-Fi/Ethernet boot — do one Wi-Fi boot first if
+     you want FT8 decode in the field.
   3. Then: SSH `pi@rigdeck.local` (password `rigdeck`), VNC
      `rigdeck.local:5900` (password `rigdeck`) shows the RigDeck GUI
      (Xvfb virtual display). **Change both passwords after first login**
      (`passwd`; `x11vnc -storepasswd`).
   Re-enter Wi-Fi setup: create an empty file `rigdeck-wifi-reset` on the
-  boot/FAT partition, or delete the saved connection over SSH
-  (`nmcli connection delete <SSID>`) and reboot. Later boots with saved
-  Wi-Fi (or Ethernet) skip the AP. Not yet boot-tested on Pi hardware.
+  boot/FAT partition (forgets saved Wi-Fi and hotspot mode) and reboot,
+  or `rigdeck-wifi-add` to add/replace networks keeping the saved ones
+  (e.g. add a phone hotspot later: re-enter home as network 1 and the
+  phone as network 2). Later boots with saved Wi-Fi (or Ethernet) skip
+  the AP; hotspot-mode boots bring the AP up for control at 10.42.0.1.
 - Images are too large for GitHub repo; they live in the workspace, repo has
   app + build scripts to reproduce them.
 

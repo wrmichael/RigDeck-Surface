@@ -3,6 +3,13 @@
 # packages, then start RigDeck headless (Xvfb + VNC). Needs network, which
 # the setup AP flow provides over home Wi-Fi - Ethernet not required.
 set -e
+# Hotspot (skip-Wi-Fi) field mode with no Ethernet: no internet for apt.
+# Defer firstboot (do not mark done) so web radio control starts now;
+# it runs on a later boot once Wi-Fi/Ethernet is set up.
+if [ -f /etc/rigdeck/hotspot-mode ] && ! ip route show default dev eth0 | grep -q .; then
+  echo "hotspot mode, no Ethernet: deferring first-boot package install"
+  exit 0
+fi
 for i in $(seq 1 30); do
   apt-get update && break
   echo "apt-get update failed (try $i); retrying in 10s"

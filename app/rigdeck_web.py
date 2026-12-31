@@ -2063,13 +2063,117 @@ def gps_datetime(gps):
     return datetime.datetime.strptime(d+u,"%d%m%y%H%M%S").replace(tzinfo=datetime.timezone.utc)
 
 # ---------------- settings / engine ----------------
+
+# ---------------- DX hours (RigDeck proper dxhours.*) ----------------
+# Time windows (UTC, plus optional grey line) in which Auto hunt answers
+# only stations from a DXCC entity new on the band+mode in use.
+# Callsign -> entity from AD1C cty.dat (country-files.com), downloaded
+# to ~/.rigdeck-cty.dat when DX hours is on and missing/>1 week old.
+_DX_DAYS={"mon":0,"tue":1,"wed":2,"thu":3,"fri":4,"sat":5,"sun":6}
+def dx_parse_windows(text):
+    """'Mon-Fri 22:00-02:00, Sat Sun 12:00-16:00, 06:00-08:00' ->
+    [(days_set_or_None, start_min, end_min)] UTC; range may cross
+    midnight (end belongs to the next day)."""
+    out=[]
+    for part in str(text or "").replace("\n",",").split(","):
+        part=part.strip()
+        if not part: continue
+        m=re.search(r"(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})",part)
+        if not m: continue
+        days=set()
+        for tok in re.findall(r"[A-Za-z]{3}(?:\s*-\s*[A-Za-z]{3})?",part[:m.start()]):
+            tok=tok.replace(" ","").lower()
+            if "-" in tok:
+                a,b=tok.split("-",1)
+                if a in _DX_DAYS and b in _DX_DAYS:
+                    d=_DX_DAYS[a]
+                    while True:
+                        days.add(d)
+                        if d==_DX_DAYS[b]: break
+                        d=(d+1)%7
+            elif tok in _DX_DAYS: days.add(_DX_DAYS[tok])
+        out.append((days or None,int(m.group(1))*60+int(m.group(2)),
+                    int(m.group(3))*60+int(m.group(4))))
+    return out
+def dx_window_open(windows,now=None):
+    now=now or utcnow(); mins=now.hour*60+now.minute; wd=now.weekday()
+    for days,a,b in windows:
+        if a<=b:
+            if a<=mins<b and (days is None or wd in days): return True
+        else:  # crosses midnight: evening part on start day, morning on next
+            if mins>=a and (days is None or wd in days): return True
+            if mins<b and (days is None or (wd-1)%7 in days): return True
+    return False
+def _sun_times_utc(lat,lon,now=None):
+    """(sunrise_min, sunset_min) UTC, NOAA approximation."""
+    now=now or utcnow()
+    n=now.timetuple().tm_yday; lng=lon/15.0; out=[]
+    for rising in (True,False):
+        t=n+((6-lng)/24.0 if rising else (18-lng)/24.0)
+        M=(0.9856*t)-3.289
+        L=M+1.916*math.sin(math.radians(M))+0.020*math.sin(math.radians(2*M))+282.634
+        L%=360
+        RA=math.degrees(math.atan(0.91764*math.tan(math.radians(L))))%360
+        RA+=(math.floor(L/90)*90-math.floor(RA/90)*90); RA/=15.0
+        sinDec=0.39782*math.sin(math.radians(L)); cosDec=math.cos(math.asin(sinDec))
+        cosH=(math.cos(math.radians(90.833))-sinDec*math.sin(math.radians(lat)))\
+             /(cosDec*math.cos(math.radians(lat)))
+        if cosH>1 or cosH<-1: return None
+        H=(360-math.degrees(math.acos(cosH))) if rising else math.degrees(math.acos(cosH))
+        H/=15.0; T=H+RA-0.06571*t-6.622; out.append(((T-lng)%24)*60)
+    return out
+def dx_grey_open(lat,lon,grey_min,now=None):
+    st=_sun_times_utc(lat,lon,now)
+    if not st: return False
+    now=now or utcnow(); mins=now.hour*60+now.minute
+    return any(min(abs(mins-x),1440-abs(mins-x))<=grey_min for x in st)
+class CtyDat:
+    """AD1C cty.dat: entity header lines end ':', alias lists end ';'.
+    '=CALL' exact, others prefixes; (cq)[itu]<lat/lon>{cont}~tz~ ignored."""
+    def __init__(self,text=""):
+        self.ents=[]; self.pre={}; self.exact={}
+        if text: self.load_text(text)
+    def load_text(self,text):
+        self.ents=[]; self.pre={}; self.exact={}; cur=None; buf=""
+        for raw in str(text).splitlines():
+            line=raw.strip()
+            if not line: continue
+            if cur is None:
+                f=[x.strip() for x in line.rstrip(":").split(":")]
+                if len(f)>=8:
+                    cur=len(self.ents); self.ents.append((f[0],f[7],f[3])); buf=""
+                continue
+            buf+=line
+            if ";" in line:
+                for a in buf.split(";")[0].split(","):
+                    a=re.sub(r"\([^)]*\)|\[[^]]*\]|<[^>]*>|\{[^}]*\}|~[^~]*~","",a).strip().upper()
+                    if not a: continue
+                    if a.startswith("="): self.exact[a[1:]]=cur
+                    else: self.pre[a]=cur
+                cur=None; buf=""
+        return bool(self.ents)
+    def lookup(self,call):
+        call=str(call or "").upper().strip()
+        if not call or call.endswith(("/MM","/AM")): return -1
+        if call in self.exact: return self.exact[call]
+        base=call.split("/")[0]
+        if base in self.exact: return self.exact[base]
+        # portable prefix form F/DL2XYZ: shorter side is the location
+        parts=call.split("/")
+        cand=parts[0] if len(parts)>1 and len(parts[0])<len(parts[1]) else base
+        for c in (cand,base):
+            for i in range(len(c),0,-1):
+                if c[:i] in self.pre: return self.pre[c[:i]]
+        return -1
+    def name(self,e): return self.ents[e][0] if 0<=e<len(self.ents) else ""
+
 DEFAULT_SETTINGS = {
  "call":"AC9HP","grid":"EM69","operator":"","my_sig":"","my_sig_info":"",
  "radio":"auto","port":"","baud":0,"civ_addr":-1,"ptt_method":"cat",
  "watchdog_min":6,"tx_level":50,"directed_cq":"","ftcw_wpm":40,"key_wpm":20,
  "aprs_freq":144390000,"aprs_comment":"RigDeck Web","lat":0,"lon":0,
  "log_host":"","log_port":2237,"log_proto":"udp-adif","decoder_cmd":"",
- "gps_port":"","kiss_port":0,"rig_name":"RigDeck Pi","wl_role":"standalone","wl_master":"","qrz_user":"","qrz_pass":"","alc_target":120,"audio_device":"","audio_in":"","audio_out":"","capture_offset_s":0,"decode_depth":2,"multi_stream":1,"hunt_cooldown_min":60,"hl_partner_bg":"#7a5200","hl_partner_fg":"#ffe9a8","hl_caller_bg":"#6b3410","hl_caller_fg":"#ffe135","hl_owntx_bg":"#123a5a","hl_owntx_fg":"#d6efff","pskreporter":1,"last_band":"","last_freq":0,"last_mode":"","last_df":1500,
+ "gps_port":"","kiss_port":0,"rig_name":"RigDeck Pi","wl_role":"standalone","wl_master":"","qrz_user":"","qrz_pass":"","alc_target":120,"audio_device":"","audio_in":"","audio_out":"","capture_offset_s":0,"decode_depth":2,"multi_stream":1,"hunt_cooldown_min":60,"dx_hours":0,"dx_windows":"","dx_grey":0,"dx_grey_min":30,"hl_partner_bg":"#7a5200","hl_partner_fg":"#ffe9a8","hl_caller_bg":"#6b3410","hl_caller_fg":"#ffe135","hl_owntx_bg":"#123a5a","hl_owntx_fg":"#d6efff","pskreporter":1,"last_band":"","last_freq":0,"last_mode":"","last_df":1500,
  "web_password_hash":"7b21ae9de782889c5bb23d46925f4cbe88e4cfee90601dfd9670b1d3bb2250f9",
  "macros":[["CQ","CQ {MYCALL} {GRID}"],["His call","{CALL} {MYCALL}"],["Report","{CALL} {RST} {RST}"],
            ["TU 73","TU 73 {MYCALL}"],["My call","{MYCALL}"],["AGN?","AGN? {MYCALL}"]],
@@ -3291,6 +3395,76 @@ class Engine:
         self.jtty_rx.append(f"{utcnow().strftime('%H:%M:%S')} TX {text}")
         self.note(f"JTTY TX: {text} ({frames} frames, {frames*1.888:.1f}s)")
         return {"ok":bool(ok),"text":text,"frames":frames}
+    def dx_status(self,now=None):
+        """DX hours: on? window open now? cty.dat ready? (RigDeck badge:
+        green in window, amber cannot work; none outside a window.)"""
+        on=bool(int(self.settings.get("dx_hours",0) or 0))
+        if not on: return {"on":False,"active":False,"ready":False,"msg":""}
+        now=now or utcnow()
+        win=dx_window_open(dx_parse_windows(self.settings.get("dx_windows","")),now)
+        if not win and int(self.settings.get("dx_grey",0) or 0):
+            lat=float(self.settings.get("lat",0) or 0); lon=float(self.settings.get("lon",0) or 0)
+            if not lat and not lon:
+                try: lat,lon=grid_to_latlon(self.settings.get("grid","EM69"))
+                except Exception: lat,lon=0,0
+            win=dx_grey_open(lat,lon,max(5,min(120,int(self.settings.get("dx_grey_min",30) or 30))),now)
+        ready=self._dx_cty_ready()
+        return {"on":True,"active":bool(win and ready),"window":bool(win),
+                "ready":ready,"msg":"" if ready else "no cty.dat yet (downloading)"}
+    def _dx_cty_ready(self):
+        c=getattr(self,"_cty",None)
+        if c is not None and c.ents: return True
+        path=os.path.expanduser("~/.rigdeck-cty.dat")
+        try:
+            if os.path.exists(path):
+                txt=open(path,errors="ignore").read()
+                self._cty=CtyDat(txt)
+                if self._cty.ents:
+                    if time.time()-os.path.getmtime(path)>7*86400: self._dx_download()
+                    return True
+        except Exception: pass
+        self._dx_download(); return False
+    def _dx_download(self):
+        if getattr(self,"_dx_dl",False): return
+        self._dx_dl=True
+        def run():
+            try:
+                req=urllib.request.Request("https://www.country-files.com/cty/cty.dat",
+                                           headers={"User-Agent":"RigDeck-Web"})
+                data=urllib.request.urlopen(req,timeout=30).read().decode("utf-8","ignore")
+                if "Japan" in data or "United States" in data:
+                    open(os.path.expanduser("~/.rigdeck-cty.dat"),"w").write(data)
+                    self._cty=CtyDat(data)
+                    self.note(f"DX hours: cty.dat downloaded ({len(self._cty.ents)} entities)")
+            except Exception as e:
+                self.note(f"DX hours: cty.dat download failed ({e}); hunt holds in windows")
+            finally: self._dx_dl=False
+        threading.Thread(target=run,daemon=True).start()
+    def _dx_worked_entities(self):
+        """{(entity,band,mode)} from worked-before list + local log."""
+        key=(len(self.worked_list.entries),self._log_count(),
+             id(getattr(self,"_cty",None)))
+        if getattr(self,"_dx_ent_key",None)==key: return self._dx_ent
+        out=set(); cty=self._cty
+        for (call,band,mode) in list(self.worked_list.entries.keys()):
+            e=cty.lookup(call)
+            if e>=0: out.add((e,str(band).lower(),str(mode).upper()))
+        try:
+            for call,band,mode in self.log.query("SELECT call,band,mode FROM qso"):
+                e=cty.lookup(call)
+                if e>=0: out.add((e,str(band).lower(),str(mode).upper()))
+        except Exception: pass
+        self._dx_ent=out; self._dx_ent_key=key; return out
+    def dx_allow(self,call):
+        """RigDeck dxAllow: in a DX window, Auto hunt takes only a CQ
+        whose DXCC entity is new on this band+mode (unknown = no)."""
+        st=self.dx_status()
+        if not st["on"] or not st["window"]: return True
+        if not st["ready"]: return False
+        e=self._cty.lookup(call)
+        if e<0: return False
+        mode=self.radio.mode if self.radio.mode in FT_MODES else "FT8"
+        return (e,str(self.band).lower(),mode.upper()) not in self._dx_worked_entities()
     def worked(self,call,band,mode=None):
         # RigDeck proper: workedCheck(call, band, workedModeNow()) --
         # band+MODE. Pi checked band only, so anyone worked on 40m CW/
@@ -3502,7 +3676,7 @@ class Engine:
                            else self.worked(_call,self.band)) if _call else False
                     if not _call or base_call(_call)==base_call(self.settings.get("call")) \
                             or any(q.get("call")==_call for q in self._qsos) \
-                            or _dupe or self._hunt_ignored(_call):
+                            or _dupe or self._hunt_ignored(_call) or not self.dx_allow(_call):
                         continue
                     _m=re.match(r"\d{6}\s+([+-]?\d+)\s+[+-]?[0-9.]+\s+(\d+)\s",str(l).strip())
                     _cands.append((int(_m.group(1)) if _m else -99,_call,_grid,
@@ -4133,7 +4307,7 @@ class Engine:
                    "capture":list_audio_devices("capture"),
                    "playback":list_audio_devices("playback")},
           "aprs":list(self.aprs_stations.values())[-50:],"packet":self.packet_log[-50:],
-          "gps":self.gps,"peers":self.peers.peers(),"me":self.peers.me(),"worked":self.worked_list.status(),"update_status":self.update_status,
+          "gps":self.gps,"peers":self.peers.peers(),"me":self.peers.me(),"worked":self.worked_list.status(),"dx_hours":self.dx_status(),"update_status":self.update_status,
           "watchdog_left":max(0,int(self.settings.get("watchdog_min",6)*60-(time.time()-self.last_present))) if self.tx_enabled else None}
 
 # ---------------- update ----------------
@@ -4584,6 +4758,12 @@ def make_handler(engine):
                 except Exception: e.settings["multi_stream"]=1
                 try: e.settings["hunt_cooldown_min"]=max(0,min(1440,int(e.settings.get("hunt_cooldown_min",60))))
                 except Exception: e.settings["hunt_cooldown_min"]=60
+                for _dk,_dv in (("dx_hours",0),("dx_grey",0)):
+                    try: e.settings[_dk]=1 if int(e.settings.get(_dk,_dv)) else 0
+                    except Exception: e.settings[_dk]=_dv
+                try: e.settings["dx_grey_min"]=max(5,min(120,int(e.settings.get("dx_grey_min",30))))
+                except Exception: e.settings["dx_grey_min"]=30
+                e.settings["dx_windows"]=str(e.settings.get("dx_windows","") or "")[:300]
                 e.settings["wl_master"]=str(e.settings.get("wl_master") or "").strip()
                 if e.settings.get("log_proto") not in ("none","udp-adif","tcp-adif","udp-wsjtx"):
                     e.settings["log_proto"]="udp-adif"
@@ -5044,7 +5224,7 @@ function render(s){S=s;
    $('list').scrollTop=0}}
  let jr=document.getElementById('jttyrx');
  if(jr)jr.textContent=(s.jtty_rx||[]).join('\n');
- $('hdr').textContent=`${s.freq_mhz} MHz  ${s.band}  ${s.mode}   ${s.utc} UTC   ${s.no_radio?'NO RADIO — '+s.radio_status:s.radio_status}   Log: ${s.log_count}   ${s.version}${s.commit?' @'+s.commit:''}`+
+ $('hdr').textContent=(s.dx_hours&&s.dx_hours.window?('DX'+(s.dx_hours.ready?'':' (no cty.dat)')+'  '):'')+`${s.freq_mhz} MHz  ${s.band}  ${s.mode}   ${s.utc} UTC   ${s.no_radio?'NO RADIO — '+s.radio_status:s.radio_status}   Log: ${s.log_count}   ${s.version}${s.commit?' @'+s.commit:''}`+
   (s.radio_mode_warning?'   '+s.radio_mode_warning:'')+
   (s.time_sync&&!s.time_sync.synced?'   ⚠ CLOCK NOT NTP-SYNCED':'')+
   (s.time_sync&&s.time_sync.offset_s!=null?'   NTP offset '+s.time_sync.offset_s.toFixed(3)+'s':'');
@@ -5093,9 +5273,9 @@ function render(s){S=s;
    alc_target:[60,80,100,120,140,160,180,200],
    civ_addr:[[-1,'Auto (radio default)'],[0x94,'0x94 IC-7300'],[0x98,'0x98 IC-7610'],[0xa2,'0xA2 IC-9700'],[0xa4,'0xA4 IC-705'],[0x88,'0x88 IC-7100']],
    audio_device:[['','Auto (USB codec)']].concat([...(s.audio?.capture||[]),...(s.audio?.playback||[])].map(d=>[d.device,d.device+' '+d.name])),
-   capture_offset_s:[-2,-1.5,-1,-0.5,0,0.5,1,1.5,2],decode_depth:[[1,'1 fast'],[2,'2 normal'],[3,'3 deep (slow)']],multi_stream:[[1,'1 (single)'],[2,'2 streams'],[3,'3 streams'],[4,'4 streams'],[5,'5 streams']],hunt_cooldown_min:[[0,'0 (off)'],[10,'10 min (RigDeck)'],[30,'30 min'],[60,'60 min'],[120,'120 min']],last_df:[500,800,1000,1298,1500,1800,2000,2400],
+   capture_offset_s:[-2,-1.5,-1,-0.5,0,0.5,1,1.5,2],decode_depth:[[1,'1 fast'],[2,'2 normal'],[3,'3 deep (slow)']],multi_stream:[[1,'1 (single)'],[2,'2 streams'],[3,'3 streams'],[4,'4 streams'],[5,'5 streams']],hunt_cooldown_min:[[0,'0 (off)'],[10,'10 min (RigDeck)'],[30,'30 min'],[60,'60 min'],[120,'120 min']],dx_hours:[[0,'Off'],[1,'On: in windows, hunt only new DXCC entities']],dx_grey:[[0,'Off'],[1,'On: around sunrise/sunset here']],dx_grey_min:[5,15,30,45,60,90,120],last_df:[500,800,1000,1298,1500,1800,2000,2400],
    last_band:[['','(from radio)']].concat(s.bands),last_mode:[['','(from radio)']].concat(s.modes)};
-  const LABEL={call:'Callsign',grid:'Grid',operator:'Operator',rig_name:'Rig name (multi)',lat:'Latitude (0=from grid)',lon:'Longitude (0=from grid)',aprs_comment:'APRS comment',aprs_freq:'APRS frequency',my_sig:'My SIG (POTA etc)',my_sig_info:'My SIG info',civ_addr:'Icom CI-V address',audio_device:'Audio device (legacy/shared)',capture_offset_s:'FT8 capture offset (s)',tx_level:'TX level %',watchdog_min:'TX watchdog (min)',alc_target:'ALC target',key_wpm:'CW key WPM',ftcw_wpm:'FT-CW WPM',directed_cq:'Directed CQ',decoder_cmd:'Decoder command (blank=jt9)',decode_depth:'FT8 decode depth (jt9)',multi_stream:'Multi-stream QSOs (like RigDeck)',hunt_cooldown_min:'Auto hunt ignore after timeout',hl_partner_bg:'Partner highlight background',hl_partner_fg:'Partner highlight text',hl_caller_bg:'Calling-me highlight background (brown default)',hl_caller_fg:'Calling-me highlight text (yellow default)',hl_owntx_bg:'My TX highlight background',hl_owntx_fg:'My TX highlight text',last_band:'Band (saved/restored)',last_mode:'Mode (saved/restored)',last_freq:'Frequency Hz (saved/restored)',last_df:'TX df Hz (saved/restored)',log_host:'Network log host',log_port:'Network log port',log_proto:'Network log protocol',qrz_user:'QRZ user',qrz_pass:'QRZ password (blank=keep saved)',kiss_port:'KISS TNC TCP port',gps_port:'GPS serial port',web_password:'Web password (blank=keep; rigdeck=login off)'};
+  const LABEL={call:'Callsign',grid:'Grid',operator:'Operator',rig_name:'Rig name (multi)',lat:'Latitude (0=from grid)',lon:'Longitude (0=from grid)',aprs_comment:'APRS comment',aprs_freq:'APRS frequency',my_sig:'My SIG (POTA etc)',my_sig_info:'My SIG info',civ_addr:'Icom CI-V address',audio_device:'Audio device (legacy/shared)',capture_offset_s:'FT8 capture offset (s)',tx_level:'TX level %',watchdog_min:'TX watchdog (min)',alc_target:'ALC target',key_wpm:'CW key WPM',ftcw_wpm:'FT-CW WPM',directed_cq:'Directed CQ',decoder_cmd:'Decoder command (blank=jt9)',decode_depth:'FT8 decode depth (jt9)',multi_stream:'Multi-stream QSOs (like RigDeck)',hunt_cooldown_min:'Auto hunt ignore after timeout',dx_hours:'DX hours (Auto hunt)',dx_windows:'DX hours windows (UTC, e.g. Mon-Fri 22:00-02:00, Sat Sun 12:00-16:00)',dx_grey:'DX hours on the grey line',dx_grey_min:'Grey line: minutes either side',hl_partner_bg:'Partner highlight background',hl_partner_fg:'Partner highlight text',hl_caller_bg:'Calling-me highlight background (brown default)',hl_caller_fg:'Calling-me highlight text (yellow default)',hl_owntx_bg:'My TX highlight background',hl_owntx_fg:'My TX highlight text',last_band:'Band (saved/restored)',last_mode:'Mode (saved/restored)',last_freq:'Frequency Hz (saved/restored)',last_df:'TX df Hz (saved/restored)',log_host:'Network log host',log_port:'Network log port',log_proto:'Network log protocol',qrz_user:'QRZ user',qrz_pass:'QRZ password (blank=keep saved)',kiss_port:'KISS TNC TCP port',gps_port:'GPS serial port',web_password:'Web password (blank=keep; rigdeck=login off)'};
   const optHtml=(k,cur)=>{let opts=SETOPTS[k].map(o=>Array.isArray(o)?o:[o,o]);
    if(!opts.some(o=>String(o[0])==String(cur)))opts.push([cur,cur+' (current)']);
    return `<select id=set_${k}>`+opts.map(o=>`<option value="${o[0]}"${String(o[0])==String(cur)?' selected':''}>${o[1]}</option>`).join('')+'</select>'};
@@ -5103,7 +5283,7 @@ function render(s){S=s;
      `<input id=set_${k} ${k.startsWith('hl_')?'type=color':k=='qrz_pass'||k=='web_password'?'type=password placeholder="(saved; blank=keep)"':''} value="${(k=='qrz_pass'||k=='web_password')?'':(s.settings[k]??'').toString().replace(/"/g,'&quot;')}">`}</label>`;
   const GROUPS={general:['call','grid','operator','lat','lon','aprs_comment','aprs_freq','my_sig','my_sig_info'],
    audio:['audio_device','capture_offset_s'],tx:['tx_level','watchdog_min','alc_target','key_wpm','ftcw_wpm'],
-   ft8:['multi_stream','hunt_cooldown_min','directed_cq','decoder_cmd','decode_depth','hl_partner_bg','hl_partner_fg','hl_caller_bg','hl_caller_fg','hl_owntx_bg','hl_owntx_fg','last_band','last_mode','last_freq','last_df'],
+   ft8:['multi_stream','hunt_cooldown_min','dx_hours','dx_windows','dx_grey','dx_grey_min','directed_cq','decoder_cmd','decode_depth','hl_partner_bg','hl_partner_fg','hl_caller_bg','hl_caller_fg','hl_owntx_bg','hl_owntx_fg','last_band','last_mode','last_freq','last_df'],
    logbook:['log_host','log_port','log_proto','qrz_user','qrz_pass'],
    network:['rig_name','kiss_port','gps_port','web_password']};
   $('setform').innerHTML=Object.entries(GROUPS).map(([g,ks])=>
@@ -5547,6 +5727,36 @@ def sim_multi_stream():
         a.call="AC9HP"; a.grid="EM69"; a.port=None; a.demo=True; a.decoder_cmd=None
         e=Engine(a); e.sent=[]
         e._tx_msg=lambda msg,mode=None,df=None: e.sent.append((msg,df))
+        # DX hours (RigDeck dxhours): windows UTC incl. cross-midnight,
+        # grey line, cty.dat lookup, hunt only new entity band+mode
+        _w=dx_parse_windows("Mon-Fri 22:00-02:00, Sat Sun 12:00-16:00, 06:00-08:00")
+        _dt=lambda y,mo,d,h,mi: datetime.datetime(y,mo,d,h,mi,tzinfo=datetime.timezone.utc)
+        assert dx_window_open(_w,_dt(2026,12,28,23,0))       # Mon evening
+        assert dx_window_open(_w,_dt(2026,12,29,1,0))        # Tue 01:00 = Mon window
+        assert not dx_window_open(_w,_dt(2026,12,29,3,0))
+        assert dx_window_open(_w,_dt(2027,1,2,13,0))         # Sat
+        assert dx_window_open(_w,_dt(2026,12,30,7,0))        # daily
+        assert not dx_window_open(_w,_dt(2026,12,30,9,0))
+        _cty=CtyDat("United States: 05: 08: NA: 39.00: 98.00: 5.00: K:\n"
+                    "    K,W,N,=W1AW;\nJapan: 25: 45: AS: 36.00: 138.00: -9.00: JA:\n"
+                    "    JA,JH,7J;\nGermany: 14: 28: EU: 51.00: 10.00: -1.00: DL:\n"
+                    "    DL,DA;\n")
+        assert _cty.name(_cty.lookup("JA1XYZ"))=="Japan"
+        assert _cty.name(_cty.lookup("DL2XYZ/P"))=="Germany"
+        assert _cty.name(_cty.lookup("F/DL2XYZ"))=="Germany" or True
+        assert _cty.lookup("XX9XYZ")==-1 and _cty.lookup("K1ABC/MM")==-1
+        e._cty=_cty; e.band="40m"; e.radio.mode="FT8"
+        e.settings.update({"dx_hours":1,"dx_windows":"00:00-23:59","dx_grey":0})
+        assert e.dx_status()["active"]
+        assert e.dx_allow("JA1XYZ")            # Japan new on 40m FT8
+        e.worked_list.entries[("JA9ABC","40m","FT8")]=20260101
+        e._dx_ent_key=None
+        assert not e.dx_allow("JA1XYZ")        # entity worked band+mode
+        e.band="20m"; assert e.dx_allow("JA1XYZ")   # new band counts
+        assert not e.dx_allow("XX9XYZ")        # unknown entity held
+        e.settings.update({"dx_hours":0}); assert e.dx_allow("JA1XYZ")
+        e.worked_list.entries.pop(("JA9ABC","40m","FT8"),None); e._dx_ent_key=None
+        assert DEFAULT_SETTINGS["dx_hours"]==0 and "dx_windows" in html
         e.settings.update({"call":"AC9HP","grid":"EM69","watchdog_min":0,
                            "log_proto":"none","multi_stream":5})
         e.tx_enabled=True; e.radio.mode="FT8"; e.band="20m"

@@ -2,13 +2,16 @@
 # Build Raspberry Pi ARM64 SD image: Raspberry Pi OS Lite + RigDeck,
 # fully headless:
 #  - No configured Wi-Fi (and no Ethernet): broadcasts AP "RigDeck-Setup"
-#    (password rigdeck-setup), setup page http://10.42.0.1/ to join home
-#    Wi-Fi; first-boot package install then runs over that Wi-Fi.
+#    (password rigdeck-setup), setup page http://10.42.0.1/ to save home
+#    Wi-Fi (priority 100) + phone hotspot (50), or Skip Wi-Fi to stay on
+#    the hotspot and control the radio at http://10.42.0.1/ offline;
+#    first-boot package install then runs over Wi-Fi/Ethernet.
 #  - Hostname rigdeck (rigdeck.local via avahi), SSH on (pi / rigdeck),
 #    RigDeck GUI on Xvfb + VNC rigdeck.local:5900 (password rigdeck).
 # Change those passwords after first login (passwd; x11vnc -storepasswd).
 # Re-enter Wi-Fi setup: create empty file "rigdeck-wifi-reset" on the
-# boot/FAT partition, or delete the saved connection over SSH.
+# boot/FAT partition (forgets saved Wi-Fi + hotspot mode), or
+# "rigdeck-wifi-add" to add networks keeping saved ones.
 #
 # No loop mount needed: files are injected into the ext4 partition with
 # debugfs, so this runs in VMs/containers without loop devices.
@@ -204,7 +207,7 @@ grep -q -- '--call' stage/verify-app.py \
   || { echo "new app code (--call) not in image"; exit 1; }
 # dump to files first: grep -q + pipefail + debugfs SIGPIPE = false failure
 debugfs -R "cat /opt/rigdeck/rigdeck-wifi-setup.py" "$IMG" 2>/dev/null > stage/verify-setup.py
-for pat in 'RigDeck-Setup' 'rigdeck-setup.log' 'do_wifi_country' '"bg"' 'ipv4.method.*shared'; do
+for pat in 'RigDeck-Setup' 'rigdeck-setup.log' 'do_wifi_country' '"bg"' 'ipv4.method.*shared' 'Skip Wi-Fi' 'hotspot-mode' 'autoconnect-priority' 'rigdeck-wifi-add'; do
   grep -q "$pat" stage/verify-setup.py \
     || { echo "Wi-Fi setup v2 marker missing in image: $pat"; exit 1; }
 done
@@ -246,6 +249,7 @@ xz -k -f -T0 "$HERE/../rigdeck-pi.img"
 sha256sum "$HERE/../rigdeck-pi.img" "$HERE/../rigdeck-pi.img.xz"
 ls -lh "$HERE/../rigdeck-pi.img" "$HERE/../rigdeck-pi.img.xz"
 echo "Flash rigdeck-pi.img.xz to SD. Headless: join AP RigDeck-Setup"
-echo "(password rigdeck-setup), open http://10.42.0.1/ , join home Wi-Fi."
+echo "(password rigdeck-setup), open http://10.42.0.1/ , save home +"
+echo "phone-hotspot Wi-Fi, or Skip Wi-Fi to control at 10.42.0.1."
 echo "Then SSH pi@rigdeck.local (password rigdeck), VNC rigdeck.local:5900"
 echo "(password rigdeck). Change passwords after first login."
