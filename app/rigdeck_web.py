@@ -4737,8 +4737,12 @@ def make_handler(engine):
             if u.path=="/api/state": return self._send(200, engine.state())
             if u.path=="/api/spec" and board and "b" in q: return self._send(200, board.spec())
             if u.path=="/api/spec": return self._send(200, engine.spec_json())
-            if u.path=="/log.adi": return self._send(200, engine.adif(0), "text/plain")
-            if u.path=="/archive.adi": return self._send(200, engine.adif(), "text/plain")
+            if u.path in ("/log.adi","/archive.adi"):
+                # RigDeck /multi on another board reads these cross-origin: allow LAN pages (login off too)
+                origin=self.headers.get("Origin") or ""
+                lan=origin=="null" or re.match(r"http://(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)",origin)
+                return self._send(200, engine.adif(0 if u.path=="/log.adi" else None), "text/plain",
+                                  {"Access-Control-Allow-Origin":origin} if lan else None)
             if u.path=="/api/log":
                 rows=engine.log.query(
                   "SELECT id,call,band,mode,freq_hz,rst_sent,rst_rcvd,grid,qso_date,time_on,comment,name FROM qso ORDER BY id DESC LIMIT 500")
