@@ -3209,6 +3209,8 @@ class Engine:
                         if self.radio.freq!=_old_freq:
                             _old_band=self.band; self.band=band_for_freq(self.radio.freq)
                             self.persist_state(force=self.band!=_old_band)
+                    # operating mode / TX on changes too (saved when changed, at most every 5 s)
+                    self.persist_state()
                     wd=self.settings.get("watchdog_min",6)
                     if self.tx_enabled and wd and time.time()-self.last_present>wd*60:
                         self.tx_enabled=False; self.auto="manual"; self.qso=None; self.cancel_queued_tx("watchdog"); self.radio.ptt(False); self.note("TX watchdog: TX off, Auto CQ/hunt off (operator absent; set watchdog 0 in Settings>TX to disable)")
