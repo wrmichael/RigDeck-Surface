@@ -4157,11 +4157,14 @@ class Engine:
                 (when_dt.strftime("%Y%m%d"),when_dt.strftime("%H%M%S"),rid))
         self.worked_list.add_lines(
             f"{call.upper()},{band},{mode.upper()},{(when_dt or utcnow()):%Y%m%d}")
-        self.send_netlog(call,band,mode,freq,rst_s,rst_r,grid,df=df)
+        # in the background: a logger that does not answer (TCP, 3 s) must not hold up the next TX slot
+        threading.Thread(target=self.send_netlog,args=(call,band,mode,freq,rst_s,rst_r,grid),
+                         kwargs={"df":df},daemon=True).start()
         return rid
-    def adif(self, archived=None):
+    def adif(self, archived=None, only_id=None):
         q="SELECT call,band,mode,freq_hz,rst_sent,rst_rcvd,grid,qso_date,time_on,comment,name,operator,my_sig_info FROM qso"
-        if archived is not None: q+=f" WHERE COALESCE(archived,0)={int(archived)}"
+        if only_id is not None: q+=f" WHERE id={int(only_id)}"
+        elif archived is not None: q+=f" WHERE COALESCE(archived,0)={int(archived)}"
         out=["RigDeck Web ADIF export","<ADIF_VER:5>3.1.0","<PROGRAMID:11>RigDeck-Web","<EOH>"]
         for row in self.log.query(q+" ORDER BY id"):
             call,band,mode,freq,rs,rr,grid,date,ton,comment,name,op,sig=row
@@ -4190,7 +4193,9 @@ class Engine:
         host=self.settings.get("log_host")
         if not host: return "not configured"
         port=int(self.settings.get("log_port",2237))
-        rec=self.adif().strip().splitlines()[-1] if self.log.count() else ""
+        # only the newest record (was: the whole log exported for its last line, on every contact)
+        _last=self.log.query1("SELECT MAX(id) FROM qso")
+        rec=self.adif(only_id=_last[0]).strip().splitlines()[-1] if _last and _last[0] is not None else ""
         try:
             if proto=="tcp-adif":
                 with socket.create_connection((host,port),timeout=3) as s:
@@ -4214,7 +4219,8 @@ class Engine:
                 with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as s:
                     for pkt in pkts: s.sendto(pkt,(host,port))
             else:
-                socket.socket(socket.AF_INET,socket.SOCK_DGRAM).sendto(rec.encode(),(host,port))
+                with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as s:
+                    s.sendto(rec.encode(),(host,port))
             label={"tcp-adif":"TCP ADIF","udp-adif":"UDP ADIF","udp-wsjtx":"UDP WSJT-X"}.get(proto,proto)
             self.note(f"sent {call.upper()} to {host}:{port} ({label})")
             return f"sent to {host}"
