@@ -34,3 +34,17 @@ start; more than one Claude session works on this repo.
 - .106 = rigdeck-95f8, TS-2000 on /dev/ttyUSB0, VOX PTT. Since 2026-12-31 its network log goes to ShackLog
   (TCP 192.168.68.114:2333), not Log4OM on .137 by UDP; its "Send test to logger" re-sends the latest contact
   (ShackLog answers "duplicate already in the log").
+
+## Review 2026-12-31 (PC session; on .106 at cea4d32)
+- Fixed: open `c=txen v=1` (TX on without the login); board page imported rigdeck_web a second time (runs as
+  __main__); decode times 00:00:00 on the board page (jt9 prints 000000; stamp_decode_lines now applied);
+  updater: files from `.../<sha>/...` (raw `.../main/` is cached 5 min and mixed versions), and a new version's
+  own UPDATE_FILES are read so added files come in the same update; send_netlog built the whole log as ADIF
+  per contact (now the newest row only), ran in the sequencer's thread (now background), leaked a UDP socket;
+  selftest `html` -> `HTML`.
+- pyflakes (ignoring unused names): clean after that.
+- Selftest under WSL: the capture-stream block needs `jt9` on PATH; the real-TX timing block (~6984,
+  `_inflight_msgs`) and a later dupe check fail on WSL with the untouched code too. Not looked into further.
+- Open, not changed: a contact the logger does not take is not kept as unsent (no Send unsent like the board);
+  "Send test to logger" re-sends the newest real contact under its own call, not a T1EST record; after an
+  update/restart the Pi comes back in Manual with TX off.
