@@ -748,12 +748,18 @@ def scale_wav(data, level_pct):
             rate,ch,sw,n=w.getframerate(),w.getnchannels(),w.getsampwidth(),w.getnframes()
             frames=w.readframes(n)
         if sw!=2: return data
-        import struct as _st
-        vals=_st.unpack("<%dh"%(len(frames)//2),frames[:len(frames)//2*2])
-        peak=max((abs(v) for v in vals),default=0)
-        # normalize peak to level fraction of full scale
-        gain=(level*32767/peak) if peak else 0
-        out=_st.pack("<%dh"%len(vals),*[max(-32767,min(32767,int(v*gain))) for v in vals])
+        try:
+            import numpy as _np
+            vals=_np.frombuffer(frames[:len(frames)//2*2],dtype="<i2").astype(_np.float64)
+            peak=float(_np.max(_np.abs(vals))) if len(vals) else 0
+            gain=(level*32767/peak) if peak else 0
+            out=_np.clip(vals*gain,-32767,32767).astype("<i2").tobytes()
+        except ImportError:
+            import struct as _st
+            vals=_st.unpack("<%dh"%(len(frames)//2),frames[:len(frames)//2*2])
+            peak=max((abs(v) for v in vals),default=0)
+            gain=(level*32767/peak) if peak else 0
+            out=_st.pack("<%dh"%len(vals),*[max(-32767,min(32767,int(v*gain))) for v in vals])
         buf=io.BytesIO()
         with wave.open(buf,"wb") as w:
             w.setnchannels(ch); w.setsampwidth(sw); w.setframerate(rate); w.writeframes(out)
@@ -939,9 +945,16 @@ def wav_samples(data):
     return rate,[x/32768 for x in s]
 def samples_wav(samples,rate=12000):
     buf=io.BytesIO()
+    try:
+        import numpy as _np
+        frames=_np.clip(_np.asarray(samples,dtype=_np.float64),-1,1)
+        raw=(frames*30000).astype("<i2").tobytes()
+    except Exception:
+        from array import array as _arr
+        raw=_arr("h",[int(max(-1,min(1,x))*30000) for x in samples]).tobytes()
     with wave.open(buf,"wb") as w:
         w.setnchannels(1); w.setsampwidth(2); w.setframerate(rate)
-        w.writeframes(b"".join(struct.pack("<h",int(max(-1,min(1,x))*30000)) for x in samples))
+        w.writeframes(raw)
     return buf.getvalue()
 def psk31_wav(text,freq=1500,rate=12000):
     bits="1"*16+"00"+psk_encode_bits(text)+"1"*16
@@ -1440,6 +1453,21 @@ def ft8_wav(tones,df=1500,mode="FT8",rate=48000):
     bt=1.0 if mode in ("FT4","FT2") else 2.0
     n=int(rate*dur); w0,w1,w2=_gfsk_pulse_weights(n,bt)
     ext=[tones[0]]+list(tones)+[tones[-1]]
+    # Fast path (numpy, present with wsjtx deps on Pi OS): pure-Python
+    # 606k-sample loop + scale took >1.25s on the dev VM, more on the
+    # Pi -- hunt's first call missed the answer slot entirely (log:
+    # 'TX waiting 27.4s'), partner had moved on. RigDeck proper
+    # synthesizes in firmware and keys at boundary+0.5.
+    try:
+        import numpy as _np
+        w0a,w1a,w2a=_np.asarray(w0),_np.asarray(w1),_np.asarray(w2)
+        tone=_np.empty(len(tones)*n)
+        for k in range(len(tones)):
+            tone[k*n:(k+1)*n]=ext[k]*w0a+ext[k+1]*w1a+ext[k+2]*w2a
+        phase=_np.cumsum(2*math.pi*(df+spacing*tone)/rate)
+        return samples_wav(0.7*_np.sin(phase),rate)
+    except ImportError:
+        pass
     phase=0.0; out=[]; sin=math.sin; two_pi=2*math.pi
     for k in range(len(tones)):
         a,b,d=ext[k],ext[k+1],ext[k+2]
@@ -3249,9 +3277,16 @@ class Engine:
         self.jtty_rx.append(f"{utcnow().strftime('%H:%M:%S')} TX {text}")
         self.note(f"JTTY TX: {text} ({frames} frames, {frames*1.888:.1f}s)")
         return {"ok":bool(ok),"text":text,"frames":frames}
-    def worked(self,call,band):
-        r=self.log.query1("SELECT COUNT(*) FROM qso WHERE call=? AND band=?",(call.upper(),band))
-        return bool(r and r[0]) or self.worked_list.worked(call,band)
+    def worked(self,call,band,mode=None):
+        # RigDeck proper: workedCheck(call, band, workedModeNow()) --
+        # band+MODE. Pi checked band only, so anyone worked on 40m CW/
+        # SSB was skipped by Auto hunt: eligible pool collapsed to ~1
+        # CQ (usually DX/pileup, Wayne log 'strongest of 1 eligible')
+        # while ordinary FT8 callers never got a turn.
+        mode=mode or (self.radio.mode if self.radio.mode in FT_MODES else "FT8")
+        r=self.log.query1("SELECT COUNT(*) FROM qso WHERE call=? AND band=? AND mode=?",
+                          (call.upper(),band,mode.upper()))
+        return bool(r and r[0]) or self.worked_list.worked(call,band,mode)
     def cancel_queued_tx(self,reason=""):
         """Cancel any queued (not yet keyed) FT TX. Every path that
         ends a QSO/CQ -- HALT, Manual, mode/band change, timeout,
@@ -3290,7 +3325,7 @@ class Engine:
             # key now, late in the answer slot, or the partner never
             # hears us at all.
             target=reserved if reserved and \
-                reserved>now-(min(2.2,period*0.15) if parity is not None else 0) else \
+                reserved>now-(min(2.6,period*0.18) if parity is not None else 0) else \
                 self._next_tx_slot(period,now,parity=parity)
             self._reserve_tx_slot(target)
             # Nominal start boundary+0.5s FT8/FT4, +0.25s FT2 (jt9 DT=0
@@ -3469,7 +3504,7 @@ class Engine:
         if self._pending_tx_slot \
                 and (self._pending_tx_slot>now+0.4
                      or (parity is not None
-                         and self._pending_tx_slot>=now-min(2.2,period*0.15))) \
+                         and self._pending_tx_slot>=now-min(2.6,period*0.18))) \
                 and (parity is None
                      or int(self._pending_tx_slot//period)%2==parity):
             return self._pending_tx_slot
@@ -3477,7 +3512,7 @@ class Engine:
             b=math.ceil((now+0.4)/period)*period
         else:
             b=math.floor(now/period)*period
-            if now-b>min(2.2,period*0.15): b+=period  # too late for this slot
+            if now-b>min(2.6,period*0.18): b+=period  # too late for this slot
         while b in self._tx_slots or b<=self._last_tx_slot+period \
                 or (parity is not None and int(b//period)%2!=parity):
             b+=period
