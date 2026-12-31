@@ -4624,7 +4624,8 @@ def make_handler(engine):
             if u.path=="/api/cmd" and b"c=" in raw[:64]:
                 form=parse_qs(raw.decode(errors="ignore"),keep_blank_values=True); c=(form.get("c") or [""])[0]
                 if c=="halt": engine.qso=None; engine.tx_enabled=False; engine.auto="manual"; engine.cancel_queued_tx("multi HALT"); engine.radio.ptt(False)
-                elif c=="txen": engine.tx_enabled=(form.get("v") or ["0"])[0]=="1"
+                elif c=="txen" and ((form.get("v") or ["0"])[0]!="1" or self._authed()):
+                    engine.tx_enabled=(form.get("v") or ["0"])[0]=="1"   # turning TX ON needs the login (when one is set)
                 elif c=="cwstop": engine.radio.ptt(False)
                 elif board and self._authed():          # the board page's own commands
                     engine.last_present=time.time()
@@ -5773,7 +5774,7 @@ def sim_multi_stream():
         assert not e.dx_allow("XX9XYZ")        # unknown entity held
         e.settings.update({"dx_hours":0}); assert e.dx_allow("JA1XYZ")
         e.worked_list.entries.pop(("JA9ABC","40m","FT8"),None); e._dx_ent_key=None
-        assert DEFAULT_SETTINGS["dx_hours"]==0 and "dx_windows" in html
+        assert DEFAULT_SETTINGS["dx_hours"]==0 and "dx_windows" in HTML
         e.settings.update({"call":"AC9HP","grid":"EM69","watchdog_min":0,
                            "log_proto":"none","multi_stream":5})
         e.tx_enabled=True; e.radio.mode="FT8"; e.band="20m"

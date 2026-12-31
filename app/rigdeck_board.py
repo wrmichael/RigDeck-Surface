@@ -10,6 +10,7 @@ import datetime
 import json
 import os
 import re
+import sys
 import threading
 import time
 
@@ -59,6 +60,8 @@ def load_page():
 class Board:
     def __init__(self, engine):
         self.e = engine
+        # the module the Engine came from (__main__ when rigdeck_web.py runs as a program): never import it again
+        self.W = sys.modules[type(engine).__module__]
         self.lock = threading.Lock()
         self.dec = collections.deque(maxlen=400)       # {"id","t","p","snr","dt","f","m","line"}
         self.dec_id = 0
@@ -199,8 +202,7 @@ class Board:
         hw = (getattr(r, "hw_mode_name", "") or "").upper()
         ts = {}
         try:
-            import rigdeck_web as W
-            ts = W.time_sync_status()
+            ts = self.W.time_sync_status()
         except Exception:
             pass
         with self.lock:
@@ -253,7 +255,7 @@ class Board:
             "log": {"n": n_cur, "all": n_all, "behind": False, "ok": 0, "fail": 0, "unsent": 0, "last": []},
             "msg": self.msg or (e.activity[-1] if e.activity else ""),
             "net": "Pi / Surface: " + " ".join(str(p) for p in (e.peers.me().get("ip"),) if p),
-            "ver": "Pi " + str(getattr(__import__("rigdeck_web"), "VERSION", "")) + "@" + str(e.version_commit or ""),
+            "ver": "Pi " + str(getattr(self.W, "VERSION", "")) + "@" + str(e.version_commit or ""),
             "site": "", "k0dog": False, "conlog": False, "betan": False,
         }
         if (query.get("cfg") or ["0"])[0] == "1":
@@ -287,8 +289,7 @@ class Board:
             m = MODE_TO_PI.get(g("m"), g("m"))
             pi_cmd("/api/cmd", {"action": "mode", "mode": m})
         elif c == "band":
-            import rigdeck_web as W
-            pi_cmd("/api/cmd", {"action": "band", "band": W.band_for_freq(hz())})
+            pi_cmd("/api/cmd", {"action": "band", "band": self.W.band_for_freq(hz())})
         elif c in ("freq", "qsy"):
             pi_cmd("/api/cmd", {"action": "freq", "mhz": hz() / 1e6})
         elif c == "txen":
