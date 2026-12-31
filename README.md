@@ -189,8 +189,16 @@ then http://127.0.0.1/ (or :8080 fallback) . Selftest: `python3 app/rigdeck_web.
 `main/web/index.html`), answered by `app/rigdeck_board.py` in the board's format (`/api/state?since=`,
 `/api/spec?b=1`, `POST /api/cmd` with `c=`). Working there: Operate (decodes, waterfall, click to work, CQ,
 Manual / Auto CQ / Auto answer, Enable / Halt TX, Tune, TX Hz, bands, FT8 / FT4 / FT-CW, dial), the Log tab
-(list, search, delete), Log QSO, and Settings (call, grid, unit name, network log, QRZ, TX level, watchdog,
-worked-before list, DX hours; the rest is kept but not used). Board features the Pi does not have yet say so in
+(list, search, delete, Send unsent), Log QSO, PSK31 (receive text, send), APRS (stations heard with distance and
+direction, beacon, messages), Packet (monitor) and the BBS (list, read, post, kill), and Settings (call, grid,
+unit name, network log, QRZ, TX level, watchdog, worked-before list, DX hours, the do-not-work list and answer
+priority; the rest is kept but not used).
+
+**Do-not-work list and answer priority** work as on the board: a listed station (the call, a part of a portable
+call such as VE3/W1ABC, or a prefix ending in `*`) is never answered or hunted automatically; with answer priority
+on, Auto answer and the stations calling our CQ are taken by the rules in order (POTA/WWFF, SOTA, DX beyond the
+set distance, 1x1 special event calls, weakest, strongest), off: the strongest. APRS messages sent from the board
+page are not resent until acknowledged (the board does), and incoming connections on packet are not answered. Board features the Pi does not have yet say so in
 the page's banner. The earlier page is at **`/classic`** (`"web_page": "classic"` in `~/.rigdeck-web.json` puts it back at `/`).
 To refresh the board page, copy `main/web/index.html` from the RigDeck repo over `app/board.html`.
 

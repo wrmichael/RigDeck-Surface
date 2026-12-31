@@ -2173,7 +2173,7 @@ DEFAULT_SETTINGS = {
  "watchdog_min":6,"tx_level":50,"directed_cq":"","ftcw_wpm":40,"key_wpm":20,
  "aprs_freq":144390000,"aprs_comment":"RigDeck Web","lat":0,"lon":0,
  "log_host":"","log_port":2237,"log_proto":"udp-adif","decoder_cmd":"",
- "gps_port":"","kiss_port":0,"rig_name":"RigDeck Pi","wl_role":"standalone","wl_master":"","qrz_user":"","qrz_pass":"","alc_target":120,"audio_device":"","audio_in":"","audio_out":"","capture_offset_s":0,"decode_depth":2,"multi_stream":1,"hunt_cooldown_min":60,"dx_hours":0,"dx_windows":"","dx_grey":0,"dx_grey_min":30,"hl_partner_bg":"#7a5200","hl_partner_fg":"#ffe9a8","hl_caller_bg":"#6b3410","hl_caller_fg":"#ffe135","hl_owntx_bg":"#123a5a","hl_owntx_fg":"#d6efff","pskreporter":1,"last_band":"","last_freq":0,"last_mode":"","last_df":1500,"last_auto":"manual","last_txen":0,
+ "gps_port":"","kiss_port":0,"rig_name":"RigDeck Pi","wl_role":"standalone","wl_master":"","qrz_user":"","qrz_pass":"","alc_target":120,"audio_device":"","audio_in":"","audio_out":"","capture_offset_s":0,"decode_depth":2,"multi_stream":1,"hunt_cooldown_min":60,"dx_hours":0,"dx_windows":"","dx_grey":0,"dx_grey_min":30,"hl_partner_bg":"#7a5200","hl_partner_fg":"#ffe9a8","hl_caller_bg":"#6b3410","hl_caller_fg":"#ffe135","hl_owntx_bg":"#123a5a","hl_owntx_fg":"#d6efff","pskreporter":1,"last_band":"","last_freq":0,"last_mode":"","last_df":1500,"last_auto":"manual","last_txen":0,"dnw":"","prio_on":0,"prio":"pota,sota,dx,ses,-weak,strong","dx_km":2500,
  "web_password_hash":"7b21ae9de782889c5bb23d46925f4cbe88e4cfee90601dfd9670b1d3bb2250f9",
  "macros":[["CQ","CQ {MYCALL} {GRID}"],["His call","{CALL} {MYCALL}"],["Report","{CALL} {RST} {RST}"],
            ["TU 73","TU 73 {MYCALL}"],["My call","{MYCALL}"],["AGN?","AGN? {MYCALL}"]],
@@ -2550,6 +2550,37 @@ def pskreporter_packet(receiver_call,receiver_grid,software,spots,sequence=0,
     return hdr+desc+rx+tx
 _PSK_GRID_RE=re.compile(r"^[A-R]{2}\d{2}([A-X]{2})?$")
 _PSK_CALL_RE=re.compile(r"^(?=.*\d)(?=.*[A-Z])[A-Z0-9/]{3,}$")
+def call_listed(listed,call):
+    """RigDeck's do-not-work match (qso.cpp callListed): the call, any part of it (VE3/W1ABC/P), or a prefix
+    ending in * (XX9*: the call or a part longer than 2 starting with it)."""
+    c=str(call or "").strip().upper().strip("<>")
+    if not c: return False
+    parts=c.split("/")
+    for e in listed or ():
+        e=str(e).strip().upper()
+        if not e: continue
+        if e.endswith("*"):
+            pre=e[:-1]
+            if pre and (c.startswith(pre) or any(p.startswith(pre) and len(p)>2 for p in parts)): return True
+        elif c==e or e in parts: return True
+    return False
+PRIO_RULES=("pota","sota","dx","ses","weak","strong")
+def prio_parse(text):
+    """'pota,-sota,dx,...' -> [(rule,on)], unknown dropped, missing rules added (off), like RigDeck parsePrio."""
+    out=[]
+    for t in str(text or "").split(","):
+        t=t.strip().lower(); on=not t.startswith("-"); t=t.lstrip("-")
+        if t in PRIO_RULES and t not in [r for r,_ in out]: out.append((t,on))
+    for r in PRIO_RULES:
+        if r not in [x for x,_ in out]: out.append((r,False))
+    return out
+def grid_km(a,b):
+    try:
+        la1,lo1=grid_to_latlon(a); la2,lo2=grid_to_latlon(b)
+    except Exception: return -1
+    la1,lo1,la2,lo2=map(math.radians,(la1,lo1,la2,lo2))
+    d=math.sin(la1)*math.sin(la2)+math.cos(la1)*math.cos(la2)*math.cos(lo2-lo1)
+    return int(math.acos(max(-1,min(1,d)))*6371+0.5)
 def stamp_decode_lines(lines,slot_time):
     """Replace jt9's HHMMSS field with the actual UTC slot time.
     jt9 decodes a sliced ring-buffer wav whose start is not wall-clock
@@ -3607,6 +3638,31 @@ class Engine:
             self.note("TX check: SignaLink PTT LED, TX knob/level, Audio Out = USB codec, "
                       "PTT=VOX in Settings>Radio, radio mode USB (Kenwood MD2, not FSK/FSR), power/ALC")
         return ok
+    def dnw_blocked(self,call):
+        return call_listed([x for x in re.split(r"[,\s]+",str(self.settings.get("dnw") or "")) if x],call)
+    def prio_key(self,tag,call,grid,snr):
+        """Sort key, best first (RigDeck Sequencer::better): with priority on, the rules in order, a tie keeps
+        the order heard; off: the strongest."""
+        snr=-99 if snr is None else int(snr)
+        try: on=int(self.settings.get("prio_on") or 0)
+        except Exception: on=0
+        if not on: return (-snr,)
+        try: dxkm=int(self.settings.get("dx_km") or 2500)
+        except Exception: dxkm=2500
+        k=[]
+        for rule,ok in prio_parse(self.settings.get("prio")):
+            if not ok: continue
+            if rule=="pota": k.append(0 if tag in ("POTA","WWFF") else 1)
+            elif rule=="sota": k.append(0 if tag=="SOTA" else 1)
+            elif rule=="dx":
+                km=grid_km(self.settings.get("grid") or "",grid or "") if grid else -1
+                k.append(0 if km>=0 and km>dxkm else 1)
+            elif rule=="ses":
+                c=str(call or "")
+                k.append(0 if len(c)==3 and c[0].isalpha() and c[1].isdigit() and c[2].isalpha() else 1)
+            elif rule=="weak": k.append(snr)
+            elif rule=="strong": k.append(-snr)
+        return tuple(k)
     def set_auto(self,a):
         """Auto CQ/hunt button. Auto CQ enables TX and starts next slot
         immediately, decode or no decode. Multi-stream: CQ stream runs
@@ -3717,20 +3773,22 @@ class Engine:
                     _dupe=(self.worked_today(_call,self.band) if _tag
                            else self.worked(_call,self.band)) if _call else False
                     if not _call or base_call(_call)==base_call(self.settings.get("call")) \
+                            or self.dnw_blocked(_call) \
                             or any(q.get("call")==_call for q in self._qsos) \
                             or _dupe or self._hunt_ignored(_call) or not self.dx_allow(_call):
                         continue
                     _m=re.match(r"\d{6}\s+([+-]?\d+)\s+[+-]?[0-9.]+\s+(\d+)\s",str(l).strip())
                     _cands.append((int(_m.group(1)) if _m else -99,_call,_grid,
                                    int(_m.group(2)) if _m else None,
-                                   boundary if boundary is not None else decode_slot_s(l)))
-                _cands.sort(key=lambda c:-c[0])  # strongest first, ties: list order
-                for _snr,_call,_grid,_rdf,_slot in _cands:
+                                   boundary if boundary is not None else decode_slot_s(l),_tag))
+                # strongest first (ties: list order); with answer priority on, RigDeck's rules
+                _cands.sort(key=lambda c:self.prio_key(c[5],c[1],c[2],c[0]))
+                for _snr,_call,_grid,_rdf,_slot,_tag in _cands:
                     if len(self._qsos)>=self.max_streams(): break
                     if any(q.get("call")==_call for q in self._qsos): continue
                     self.note(f"Auto hunt: answering {_call} ({_snr:+d}dB"
                               f"{'' if _rdf is None else f' @{_rdf}Hz'}) on held TX df "
-                              f"{self.df}Hz, strongest of {len(_cands)} eligible CQ(s)")
+                              f"{self.df}Hz, {'best by priority' if int(self.settings.get('prio_on') or 0) else 'strongest'} of {len(_cands)} eligible CQ(s)")
                     self.start_qso(_call,_grid,snr=_snr,rx_df=_rdf,rx_slot_s=_slot)
     def _next_tx_slot(self,period,now=None,parity=None):
         """Next allowable TX slot boundary. FT8/FT4 alternate: never TX in
@@ -4018,6 +4076,16 @@ class Engine:
         stage=q.get("stage","cq" if not partner else "hunt")
         completable=bool(q.get("got_report")) and stage in ("sent_rr73","sent_rreport")
         reply=None; reply_snr=None; reply_df=None; reply_slot=None; hashed_caller=False; extras=[]
+        if not partner and lines:
+            # several stations answering our CQ: the first taken is the best by the answer priority
+            # (off: the strongest), like RigDeck; the others become extra streams in that order
+            def _ck(l):
+                t=decode_tokens(l)
+                if len(t)<2 or t[0].strip("<>")!=me: return (1,)
+                _m=re.match(r"\d{6}\s+([+-]?\d+)\s",str(l).strip())
+                g=t[2] if len(t)>2 and re.match(r"^[A-R]{2}\d\d$",t[2] or "") else ""
+                return (0,)+self.prio_key("",t[1].strip("<>"),g,int(_m.group(1)) if _m else None)
+            lines=sorted(lines,key=_ck)
         for l in (lines or []):
             toks=decode_tokens(l)
             if len(toks)<2: continue
@@ -4057,6 +4125,8 @@ class Engine:
                     hashed_caller=True; continue
             if base_call(caller)==base_call(me): continue
             if partner and caller!=partner: continue
+            if not partner and self.dnw_blocked(caller):
+                continue                          # do-not-work list: never answered automatically
             if reply is not None:
                 # another caller answering our CQ same slot -> own stream
                 if caller!=reply[1].strip("<>") and rest not in ("RR73","73","RRR"):
@@ -5385,7 +5455,7 @@ function render(s){S=s;
    audio_device:[['','Auto (USB codec)']].concat([...(s.audio?.capture||[]),...(s.audio?.playback||[])].map(d=>[d.device,d.device+' '+d.name])),
    capture_offset_s:[-2,-1.5,-1,-0.5,0,0.5,1,1.5,2],decode_depth:[[1,'1 fast'],[2,'2 normal'],[3,'3 deep (slow)']],multi_stream:[[1,'1 (single)'],[2,'2 streams'],[3,'3 streams'],[4,'4 streams'],[5,'5 streams']],hunt_cooldown_min:[[0,'0 (off)'],[10,'10 min (RigDeck)'],[30,'30 min'],[60,'60 min'],[120,'120 min']],dx_hours:[[0,'Off'],[1,'On: in windows, hunt only new DXCC entities']],dx_grey:[[0,'Off'],[1,'On: around sunrise/sunset here']],dx_grey_min:[5,15,30,45,60,90,120],last_df:[500,800,1000,1298,1500,1800,2000,2400],
    last_band:[['','(from radio)']].concat(s.bands),last_mode:[['','(from radio)']].concat(s.modes)};
-  const LABEL={call:'Callsign',grid:'Grid',operator:'Operator',rig_name:'Rig name (multi)',lat:'Latitude (0=from grid)',lon:'Longitude (0=from grid)',aprs_comment:'APRS comment',aprs_freq:'APRS frequency',my_sig:'My SIG (POTA etc)',my_sig_info:'My SIG info',civ_addr:'Icom CI-V address',audio_device:'Audio device (legacy/shared)',capture_offset_s:'FT8 capture offset (s)',tx_level:'TX level %',watchdog_min:'TX watchdog (min)',alc_target:'ALC target',key_wpm:'CW key WPM',ftcw_wpm:'FT-CW WPM',directed_cq:'Directed CQ',decoder_cmd:'Decoder command (blank=jt9)',decode_depth:'FT8 decode depth (jt9)',multi_stream:'Multi-stream QSOs (like RigDeck)',hunt_cooldown_min:'Auto hunt ignore after timeout',dx_hours:'DX hours (Auto hunt)',dx_windows:'DX hours windows (UTC, e.g. Mon-Fri 22:00-02:00, Sat Sun 12:00-16:00)',dx_grey:'DX hours on the grey line',dx_grey_min:'Grey line: minutes either side',hl_partner_bg:'Partner highlight background',hl_partner_fg:'Partner highlight text',hl_caller_bg:'Calling-me highlight background (brown default)',hl_caller_fg:'Calling-me highlight text (yellow default)',hl_owntx_bg:'My TX highlight background',hl_owntx_fg:'My TX highlight text',last_band:'Band (saved/restored)',last_mode:'Mode (saved/restored)',last_freq:'Frequency Hz (saved/restored)',last_df:'TX df Hz (saved/restored)',last_auto:'Operating mode (saved/restored)',last_txen:'TX on (saved/restored, 1/0)',log_host:'Network log host',log_port:'Network log port',log_proto:'Network log protocol',qrz_user:'QRZ user',qrz_pass:'QRZ password (blank=keep saved)',kiss_port:'KISS TNC TCP port',gps_port:'GPS serial port',web_password:'Web password (blank=keep; rigdeck=login off)'};
+  const LABEL={call:'Callsign',grid:'Grid',operator:'Operator',rig_name:'Rig name (multi)',lat:'Latitude (0=from grid)',lon:'Longitude (0=from grid)',aprs_comment:'APRS comment',aprs_freq:'APRS frequency',my_sig:'My SIG (POTA etc)',my_sig_info:'My SIG info',civ_addr:'Icom CI-V address',audio_device:'Audio device (legacy/shared)',capture_offset_s:'FT8 capture offset (s)',tx_level:'TX level %',watchdog_min:'TX watchdog (min)',alc_target:'ALC target',key_wpm:'CW key WPM',ftcw_wpm:'FT-CW WPM',directed_cq:'Directed CQ',decoder_cmd:'Decoder command (blank=jt9)',decode_depth:'FT8 decode depth (jt9)',multi_stream:'Multi-stream QSOs (like RigDeck)',hunt_cooldown_min:'Auto hunt ignore after timeout',dx_hours:'DX hours (Auto hunt)',dx_windows:'DX hours windows (UTC, e.g. Mon-Fri 22:00-02:00, Sat Sun 12:00-16:00)',dx_grey:'DX hours on the grey line',dx_grey_min:'Grey line: minutes either side',hl_partner_bg:'Partner highlight background',hl_partner_fg:'Partner highlight text',hl_caller_bg:'Calling-me highlight background (brown default)',hl_caller_fg:'Calling-me highlight text (yellow default)',hl_owntx_bg:'My TX highlight background',hl_owntx_fg:'My TX highlight text',last_band:'Band (saved/restored)',last_mode:'Mode (saved/restored)',last_freq:'Frequency Hz (saved/restored)',last_df:'TX df Hz (saved/restored)',last_auto:'Operating mode (saved/restored)',dnw:'Do-not-work list (calls, VE3/W1ABC parts, XX9* prefixes)',prio_on:'Answer priority on (1/0)',prio:'Answer priority order (pota,sota,dx,ses,weak,strong; -rule = off)',dx_km:'DX distance for priority (km)',last_txen:'TX on (saved/restored, 1/0)',log_host:'Network log host',log_port:'Network log port',log_proto:'Network log protocol',qrz_user:'QRZ user',qrz_pass:'QRZ password (blank=keep saved)',kiss_port:'KISS TNC TCP port',gps_port:'GPS serial port',web_password:'Web password (blank=keep; rigdeck=login off)'};
   const optHtml=(k,cur)=>{let opts=SETOPTS[k].map(o=>Array.isArray(o)?o:[o,o]);
    if(!opts.some(o=>String(o[0])==String(cur)))opts.push([cur,cur+' (current)']);
    return `<select id=set_${k}>`+opts.map(o=>`<option value="${o[0]}"${String(o[0])==String(cur)?' selected':''}>${o[1]}</option>`).join('')+'</select>'};
@@ -5393,7 +5463,7 @@ function render(s){S=s;
      `<input id=set_${k} ${k.startsWith('hl_')?'type=color':k=='qrz_pass'||k=='web_password'?'type=password placeholder="(saved; blank=keep)"':''} value="${(k=='qrz_pass'||k=='web_password')?'':(s.settings[k]??'').toString().replace(/"/g,'&quot;')}">`}</label>`;
   const GROUPS={general:['call','grid','operator','lat','lon','aprs_comment','aprs_freq','my_sig','my_sig_info'],
    audio:['audio_device','capture_offset_s'],tx:['tx_level','watchdog_min','alc_target','key_wpm','ftcw_wpm'],
-   ft8:['multi_stream','hunt_cooldown_min','dx_hours','dx_windows','dx_grey','dx_grey_min','directed_cq','decoder_cmd','decode_depth','hl_partner_bg','hl_partner_fg','hl_caller_bg','hl_caller_fg','hl_owntx_bg','hl_owntx_fg','last_band','last_mode','last_freq','last_df','last_auto','last_txen'],
+   ft8:['multi_stream','hunt_cooldown_min','dx_hours','dx_windows','dx_grey','dx_grey_min','directed_cq','decoder_cmd','decode_depth','hl_partner_bg','hl_partner_fg','hl_caller_bg','hl_caller_fg','hl_owntx_bg','hl_owntx_fg','last_band','last_mode','last_freq','last_df','last_auto','last_txen','dnw','prio_on','prio','dx_km'],
    logbook:['log_host','log_port','log_proto','qrz_user','qrz_pass'],
    network:['rig_name','kiss_port','gps_port','web_password']};
   $('setform').innerHTML=Object.entries(GROUPS).map(([g,ks])=>

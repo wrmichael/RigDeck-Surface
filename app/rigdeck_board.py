@@ -33,7 +33,8 @@ CFG_MAP = {"call": ("call", str), "grid": ("grid", str), "rigName": ("rig_name",
            "wlMaster": ("wl_master", str), "cwWpm": ("ftcw_wpm", int), "keyWpm": ("key_wpm", int),
            "aprsFreq": ("aprs_freq", int), "aprsComment": ("aprs_comment", str), "kissPort": ("kiss_port", int),
            "dxOn": ("dx_hours", int), "dxWin": ("dx_windows", str), "dxGrey": ("dx_grey", int),
-           "dxGreyMin": ("dx_grey_min", int), "ftMultiN": ("multi_stream", int)}
+           "dxGreyMin": ("dx_grey_min", int), "ftMultiN": ("multi_stream", int),
+           "dnw": ("dnw", str), "prioOn": ("prio_on", int), "prio": ("prio", str), "dxKm": ("dx_km", int)}
 SECRET = {"qrzPass"}
 
 # What a board shows for settings the Pi does not use (kept in settings["board_cfg"] when changed).
@@ -41,7 +42,7 @@ DEFAULT_CFG = {
     "macro1": "CQ|CQ CQ DE {MYCALL} {MYCALL} K", "macro2": "His call|{CALL}", "macro3": "Report|{CALL} UR {RST} {RST} BK",
     "macro4": "TU 73|TU 73 DE {MYCALL} E E", "macro5": "My call|{MYCALL}", "macro6": "AGN?|AGN?", "msetOn": "1",
     "mset1": "General~CQ|CQ CQ DE {MYCALL} {MYCALL} K~His call|{CALL}~Report|{CALL} UR {RST} {RST} BK~TU 73|TU 73 DE {MYCALL} E E~My call|{MYCALL}~AGN?|AGN?",
-    "prioOn": "0", "prio": "pota,sota,dx,ses,-weak,strong", "dxKm": "2500", "dnw": "", "opMode": "0", "cqParity": "0",
+"opMode": "0", "cqParity": "0",
     "useRR73": "1", "maxRetries": "5", "consoleLog": "1", "betaNotice": "0", "confirmQso": "0", "uiTheme": "0",
     "uiMeter": "0", "radioType": "0", "pttMethod": "0", "asetOn": "1", "loginOn": "0", "talkOn": "0",
 }
@@ -69,6 +70,10 @@ class Board:
         self.spec_seq = 0
         self._spec_key = None
         self.page = load_page()
+        self.psk_buf, self.psk_base, self._psk_last = "", 0, ""   # PSK31 text with a running position (board: psk.seq)
+        self.aprs_seen = {}                                       # call -> [first ms, last ms, count, info]
+        self.aprs_msgs = []                                       # messages sent from this page: {n,t,f,to,x,out,ack,tries}
+        self.aprs_n = 0
         orig = engine.add_decodes
 
         def add_decodes(lines, slot_time=None):
@@ -194,6 +199,80 @@ class Board:
                  "rr": num(q.get("rst_r")) if dx and q.get("got_report") else -99,
                  "try": int(q.get("repeats") or 0), "m": m}, n, nxt)
 
+    def _psk_take(self):
+        """The Pi keeps the last 2000 PSK31 characters; turn that into new text with a running position."""
+        cur = self.e.psk_rx or ""
+        if cur == self._psk_last:
+            return
+        old = self._psk_last
+        tail = old[-120:]
+        i = cur.rfind(tail) if tail else -1
+        new = cur[i + len(tail):] if tail and i >= 0 else cur
+        self._psk_last = cur
+        self.psk_buf += new
+        if len(self.psk_buf) > 4000:
+            cut = len(self.psk_buf) - 4000
+            self.psk_buf, self.psk_base = self.psk_buf[cut:], self.psk_base + cut
+
+    def _psk_state(self, query):
+        self._psk_take()
+        seq = self.psk_base + len(self.psk_buf)
+        try:
+            since = int((query.get("psk") or ["0"])[0])
+        except ValueError:
+            since = 0
+        since = max(self.psk_base, min(since, seq))
+        return {"seq": seq, "f": int(self.e.df), "afc": int(self.e.df), "q": 0,
+                "text": self.psk_buf[since - self.psk_base:] if since < seq else ""}
+
+    def _aprs_state(self):
+        e, W = self.e, self.W
+        now = int(time.time() * 1000)
+        try:
+            mlat, mlon = W.grid_to_latlon(e.settings.get("grid") or "EM69")
+        except Exception:
+            mlat = mlon = None
+        st = []
+        for call, x in list(e.aprs_stations.items()):
+            info = x.get("info", "")
+            seen = self.aprs_seen.get(call)
+            if not seen:
+                seen = self.aprs_seen[call] = [now, now, 1, info]
+            elif seen[3] != info:
+                seen[1], seen[2], seen[3] = now, seen[2] + 1, info
+            d = {"c": call, "t": seen[1], "n": seen[2], "sym": "/-", "cm": info, "p": ""}
+            try:
+                pos = W.aprs_parse_position(info) or {}
+                if pos.get("lat") is not None:
+                    d["lat"], d["lon"] = pos["lat"], pos["lon"]
+                    d["sym"] = pos.get("sym") or "/-"
+                    if mlat is not None:
+                        import math
+                        la1, lo1, la2, lo2 = map(math.radians, (mlat, mlon, pos["lat"], pos["lon"]))
+                        h = math.sin((la2 - la1) / 2) ** 2 + math.cos(la1) * math.cos(la2) * math.sin((lo2 - lo1) / 2) ** 2
+                        d["km"] = round(6371 * 2 * math.asin(min(1, math.sqrt(h))), 1)
+                        y = math.sin(lo2 - lo1) * math.cos(la2)
+                        xx = math.cos(la1) * math.sin(la2) - math.sin(la1) * math.cos(la2) * math.cos(lo2 - lo1)
+                        d["brg"] = int((math.degrees(math.atan2(y, xx)) + 360) % 360)
+            except Exception:
+                pass
+            st.append(d)
+        st.sort(key=lambda d: -d["t"])
+        raw = []
+        for fr in e.packet_log[-50:]:
+            if isinstance(fr, dict):
+                raw.append([now, "%s>%s:%s" % (fr.get("src", ""), fr.get("dst", ""), fr.get("info", ""))])
+        return {"me": e.settings.get("call", ""), "src": "grid " + (e.settings.get("grid") or ""), "next": -1,
+                "dcd": False, "queued": 0, "freq": int(e.settings.get("aprs_freq", 144390000) or 0), "st": st[:60],
+                "msgs": self.aprs_msgs[-100:], "raw": raw, "mbIn": 0,
+                "mbOut": len(self.aprs_msgs)}
+
+    def _send_aprs(self, info, path=("WIDE1-1", "WIDE2-1"), why="APRS"):
+        e, W = self.e, self.W
+        frame = W.ax25_frame(e.settings["call"], "APRDCK", info, path)
+        threading.Thread(target=lambda: e.tx_audio(W.afsk1200_wav(frame), "AFSK1200/" + why), daemon=True).start()
+        return frame
+
     def state(self, query):
         e, r = self.e, self.e.radio
         try:
@@ -256,7 +335,7 @@ class Board:
                    "tune": False, "wd": False, "rf": False, "wdLeft": -1 if wdl is None else int(wdl),
                    "wdMin": int(float(e.settings.get("watchdog_min", 0) or 0))},
             "qso": qso, "lvl": -30, "dec": dec, "decId": dec_id, "decMs": 0,
-            "psk": {"seq": 0, "f": 1000, "afc": 1000, "q": 0, "text": ""},
+            "psk": self._psk_state(query),
             "cwdec": {"seq": 0, "clr": 0, "f": 700, "afc": 700, "wpm": 0, "q": 0, "key": False, "text": ""},
             "wl": wl,
             "log": {"n": n_cur, "all": n_all, "behind": False, "ok": 0, "fail": 0,
@@ -266,6 +345,8 @@ class Board:
             "ver": "Pi " + str(getattr(self.W, "VERSION", "")) + "@" + str(e.version_commit or ""),
             "site": "", "k0dog": False, "conlog": False, "betan": False,
         }
+        if r.mode in ("APRS", "PKT"):
+            out["aprs"] = self._aprs_state()
         if (query.get("cfg") or ["0"])[0] == "1":
             out["cfg"] = self.cfg()
         return out
@@ -331,6 +412,55 @@ class Board:
             pi_cmd("/api/cmd", {"action": "clear"})
             with self.lock:
                 self.dec.clear()
+        elif c in ("psktx", "aprsbeacon", "aprsmsg") and not e.tx_enabled:
+            return {"ok": False, "err": "Press Enable TX first"}
+        elif c == "psktx":
+            t = (g("text") or "").rstrip("\n")
+            if not t.strip():
+                return {"ok": False, "err": "Nothing to send"}
+            threading.Thread(target=lambda: pi_cmd("/api/psk_send", {"text": t}), daemon=True).start()
+        elif c == "pskfreq":
+            pi_cmd("/api/cmd", {"action": "df", "df": hz()})
+        elif c == "aprsbeacon":
+            threading.Thread(target=lambda: pi_cmd("/api/aprs_beacon", {}), daemon=True).start()
+            self.msg = "APRS beacon sent"
+        elif c == "aprsmsg" and e.radio.mode not in ("APRS", "PKT"):
+            return {"ok": False, "err": "Switch the mode to APRS first"}
+        elif c == "aprsmsg":
+            to, text = (g("to") or "").strip().upper(), (g("text") or "").strip()
+            if not to or not text:
+                return {"ok": False, "err": "Give a call and a message"}
+            if len(text) > 67:
+                return {"ok": False, "err": "Up to 67 characters"}
+            self.aprs_n += 1
+            self._send_aprs(":%-9s:%s{%d" % (to, text, self.aprs_n), ("WIDE1-1",), "APRS message")
+            self.aprs_msgs.append({"n": self.aprs_n, "t": int(time.time() * 1000), "f": e.settings.get("call", ""),
+                                   "to": to, "x": text, "out": True, "ack": False, "tries": 1})
+        elif c == "aprsclear":
+            e.aprs_stations.clear()
+            self.aprs_seen.clear()
+        elif c == "aprsdel":
+            n = int(g("n") or 0)
+            self.aprs_msgs = [m for m in self.aprs_msgs if m["n"] != n]
+        elif c == "pktview":
+            return self.pktview(form)
+        elif c == "bbslist":
+            return {"ok": True, "msgs": [{"n": m["id"], "to": m.get("to", ""), "from": m.get("from", ""),
+                                          "date": m.get("utc", ""), "subj": m.get("subject", ""), "read": True}
+                                         for m in reversed(e.bbs.msgs)]}
+        elif c == "bbsread":
+            m = next((x for x in e.bbs.msgs if str(x["id"]) == str(g("n"))), None)
+            if not m:
+                return {"ok": False, "err": "No such message"}
+            return {"ok": True, "body": "From %s to %s, %s\nSubject: %s\n\n%s" % (
+                m.get("from", ""), m.get("to", ""), m.get("utc", ""), m.get("subject", ""), m.get("body", ""))}
+        elif c == "bbspost":
+            if not (g("to") or "").strip():
+                return {"ok": False, "err": "Give a call (or ALL)"}
+            e.bbs.post(e.settings.get("call", ""), g("to").strip(), g("subj") or "", g("body") or "")
+        elif c == "bbskill":
+            e.bbs.msgs = [x for x in e.bbs.msgs if str(x["id"]) != str(g("n"))]
+            e.bbs.save()
         elif c == "set":
             return self.set(form, pi_cmd)
         elif c == "logread":
@@ -377,6 +507,36 @@ class Board:
         else:
             return {"ok": False, "err": f"\"{c}\" is not on the Pi version yet (the classic page is at /classic)"}
         return {"ok": True}
+
+    def pktview(self, form):
+        e = self.e
+        try:
+            mon_from = int(form.get("mon") or 0)
+        except ValueError:
+            mon_from = 0
+        log = e.packet_log
+        base = getattr(self, "_pk_base", 0)
+        if len(log) > 500:                        # keep the Pi's list short; count what was dropped
+            drop = len(log) - 500
+            del log[:drop]
+            base += drop
+        self._pk_base = base
+        mon = []
+        for i, fr in enumerate(log):
+            n = base + i + 1
+            if n > mon_from and isinstance(fr, dict):
+                mon.append([n, "%s>%s: %s" % (fr.get("src", ""), fr.get("dst", ""), fr.get("info", ""))])
+        conn = e.conn or {}
+        st = str(conn.get("state") or "disconnected")
+        return {"ok": True, "state": "disconnected" if st.startswith("disc") else st.split(" ")[0],
+                "peer": conn.get("peer", ""), "via": "", "wait": 0, "dcd": False,
+                "aprsMode": e.radio.mode in ("APRS", "PKT"), "me": e.settings.get("call", ""),
+                "txen": bool(e.tx_enabled), "accept": False, "freq": int(e.radio.freq),
+                "pktFreq": int(e.settings.get("aprs_freq", 144390000) or 0),
+                "aprsFreq": int(e.settings.get("aprs_freq", 144390000) or 0),
+                "kiss": {"port": int(e.settings.get("kiss_port") or 0), "clients": 0}, "term": [], "mon": mon[-200:],
+                "bbs": {"on": True, "call": e.settings.get("call", ""), "count": len(e.bbs.msgs), "users": [],
+                        "note": "", "telnet": 0, "logins": []}}
 
     def logread(self, form):
         e = self.e
