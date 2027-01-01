@@ -58,6 +58,21 @@ def load_page():
     return html.replace('fetch("/api/spec"', 'fetch("/api/spec?b=1"')
 
 
+
+# The page pops up "msg" as a banner. The engine's activity list is mostly the technical trail (aplay, PTT ON/OFF,
+# jt9 timings, TX waiting ...): Wayne, 2027-01-01: "a lot of extra messages pop up on operating screen". Only the
+# newest line meant for the operator is shown; the rest stays in Logs / Diagnostics.
+_TECH = re.compile(r"^(TX (sent|waiting|start)\b|TX [A-Z0-9/<>.]+ [A-Z0-9/<>.]+( |$)|PTT |jt9 |CAT |Band/freq from CAT|"
+                   r"aplay|arecord|PSK Reporter|Spot|spot|[Dd]ecod|NTP|DT |Clock|clock|audio |Audio |RX slot|slot |"
+                   r"peers|Peer|worked|Worked|QRZ lookup|lookup|GPS|gps|"
+                   r"TX queued|Auto hunt:|Auto CQ:|QSO timeout|Answering|Calling|\S+ busy with)")
+def operator_note(activity):
+    for line in reversed(list(activity)[-40:]):
+        line = str(line)
+        if line and not _TECH.match(line):
+            return line
+    return ""
+
 class Board:
     def __init__(self, engine):
         self.e = engine
@@ -367,7 +382,7 @@ class Board:
             "wl": wl,
             "log": {"n": n_cur, "all": n_all, "behind": False, "ok": 0, "fail": 0,
                     "unsent": e.unsent_count() if hasattr(e, "unsent_count") else 0, "last": []},
-            "msg": self.msg or (e.activity[-1] if e.activity else ""),
+            "msg": self.msg or operator_note(e.activity),
             "net": "Pi / Surface: " + " ".join(str(p) for p in (e.peers.me().get("ip"),) if p),
             "ver": self.W.version_text(e.version_commit or ""),
             "site": "", "k0dog": False, "conlog": False, "betan": False,
