@@ -79,7 +79,7 @@ except Exception:  # standalone fallback (same schema/conventions)
         return row
     def audio_row(width=96, seconds=0.25): return None
 
-VERSION = "1.1.2"   # Pi version: raise it with every change pushed (see CLAUDE.md)
+VERSION = "1.1.3"   # Pi version: raise it with every change pushed (see CLAUDE.md)
 def version_text(commit=""):
     """The one way the Pi's version is shown everywhere (pages, peers, logs):
     "Pi 1.1.0 (02ab59c)", the commit the Update button installed."""
@@ -2856,6 +2856,7 @@ class Engine:
         self.band=(band_for_freq(_cat_freq) if _cat_freq else
                    _saved_band if _saved_band in dict(ALL_BANDS) else band_for_freq(self.radio.freq))
         self.tx_enabled=False; self.auto="manual"; self.last_tx=""; self._tx_lock=threading.Lock()
+        self._tap_resume=None  # Auto hunt / Auto CQ to go back to after a tapped call (auto_tick)
         try: self.df=max(0,min(3000,int(self.settings.get("last_df") or 1500)))
         except Exception: self.df=1500
         self._persisted_state=None; self._persist_at=0
@@ -3675,11 +3676,17 @@ class Engine:
             elif rule=="weak": k.append(snr)
             elif rule=="strong": k.append(-snr)
         return tuple(k)
+    def tap_from_auto(self):
+        """A tap (or Work) while Auto hunt / Auto CQ runs: that contact is
+        made in Manual, then auto_tick goes back to the mode it came from,
+        as the RigDeck board does (Wayne, 2027-01-01)."""
+        if self.auto in ("autohunt","autocq"): self._tap_resume=self.auto
     def set_auto(self,a):
         """Auto CQ/hunt button. Auto CQ enables TX and starts next slot
         immediately, decode or no decode. Multi-stream: CQ stream runs
         alongside partner streams up to Settings multi_stream."""
         if a not in ("manual","autocq","autohunt"): a="manual"
+        self._tap_resume=None  # the operator chose a mode
         prev=self.auto; self.last_present=time.time()
         with self._auto_lock:
             if a=="manual" and prev=="manual" and self._qsos:
@@ -3707,6 +3714,13 @@ class Engine:
                           f"{self.max_streams()} CQ(s)")
     def auto_tick(self):
         """Decode-independent Auto CQ driver (worker, 1s)."""
+        if self._tap_resume:
+            with self._auto_lock:   # (not between a tap's qso=None and its start_qso)
+                r=self._tap_resume
+                if r and (self.auto!="manual" or not self.tx_enabled): self._tap_resume=None   # HALT, watchdog, a mode chosen
+                elif r and not self._qsos:
+                    self._tap_resume=None; self.auto=r
+                    self.note(f"Tapped call finished: back to {'Auto hunt' if r=='autohunt' else 'Auto CQ'}")
         if self.auto!="autocq": return
         if not self.tx_enabled:
             if time.time()-self._auto_why_at>30:
@@ -4054,6 +4068,7 @@ class Engine:
         if base_call(t["call"])==base_call(self.settings.get("call")):
             self.note(f"Tap ignored: {t['call']} is your own call"); return False
         with self._auto_lock:
+            self.tap_from_auto()
             self.auto="manual"; self.tx_enabled=True
             if self.max_streams()<=1:
                 self.qso=None; self.cancel_queued_tx("manual tap-to-call")
@@ -4846,7 +4861,7 @@ def make_handler(engine):
                 elif action=="work":
                     if b.get("line"): e.work_line(b["line"])
                     elif b.get("call"):
-                        e.auto="manual"; e.tx_enabled=True
+                        e.tap_from_auto(); e.auto="manual"; e.tx_enabled=True
                         if e.max_streams()<=1:
                             e.qso=None; e.cancel_queued_tx("manual work")
                         e.note(f"Manual call: {b['call']} -- TX enabled, calling next FT slot")
@@ -7117,6 +7132,14 @@ card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 H
     e._capturing=0; e._processing=1; e.auto_tick()
     assert not _tx and e.qso["repeats"]==0,_tx
     e._processing=0; e.auto="manual"; e.qso=None; e.tx_enabled=False
+    # A tap during Auto hunt: that call in Manual, then back to Auto hunt (Wayne, 2027-01-01)
+    e.tx_enabled=True; e.set_auto("autohunt"); e.qso=None
+    e.tap_from_auto(); e.auto="manual"; e.start_qso("K3LR")
+    e.auto_tick(); assert e.auto=="manual" and e._tap_resume=="autohunt",(e.auto,e._tap_resume)
+    e.qso=None; e.auto_tick(); assert e.auto=="autohunt" and e._tap_resume is None,(e.auto,e._tap_resume)
+    e.tap_from_auto(); e.auto="manual"; e.start_qso("K3LR"); e.tx_enabled=False   # HALT: stays Manual
+    e.qso=None; e.auto_tick(); assert e.auto=="manual" and e._tap_resume is None,e.auto
+    e.auto="manual"; e.qso=None; e.tx_enabled=False
     # Unanswered Auto CQ repeats cleanly, never QSO-timeouts (Wayne log:
     # "QSO timeout: no real reply from CQ" + queued CQ cancelled +
     # auto_tick restart churn every ~4 cycles). Watchdog/HALT stops it.
