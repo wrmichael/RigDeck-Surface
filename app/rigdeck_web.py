@@ -79,7 +79,7 @@ except Exception:  # standalone fallback (same schema/conventions)
         return row
     def audio_row(width=96, seconds=0.25): return None
 
-VERSION = "1.1.0"   # Pi version: raise it with every change pushed (see CLAUDE.md)
+VERSION = "1.1.1"   # Pi version: raise it with every change pushed (see CLAUDE.md)
 def version_text(commit=""):
     """The one way the Pi's version is shown everywhere (pages, peers, logs):
     "Pi 1.1.0 (02ab59c)", the commit the Update button installed."""
@@ -262,15 +262,20 @@ class Radio:
                      f"serial ports: {', '.join(self.find_ports()) or 'none'}"]
         if self.family == "nocat":
             self.demo = False; self.status = "No CAT (manual freq/mode)"; return True
+        ports = [self.port]
         if not self.port:
             ports = [p for p in self.find_ports() if "by-id" not in p]
             if not ports:
                 self.status = "NO RADIO (no serial port found)"; self.diag.append(self.status); return False
             self.port = ports[0]
         if self.family == "auto":
-            found = self.probe(self.port)
+            # every port: a two-port USB serial chip (Xiegu X6200's WCH CH342) has CAT on the second one
+            found = None
+            for p in ports:
+                found = self.probe(p)
+                if found: self.port = p; break
             if not found:
-                self.status = f"NO RADIO (CAT no answer on {self.port})"; self.diag.append(self.status); return False
+                self.status = f"NO RADIO (CAT no answer on {', '.join(ports)})"; self.diag.append(self.status); return False
             self.family, self.baud, self.addr, self.name = found
         # TS-2000 (and Kenwood generally): if default baud gets no answer, try
         # other menu bauds and RTS/DTR combos (CT-63 etc cables differ).
@@ -329,6 +334,7 @@ class Radio:
                     try:
                         s.write(bytes([0xFE,0xFE,addr,0xE0,0x03,0xFD]))
                         r = s.read_exact_frame(0.35)
+                        self.diag.append(f"probe {port} @{baud} CI-V {addr:02X}h -> {r.hex()!r}")
                         if b"\xfe\xfe\xe0" in r and b"\xfd" in r:
                             return ("civ", baud, addr, f"Icom CI-V {addr:02X}h")
                     finally: s.close()
@@ -4495,7 +4501,9 @@ def do_update(engine, base=None, restart=True, force=False, appdir=None):
                 commit = full_sha[:12]
             except Exception: pass
         cur=(getattr(engine,"version_commit","") or read_commit() or "").strip()
-        if commit and cur and not force and (commit.startswith(cur) or cur.startswith(commit)):
+        # same commit, but a file missing (an SD card image without the board page): update anyway
+        missing=[l for _,l in UPDATE_FILES if not os.path.exists(os.path.join(appdir,l))]
+        if commit and cur and not force and not missing and (commit.startswith(cur) or cur.startswith(commit)):
             msg=f"⚠ Already on latest version @ {commit} — no update needed, not restarting."
             engine.update_status=msg; engine.note(msg)
             return {"ok":True,"up_to_date":True,"message":msg,"commit":commit}

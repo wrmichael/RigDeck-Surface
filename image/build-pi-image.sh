@@ -89,6 +89,21 @@ write $HERE/../app/rigdeck_web.py /opt/rigdeck/rigdeck_web.py
 sif /opt/rigdeck/rigdeck_web.py mode 0100755
 sif /opt/rigdeck/rigdeck_web.py uid 1000
 sif /opt/rigdeck/rigdeck_web.py gid 1000
+rm /opt/rigdeck/rigdeck_board.py
+write $HERE/../app/rigdeck_board.py /opt/rigdeck/rigdeck_board.py
+sif /opt/rigdeck/rigdeck_board.py mode 0100755
+sif /opt/rigdeck/rigdeck_board.py uid 1000
+sif /opt/rigdeck/rigdeck_board.py gid 1000
+rm /opt/rigdeck/board.html
+write $HERE/../app/board.html /opt/rigdeck/board.html
+sif /opt/rigdeck/board.html mode 0100644
+sif /opt/rigdeck/board.html uid 1000
+sif /opt/rigdeck/board.html gid 1000
+rm /opt/rigdeck/sim_test.py
+write $HERE/../app/sim_test.py /opt/rigdeck/sim_test.py
+sif /opt/rigdeck/sim_test.py mode 0100755
+sif /opt/rigdeck/sim_test.py uid 1000
+sif /opt/rigdeck/sim_test.py gid 1000
 sif /opt/rigdeck uid 1000
 sif /opt/rigdeck gid 1000
 rm /opt/rigdeck/rigdeck-wifi-setup.py
