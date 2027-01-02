@@ -79,7 +79,7 @@ except Exception:  # standalone fallback (same schema/conventions)
         return row
     def audio_row(width=96, seconds=0.25): return None
 
-VERSION = "1.1.3"   # Pi version: raise it with every change pushed (see CLAUDE.md)
+VERSION = "1.1.4"   # Pi version: raise it with every change pushed (see CLAUDE.md)
 def version_text(commit=""):
     """The one way the Pi's version is shown everywhere (pages, peers, logs):
     "Pi 1.1.0 (02ab59c)", the commit the Update button installed."""

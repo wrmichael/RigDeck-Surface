@@ -73,6 +73,35 @@ def operator_note(activity):
             return line
     return ""
 
+
+# Is there a newer Pi version on GitHub? (Wayne, 2027-01-02: "make it check for updates".) At start and every 6 hours
+# it reads VERSION = "..." from the start of app/rigdeck_web.py on main (a ranged request: the file is large). The
+# page shows the "Update available" box from state "piRel"; Install posts /api/update.
+_PI_REL = {"v": "", "at": 0.0, "busy": False}
+def _vtuple(v):
+    return tuple(int(x) for x in re.findall(r"\d+", v or "")[:3])
+def _pi_rel_fetch():
+    try:
+        import urllib.request
+        req = urllib.request.Request("https://raw.githubusercontent.com/wrmichael/RigDeck-Surface/main/app/rigdeck_web.py",
+                                     headers={"User-Agent": "RigDeck-Web", "Range": "bytes=0-16383"})
+        head = urllib.request.urlopen(req, timeout=15).read().decode("utf-8", "replace")
+        m = re.search(r'^VERSION\s*=\s*"([0-9.]+)"', head, re.M)
+        if m:
+            _PI_REL["v"] = m.group(1)
+    except Exception:
+        pass
+    finally:
+        _PI_REL["at"] = time.time()
+        _PI_REL["busy"] = False
+def pi_release(mine):
+    """The newer Pi version to offer, or "" (none, or not checked yet)."""
+    if not _PI_REL["busy"] and time.time() - _PI_REL["at"] > (6 * 3600 if _PI_REL["v"] else 1800):
+        _PI_REL["busy"] = True
+        threading.Thread(target=_pi_rel_fetch, daemon=True).start()
+    v = _PI_REL["v"]
+    return v if v and _vtuple(v) > _vtuple(mine) else ""
+
 class Board:
     def __init__(self, engine):
         self.e = engine
@@ -363,6 +392,8 @@ class Board:
                 wdl = None
         tx_on = bool(r.tx)
         out = {
+            "pi": True,   # the page hides the board firmware updates and offers the Pi's own
+            "piRel": pi_release(getattr(self.W, "VERSION", "")), "piVer": getattr(self.W, "VERSION", ""),
             "utc": now, "clk": {"ok": bool(ts.get("synced", True)), "src": "ntp" if ts.get("ntp") else "pi", "age": 1},
             "mode": MODE_FROM_PI.get(r.mode, r.mode), "op": OP.get(e.auto, 0), "mset": 1,
             "radio": {"ser": not getattr(r, "demo", False), "aud": bool(getattr(e, "audio_in", True)),

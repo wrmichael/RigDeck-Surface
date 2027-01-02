@@ -227,7 +227,7 @@ table.imp th{color:var(--dim);font-weight:500}
       </div>
       <div class="pan hide" id="aprsPane">
         <h3>APRS <span id="aprsinfo" style="text-transform:none;letter-spacing:0"></span></h3>
-        <div class="row"><button id="aprsBeacon">Send position now</button><button id="aprsClear">Clear lists</button><span id="aprsNext" class="hint"></span></div>
+        <div class="row"><button id="aprsBeacon">Send position now</button><button id="aprsClear">Clear lists</button><button id="audSave" title="Writes the last minute of received audio to the card as a WAV file, to download or send">Save last minute of audio</button><button id="audShare" hidden title="Opens this device's share menu with the saved recording attached"><svg class="shic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12M7 8l5-5 5 5M5 12v8h14v-8" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg> Share recording</button><span id="audMsg" class="hint"></span><span id="aprsNext" class="hint"></span></div>
         <div class="tblwrap"><table class="aprs"><thead><tr><th>Station</th><th>Type</th><th class="n">km</th><th class="n">Dir</th><th>Heard</th><th>Comment</th><th>Via</th><th></th></tr></thead><tbody id="aprsSt"></tbody></table></div>
         <h3 style="margin-top:10px">Messages</h3>
         <div class="row" style="margin-bottom:4px"><button id="mbIn" class="mbtab on">Inbox</button><button id="mbOut" class="mbtab">Outbox</button><button id="mbDelAll">Delete all</button><button id="mbMail">&#9993; Email</button><button id="mbShare" hidden title="Opens this device's share menu (Mail, Messages ...) with the messages of this box"><svg class="shic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12M7 8l5-5 5 5M5 12v8h14v-8" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg> Share</button><span id="mbMsg" class="hint"></span></div>
@@ -588,6 +588,7 @@ table.imp th{color:var(--dim);font-weight:500}
       <label for="s_useRR73">Sign off with</label><select id="s_useRR73"><option value="1">RR73</option><option value="0">RRR, then 73</option></select>
       <label for="s_maxRetries">Repeats before giving up</label><input id="s_maxRetries" inputmode="numeric">
       <label for="s_watchdogMin">TX watchdog, minutes</label><input id="s_watchdogMin" inputmode="numeric">
+      <label for="s_txKeep">Enable TX after a restart</label><select id="s_txKeep" title="Off: after a restart or an update RigDeck starts with Enable TX off, as always. On: if Enable TX was on before the restart, it is turned back on once the clock is set and the radio is connected (within 10 minutes). Anything that turned it off before the restart (you, the TX watchdog, the USB link lost twice) keeps it off."><option value="0">Off (as always)</option><option value="1">On again if it was on</option></select>
       <label for="s_ftMulti">Several at once (experimental, Auto CQ and Auto hunt)</label><select id="s_ftMulti" title="Auto CQ: in a pileup, work more than one caller in the same slot. Auto hunt: call more than one station calling CQ in the same slot. Each on its own audio offset. Each signal gets an equal share of the power: 2 at once = 6 dB less each, 3 = 9.5 dB, 4 = 12 dB."><option value="0">Off</option><option value="1">On</option></select>
       <label for="s_ftMultiN">How many at once</label><select id="s_ftMultiN"><option>2</option><option>3</option><option>4</option></select>
       <label for="s_confirmQso">POTA mode: confirm each QSO</label><select id="s_confirmQso"><option value="0">Off</option><option value="1">On: Auto CQ / Auto hunt wait for Next QSO after each contact</option></select>
@@ -791,6 +792,9 @@ table.imp th{color:var(--dim);font-weight:500}
   </div>
   <div class="setsub hide" data-st="dev">
     <h3>Update RigDeck</h3>
+    <div id="piUpd" hidden><div class="row"><button type="button" id="piUpdGo">Update the Pi software</button><span id="piUpdMsg" class="hint"></span></div>
+    <p class="hint">This page is running on the Raspberry Pi version: it updates itself from GitHub (its own releases, not the board firmware below) and restarts if there is something new.</p></div>
+    <div id="otaBoard">
     <div id="otaInfo" class="hint"></div>
     <div class="row"><button id="otaStable">Install latest Stable from the internet</button><button id="otaBeta">Install latest Beta</button></div>
     <div class="row"><input type="file" id="otaFile" accept=".bin"><button id="otaGo">Install this file</button></div>
@@ -801,6 +805,7 @@ table.imp th{color:var(--dim);font-weight:500}
     <div class="row"><button id="wcNet">Install latest from the internet</button></div>
     <div class="row"><input type="file" id="wcFile" accept=".bin"><button id="wcGo">Update Wi-Fi chip</button><span id="wcMsg" class="hint"></span></div>
     <p class="hint">Updates the firmware of the board's Wi-Fi chip with <b>rigdeck-wifi-chip.bin</b>. <b>Install latest from the internet</b> has this browser download it from the RigDeck site and send it to the board, so the browser must be online. Or download the file from the <a href="https://wrmichael.github.io/RigDeck/firmware/rigdeck-wifi-chip.bin" target="_blank" rel="noopener">RigDeck site</a> (or build it with build_wifi_chip.bat) and choose it. If this page opens only over the RigDeck hotspot (192.168.4.1), the browser may have no internet there: download the file first. Keep the board powered and allow about a minute. The chip keeps its old firmware unless the new one arrives complete, and RigDeck restarts when it is done.</p>
+    </div>
     <h3>Secure login</h3>
     <p class="hint" id="lgState"></p>
     <div class="row"><button id="lgSet" type="button">Turn on / new password</button><button id="lgOutAll" type="button">Log out everywhere</button><button id="lgOff" type="button" class="danger">Turn off</button></div>
@@ -812,6 +817,7 @@ table.imp th{color:var(--dim);font-weight:500}
       <label for="dvContrast">Screen contrast</label><span><input type="range" id="dvContrast" min="50" max="150" style="width:220px;vertical-align:middle"> <span id="dvContrastV"></span></span>
     </div>
     <p class="hint">Brightness changes at once. Contrast (100 % = normal) applies after a restart.</p>
+    <div class="row"><button type="button" id="dvPic">Restart the picture</button> <span class="hint">7-inch screen board only: when the picture has slipped (rolled up, wrapped round), this starts it again from the top without a restart. Each use is written in the log.</span></div>
     <div class="form">
       <label for="s_spkRadio">Radio audio on the board's speaker</label><select id="s_spkRadio"><option value="0">Off</option><option value="1">On (muted while transmitting)</option></select>
       <label for="s_spkVol">Speaker volume (0 - 100)</label><input id="s_spkVol" type="number" min="0" max="100" style="width:80px">
@@ -911,7 +917,7 @@ const BANDS={FT8:{"160":1.84,"80":3.573,"60":5.357,"40":7.074,"30":10.136,"20":1
  APRS:{"2":144.39},
  PSK31:{"80":3.58,"40":7.07,"30":10.142,"20":14.07,"17":18.1,"15":21.07,"12":24.92,"10":28.12}};
 let cfgMset=0, msetSyncing=false;   // the macro set the six macro boxes in Settings were loaded from
-let rigName="", S=null, since=0, pskSince=0, jtSince=0, cwdSince=0, cwdClrSeen=0, cfgLoaded=false, lastTx="", lastRtt=60, specSeq=-1, lastSlot=-1, busy=false;
+let rigName="", S=null, keepCfg=null, since=0, pskSince=0, jtSince=0, cwdSince=0, cwdClrSeen=0, cfgLoaded=false, lastTx="", lastRtt=60, specSeq=-1, lastSlot=-1, busy=false;
 
 async function cmd(c,args){
   if(demo) return {ok:true};
@@ -1208,7 +1214,7 @@ function render(){
   if(S.mset!==undefined)render.seenMset=S.mset;
   if(S.mset!==undefined&&cfgMset&&S.mset!==cfgMset&&(msetMoved||cfgMset===-1)&&!msetSyncing){
     msetSyncing=true;const quiet=cfgMset===-1;           // (after a refused save the board's message stays up)
-    freshCfg().then(c=>{if(!c.msetOn)return;S.cfg=c;msetPick(+c.msetOn);
+    freshCfg().then(c=>{if(!c.msetOn)return;S.cfg=keepCfg=c;msetPick(+c.msetOn);
       if(!quiet)banner(`Macro set "${esc((c["mset"+c.msetOn]||"").split("~")[0])}" was chosen on the device: the macro boxes in Settings now show that set.`);})
       .catch(()=>{}).finally(()=>{msetSyncing=false;});
   }
@@ -1259,6 +1265,9 @@ async function poll(){
       clearTimeout(to);
       if(r.status===503){pollWait=3000;busy=false;return;}   // the board is short of memory for a moment: ask later
       S=await r.json();
+      // The settings come with the first state only (cfg=1); later polls have none. Keep them, or the macro set
+      // buttons (New set, Rename, Delete), which read S.cfg, fail without a word (2027-01-01, .53 and a phone).
+      if(S.cfg)keepCfg=S.cfg;else if(keepCfg&&cfgLoaded)S.cfg=keepCfg;   // (not while a fresh copy is awaited after a Save)
       lastRtt=performance.now()-t0;
       pollWait=lastRtt>1000?Math.min(5000,Math.round(lastRtt*2)):0;
     }
@@ -1872,15 +1881,16 @@ async function loadConsoleLogs(){
     // Every file in RigDeck/logs on the card: console logs, APRS day files, anything else there.
     const sz=f=>f.size>=1e6?(f.size/1e6).toFixed(1)+" MB":Math.max(1,Math.round(f.size/1e3))+" kB";
     const link=(f,dn,label)=>`<a href="/consolelog?f=${encodeURIComponent(f.name)}&amp;as=${encodeURIComponent(dn)}" download="${esc(dn)}">${esc(label)}</a> (${sz(f)})`;
-    const con=[],aprs=[],other=[];
+    const con=[],aprs=[],aud=[],other=[];
     for(const f of j.files){
       let m;
       if((m=f.name.match(/^console_(\d{8})_(\d{4})\.txt$/)))con.push(link(f,dlName(m[1]+"-"+m[2],"console","txt"),m[1]+" "+m[2]));
       else if((m=f.name.match(/^aprs_(\d{8})\.txt$/)))aprs.push(link(f,dlName(m[1],"aprs","txt"),m[1]));
+      else if((m=f.name.match(/^rxaudio_(\d{8})_(\d{4})(\d\d)\.wav$/)))aud.push(link(f,dlName(m[1]+"-"+m[2],"rxaudio","wav"),m[1]+" "+m[2]+m[3]));
       else other.push(link(f,f.name,f.name));
     }
     const part=(t,a)=>a.length?`<div>${t} (newest first): ${a.join(", ")}</div>`:"";
-    el.innerHTML=part("Console logs",con)+part("APRS packets heard and sent",aprs)+part("Other files",other)+
+    el.innerHTML=part("Console logs",con)+part("APRS packets heard and sent",aprs)+part("Received audio (Save last minute of audio)",aud)+part("Other files",other)+
       `<button type="button" id="dvLogsR">Refresh</button>`;
     $("dvLogsR").onclick=loadConsoleLogs;
   }catch(e){ $("dvLogs").textContent=""; }
@@ -2055,8 +2065,12 @@ window.addEventListener("pagehide",()=>{if(TK.on)talkStop();});
 // text). On the secure page a box with one Share button opens the share menu (browsers need a tap for it).
 let shFile=null,shText=null;
 const shSecure=window.isSecureContext&&SECURE,shVisit=shSecure&&HP.act==="share",shW=HP.w||"log";
-const shName=w=>w==="aprsin"?"APRS inbox":w==="aprsout"?"APRS outbox":"current log";
+const shName=w=>w==="aprsin"?"APRS inbox":w==="aprsout"?"APRS outbox":w==="audio"?"audio recording":"current log";
+const shFileW=w=>w==="log"||w==="audio";          // shared as a file (the rest as text)
 async function shLoad(){
+  if(shW==="audio"){const f=HP.f||"";if(!/^rxaudio_\d{8}_\d{6}\.wav$/.test(f))throw new Error("no recording named");
+    const r=await fetch("/consolelog?f="+encodeURIComponent(f),{cache:"no-store"});if(!r.ok)throw new Error("not on the card");
+    const m=f.match(/(\d{8})_(\d{4})/);shFile=new File([await r.blob()],dlName(m[1]+"-"+m[2],"rxaudio","wav"),{type:"audio/wav"});return;}
   if(shW!=="log"){const j=await cmd("aprsmailtext",{box:shW==="aprsin"?"in":"out"});if(!j||!j.ok)throw new Error("no answer");
     if(!j.text)throw new Error("no messages in the box");shText=j.text;return;}
   const t=await (await fetch("/log.adi",{cache:"no-store"})).text();
@@ -2064,11 +2078,11 @@ async function shLoad(){
   shFile=new File([t],dlName(d.getUTCFullYear()+p(d.getUTCMonth()+1)+p(d.getUTCDate())+"-"+p(d.getUTCHours())+p(d.getUTCMinutes()),"current","adi"),{type:"text/plain"});}
 function shDone(){if(!shVisit)return;
   fetch("/api/https?stop=1",{method:"POST"}).catch(()=>{}).finally(()=>{location.href=`http://${location.hostname}/#${hashK()}`;});}
-async function shStart(w){                // the plain page: the board starts its secure page, which shares
-  const m=w==="log"?$("mlMsg"):$("mbMsg");m.textContent="Starting the secure page ...";
+async function shStart(w,extra){          // the plain page: the board starts its secure page, which shares
+  const m=w==="log"?$("mlMsg"):w==="audio"?$("audMsg"):$("mbMsg");m.textContent="Starting the secure page ...";
   try{const j=await(await fetch("/api/https?start=1",{method:"POST"})).json();
     if(!j.ok)throw new Error(j.err||"refused");
-    location.href=`https://${j.addr||location.hostname}/#share;w=${w}${hashK()}`;}
+    location.href=`https://${j.addr||location.hostname}/#share;w=${w}${extra||""}${hashK()}`;}
   catch(e){m.textContent="Could not start the secure page: "+(e.message||e);}}
 (function(){try{
   const can=!!(navigator.canShare&&navigator.canShare({files:[new File(["x"],"t.adi",{type:"text/plain"})]}));
@@ -2076,16 +2090,26 @@ async function shStart(w){                // the plain page: the board starts it
   const touch=matchMedia("(pointer:coarse)").matches;
   $("shCur").hidden=demo||!touch||(shSecure&&!can);$("mbShare").hidden=demo||!touch||(shSecure&&!navigator.share);
   if(shVisit){$("shBox").hidden=false;$("shWhat").textContent="Share the "+shName(shW);
-    const ok=shW==="log"?can:!!navigator.share;
+    const ok=shFileW(shW)?can:!!navigator.share;
     $("shMsg").textContent=ok?"Getting it ...":"This browser has no share menu.";$("shGo").disabled=true;
     if(ok)shLoad().then(()=>{$("shMsg").textContent="";$("shGo").disabled=false;}).catch(e=>{$("shMsg").textContent="Could not read it: "+(e.message||e);});}
 }catch(e){}})();
 $("shCur").onclick=()=>shStart("log");
 $("mbShare").onclick=()=>shStart(mbBox==="out"?"aprsout":"aprsin");
+// Save last minute of audio (APRS tab): the board writes rxaudio_YYYYMMDD_HHMMSS.wav into its log folder (listed with
+// the card's files under Device); the page offers it to download and, on a phone, to share.
+let audFile="";
+$("audSave").onclick=async()=>{const m=$("audMsg");m.textContent="Saving ...";
+  try{const j=await cmd("audsave");if(!j||!j.ok){m.textContent=(j&&j.err)||"No answer";return;}
+    audFile=j.file;const mt=audFile.match(/(\d{8})_(\d{4})/),dn=dlName(mt[1]+"-"+mt[2],"rxaudio","wav");
+    m.innerHTML=`Saved: <a href="/consolelog?f=${encodeURIComponent(audFile)}&amp;as=${encodeURIComponent(dn)}" download="${esc(dn)}">${esc(audFile)}</a>`;
+    $("audShare").hidden=demo||!matchMedia("(pointer:coarse)").matches;}
+  catch(e){m.textContent="Could not save: "+(e.message||e);}};
+$("audShare").onclick=()=>{if(audFile)shStart("audio",";f="+audFile);};
 $("shNo").onclick=()=>{$("shBox").hidden=true;shDone();};
 $("shGo").onclick=async()=>{
   try{
-    if(shW==="log"){if(!shFile)await shLoad();await navigator.share({files:[shFile],title:shFile.name});}
+    if(shFileW(shW)){if(!shFile)await shLoad();await navigator.share({files:[shFile],title:shFile.name});}
     else{if(!shText)await shLoad();await navigator.share({title:"RigDeck "+shName(shW),text:shText});}
     $("shBox").hidden=true;shDone();
   }catch(e){
@@ -2096,6 +2120,7 @@ $("shGo").onclick=async()=>{
 };
 // Screenshot: the board sends the touch screen as a 16-bit BMP (/screenshot.bmp, 7-inch boards only); the page
 // turns it into a PNG (a fraction of the size) and downloads it.
+$("dvPic").onclick=async()=>{const j=await cmd("dsi",{op:"resync"});if(j&&j.underruns!==undefined)banner("Picture started again from the top");};
 $("dgShot").onclick=async()=>{
   const m=$("dgShotMsg"),b=$("dgShot");m.textContent="Taking the screenshot ...";b.disabled=true;
   try{
@@ -2564,8 +2589,28 @@ function vOffer(run,st,be,betaOn){       // the same rule as the board's ver::of
   if(s&&!s.beta&&vCmp(s,r)>0)return {v:st,ch:"stable"};
   return null;
 }
+// On the Raspberry Pi version (S.pi, its copy of this page): the board firmware updates and the board-only tools are
+// hidden; the Pi updates its own software (POST /api/update on the Pi).
+let piDone=false,piBusy=false;
+async function piUpdate(){const m=$("piUpdMsg");m.textContent=" Checking ...";piBusy=true;
+  try{const j=await(await fetch("/api/update",{method:"POST",headers:{"Content-Type":"application/json"},body:"{}"})).json();
+    m.textContent=" "+(j.message||j.error||"Done");}catch(e){m.textContent=" The Pi is restarting with the update: reload in a minute.";}}
+function piPage(){if(!S||!S.pi)return;
+  if(!piDone){piDone=true;$("otaBoard").hidden=true;$("piUpd").hidden=false;$("audSave").hidden=true;$("piUpdGo").onclick=piUpdate;}
+  // the Pi checks GitHub itself (S.piRel: a newer Pi version, "" none); the same box and header arrow as a board
+  const v=S.piRel||"",box=$("updBox"),hu=$("hdrUpd");hu.hidden=!v||piBusy;
+  $("piUpdMsg").textContent=piBusy?$("piUpdMsg").textContent:v?` Pi ${v} is available (you have ${S.piVer||"?"}).`:S.piVer?` Pi ${S.piVer}, the latest.`:"";
+  if(v){hu.title=`Update available: RigDeck Pi ${v}; you have ${S.piVer}. Click to install.`;
+    hu.onclick=()=>{const nb=document.querySelector('nav button[data-tab="set"]');if(nb)nb.click();setSub("dev");};}
+  let seen="";try{seen=localStorage.getItem("rd_updSeen")||"";}catch(e){}
+  if(!v||v===seen||piBusy){box.hidden=true;return;}
+  $("updTxt").innerHTML=`<b>Update available: RigDeck Pi ${esc(v)}</b><br>You have ${esc(S.piVer||"?")}.`;
+  $("updGo").textContent="Install";$("updGo").onclick=()=>{box.hidden=true;const nb=document.querySelector('nav button[data-tab="set"]');if(nb)nb.click();setSub("dev");piUpdate();};
+  $("updLater").onclick=()=>{box.hidden=true;try{localStorage.setItem("rd_updSeen",v);}catch(e){}};
+  box.hidden=false;}
 async function updCheck(){
-  if(!S||!S.ver||demo)return;
+  piPage();
+  if(!S||!S.ver||demo||S.pi)return;
   const now=Date.now();
   if(now-updLast>24*3600e3&&!(S.rel&&(S.rel.stable||S.rel.beta))){
     updLast=now;
