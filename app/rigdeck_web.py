@@ -79,7 +79,7 @@ except Exception:  # standalone fallback (same schema/conventions)
         return row
     def audio_row(width=96, seconds=0.25): return None
 
-VERSION = "1.1.4"   # Pi version: raise it with every change pushed (see CLAUDE.md)
+VERSION = "1.1.5"   # Pi version: raise it with every change pushed (see CLAUDE.md)
 def version_text(commit=""):
     """The one way the Pi's version is shown everywhere (pages, peers, logs):
     "Pi 1.1.0 (02ab59c)", the commit the Update button installed."""
@@ -779,6 +779,24 @@ def wav_seconds(data):
     try:
         with wave.open(io.BytesIO(data)) as w: return w.getnframes()/float(w.getframerate())
     except Exception: return 0
+_MIXER_SET=set()
+def mixer_full(dev):
+    """The USB codec's own playback volume (ALSA mixer) at 100 % and not muted, once per card per start: a
+    SignaLink keys on the audio, and a codec left turned down or muted in ALSA sent a quiet tone that never
+    tripped it (.110, 2027-01-02: TUNE at tx_level 100 %, PTT LED dark). tx_level stays the level control.
+    Returns a note for the log, "" when nothing was done."""
+    m=re.match(r"(?:plug)?hw:(\d+)",dev or "")
+    if not m or m.group(1) in _MIXER_SET or not shutil.which("amixer"): return ""
+    card=m.group(1); _MIXER_SET.add(card); done=[]
+    try:
+        ctl=subprocess.run(["amixer","-c",card,"scontrols"],capture_output=True,timeout=5).stdout.decode(errors="ignore")
+        for name in re.findall(r"Simple mixer control '([^']+)',0",ctl):
+            if not re.search(r"speaker|pcm|master|playback|headphone|line out",name,re.I): continue
+            pr=subprocess.run(["amixer","-c",card,"sset",name,"100%","unmute"],capture_output=True,timeout=5)
+            done.append(f"{name} {'100% on' if pr.returncode==0 else 'not set'}")
+    except Exception as e:
+        return f"audio mixer card {card}: {e}"
+    return f"audio mixer card {card}: "+(", ".join(done) if done else "no playback control")
 def play_wav(data, device="", level_pct=None):
     """Play WAV on USB codec explicitly. Returns (ok, detail) — never
     silently falls back to ALSA default/HDMI when a USB codec was chosen
@@ -796,11 +814,12 @@ def play_wav(data, device="", level_pct=None):
         fd,path=tempfile.mkstemp(suffix=".wav",
                                  dir="/dev/shm" if os.path.isdir("/dev/shm") else None)
         with os.fdopen(fd,"wb") as f: f.write(data)
+        mix=mixer_full(dev)
         pr=subprocess.run(["aplay","-D",dev,path],capture_output=True,timeout=40)
         err=" ".join(l for l in pr.stderr.decode(errors="ignore").splitlines()
                      if "underrun" in l.lower() or "error" in l.lower())[:300]
         return pr.returncode==0,(f"aplay -D {dev} ({label}) rc={pr.returncode} "
-            f"{time.time()-t0:.1f}s {len(data)}B"+(f" stderr: {err}" if err else ""))
+            f"{time.time()-t0:.1f}s {len(data)}B"+(f" stderr: {err}" if err else "")+(f"; {mix}" if mix else ""))
     except Exception as e:
         return False,f"aplay -D {dev} ({label}) failed: {e}"
     finally:
@@ -890,7 +909,8 @@ def sysinfo_text(engine):
            "settings(redacted)="+json.dumps(_redact(engine.settings),default=str)]
     for cmd in (["uname","-a"],["hostname"],["ip","-br","addr"],["df","-h","/","/boot/firmware"],
                 ["free","-h"],["uptime"],["systemctl","--no-pager","status"]+[u+".service" for u in LOG_UNITS],
-                ["lsusb"],["arecord","-l"],["aplay","-l"]):
+                ["lsusb"],["arecord","-l"],["aplay","-l"])+tuple(   # the codec's mixer: volume / mute
+                ["amixer","-c",c] for c in sorted(set(re.findall(r"hw:(\d+)",f"{engine.audio_out} {engine.audio_in}")))):
         lines.append("\n$ "+" ".join(cmd)+"\n"+_run_text(cmd))
     for tool in ("jt9","ft8code","arecord","aplay"):
         lines.append(f"{tool}: {shutil.which(tool) or 'NOT FOUND'}")

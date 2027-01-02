@@ -16,7 +16,7 @@ DEMO_CALLS = ["W1AW","K3LR","N8IE","KB9BVN","W0EB","KG5ZID","DL7ABC","JA1XYZ","G
 
 def utcnow(): return datetime.datetime.now(datetime.timezone.utc)
 
-VERSION = "1.1.4"   # same number as rigdeck_web.py VERSION
+VERSION = "1.1.5"   # same number as rigdeck_web.py VERSION
 def read_commit(paths=None):
     """Commit recorded by the web Update button (.rigdeck-commit beside the
     app, or ~/.rigdeck-commit); '' if never updated that way."""

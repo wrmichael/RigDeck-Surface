@@ -65,7 +65,8 @@ def load_page():
 _TECH = re.compile(r"^(TX (sent|waiting|start)\b|TX [A-Z0-9/<>.]+ [A-Z0-9/<>.]+( |$)|PTT |jt9 |CAT |Band/freq from CAT|"
                    r"aplay|arecord|PSK Reporter|Spot|spot|[Dd]ecod|NTP|DT |Clock|clock|audio |Audio |RX slot|slot |"
                    r"peers|Peer|worked|Worked|QRZ lookup|lookup|GPS|gps|"
-                   r"TX queued|Auto hunt:|Auto CQ:|QSO timeout|Answering|Calling|\S+ busy with)")
+                   r"TX queued|Auto hunt:|Auto CQ:|QSO timeout|Answering|Calling|\S+ busy with|"
+                   r"TX TUNE|Tune started|Multi cmd|Queued TX)")
 def operator_note(activity):
     for line in reversed(list(activity)[-40:]):
         line = str(line)
