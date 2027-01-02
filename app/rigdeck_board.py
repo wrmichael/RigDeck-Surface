@@ -29,7 +29,7 @@ OP = {"manual": 0, "autocq": 1, "autohunt": 2}
 CFG_MAP = {"call": ("call", str), "grid": ("grid", str), "rigName": ("rig_name", str), "op": ("operator", str),
            "mySig": ("my_sig", str), "mySigInfo": ("my_sig_info", str), "logHost": ("log_host", str),
            "logPort": ("log_port", int), "logProto": ("log_proto", "proto"), "qrzUser": ("qrz_user", str),
-           "qrzPass": ("qrz_pass", str), "txLevel": ("tx_level", int), "watchdogMin": ("watchdog_min", int),
+           "qrzPass": ("qrz_pass", str), "txLevel": ("tx_level", int), "codecVol": ("codec_volume", str), "watchdogMin": ("watchdog_min", int),
            "wlMaster": ("wl_master", str), "cwWpm": ("ftcw_wpm", int), "keyWpm": ("key_wpm", int),
            "aprsFreq": ("aprs_freq", int), "aprsComment": ("aprs_comment", str), "kissPort": ("kiss_port", int),
            "dxOn": ("dx_hours", int), "dxWin": ("dx_windows", str), "dxGrey": ("dx_grey", int),

@@ -79,7 +79,7 @@ except Exception:  # standalone fallback (same schema/conventions)
         return row
     def audio_row(width=96, seconds=0.25): return None
 
-VERSION = "1.1.5"   # Pi version: raise it with every change pushed (see CLAUDE.md)
+VERSION = "1.1.6"   # Pi version: raise it with every change pushed (see CLAUDE.md)
 def version_text(commit=""):
     """The one way the Pi's version is shown everywhere (pages, peers, logs):
     "Pi 1.1.0 (02ab59c)", the commit the Update button installed."""
@@ -780,24 +780,27 @@ def wav_seconds(data):
         with wave.open(io.BytesIO(data)) as w: return w.getnframes()/float(w.getframerate())
     except Exception: return 0
 _MIXER_SET=set()
-def mixer_full(dev):
-    """The USB codec's own playback volume (ALSA mixer) at 100 % and not muted, once per card per start: a
-    SignaLink keys on the audio, and a codec left turned down or muted in ALSA sent a quiet tone that never
-    tripped it (.110, 2027-01-02: TUNE at tx_level 100 %, PTT LED dark). tx_level stays the level control.
-    Returns a note for the log, "" when nothing was done."""
+def mixer_full(dev, pct=None):
+    """Setting codec_volume (%): the USB codec's own playback volume (ALSA mixer), set and unmuted once per card
+    per start. A SignaLink keys on the audio, and .110's codec sat at 69 % (-20 dB): TUNE at tx_level 100 % never
+    tripped it (2027-01-02). Empty (the default) leaves the mixer alone: the other Pis were set up at their
+    levels, and raising them 20 dB would overdrive the radio. Returns a note for the log, "" when nothing was done."""
+    try: pct=int(pct)
+    except (TypeError,ValueError): return ""
+    pct=max(0,min(100,pct))
     m=re.match(r"(?:plug)?hw:(\d+)",dev or "")
-    if not m or m.group(1) in _MIXER_SET or not shutil.which("amixer"): return ""
-    card=m.group(1); _MIXER_SET.add(card); done=[]
+    if not m or (m.group(1),pct) in _MIXER_SET or not shutil.which("amixer"): return ""
+    card=m.group(1); _MIXER_SET.add((card,pct)); done=[]   # again when the setting changes
     try:
         ctl=subprocess.run(["amixer","-c",card,"scontrols"],capture_output=True,timeout=5).stdout.decode(errors="ignore")
         for name in re.findall(r"Simple mixer control '([^']+)',0",ctl):
             if not re.search(r"speaker|pcm|master|playback|headphone|line out",name,re.I): continue
-            pr=subprocess.run(["amixer","-c",card,"sset",name,"100%","unmute"],capture_output=True,timeout=5)
-            done.append(f"{name} {'100% on' if pr.returncode==0 else 'not set'}")
+            pr=subprocess.run(["amixer","-c",card,"sset",name,f"{pct}%","unmute"],capture_output=True,timeout=5)
+            done.append(f"{name} {f'{pct}% on' if pr.returncode==0 else 'not set'}")
     except Exception as e:
         return f"audio mixer card {card}: {e}"
     return f"audio mixer card {card}: "+(", ".join(done) if done else "no playback control")
-def play_wav(data, device="", level_pct=None):
+def play_wav(data, device="", level_pct=None, codec_volume=None):
     """Play WAV on USB codec explicitly. Returns (ok, detail) — never
     silently falls back to ALSA default/HDMI when a USB codec was chosen
     (that was a silent no-TX: audio went to HDMI, SignaLink never keyed)."""
@@ -814,7 +817,7 @@ def play_wav(data, device="", level_pct=None):
         fd,path=tempfile.mkstemp(suffix=".wav",
                                  dir="/dev/shm" if os.path.isdir("/dev/shm") else None)
         with os.fdopen(fd,"wb") as f: f.write(data)
-        mix=mixer_full(dev)
+        mix=mixer_full(dev,codec_volume)
         pr=subprocess.run(["aplay","-D",dev,path],capture_output=True,timeout=40)
         err=" ".join(l for l in pr.stderr.decode(errors="ignore").splitlines()
                      if "underrun" in l.lower() or "error" in l.lower())[:300]
@@ -2200,7 +2203,7 @@ class CtyDat:
 DEFAULT_SETTINGS = {
  "call":"AC9HP","grid":"EM69","operator":"","my_sig":"","my_sig_info":"",
  "radio":"auto","port":"","baud":0,"civ_addr":-1,"ptt_method":"cat",
- "watchdog_min":6,"tx_level":50,"directed_cq":"","ftcw_wpm":40,"key_wpm":20,
+ "watchdog_min":6,"tx_level":50,"codec_volume":"","directed_cq":"","ftcw_wpm":40,"key_wpm":20,
  "aprs_freq":144390000,"aprs_comment":"RigDeck Web","lat":0,"lon":0,
  "log_host":"","log_port":2237,"log_proto":"udp-adif","decoder_cmd":"",
  "gps_port":"","kiss_port":0,"rig_name":"RigDeck Pi","wl_role":"standalone","wl_master":"","qrz_user":"","qrz_pass":"","alc_target":120,"audio_device":"","audio_in":"","audio_out":"","capture_offset_s":0,"decode_depth":2,"multi_stream":1,"hunt_cooldown_min":60,"dx_hours":0,"dx_windows":"","dx_grey":0,"dx_grey_min":30,"hl_partner_bg":"#7a5200","hl_partner_fg":"#ffe9a8","hl_caller_bg":"#6b3410","hl_caller_fg":"#ffe135","hl_owntx_bg":"#123a5a","hl_owntx_fg":"#d6efff","pskreporter":1,"last_band":"","last_freq":0,"last_mode":"","last_df":1500,"last_auto":"manual","last_txen":0,"dnw":"","prio_on":0,"prio":"pota,sota,dx,ses,-weak,strong","dx_km":2500,
@@ -3662,7 +3665,7 @@ class Engine:
             try:
                 self.note(self.radio.ptt(True))
                 if self.radio.ptt_method!="vox": time.sleep(0.2)
-                ok,detail=play_wav(wav,self.audio_out)  # already scaled above
+                ok,detail=play_wav(wav,self.audio_out,codec_volume=self.settings.get("codec_volume"))  # already scaled above
             finally:
                 self.note(self.radio.ptt(False)); self._tx_active_until=time.time()
         msg=f"TX {'sent' if ok else 'FAILED'}: {label} — {detail}"
@@ -5508,14 +5511,14 @@ function render(s){S=s;
    audio_device:[['','Auto (USB codec)']].concat([...(s.audio?.capture||[]),...(s.audio?.playback||[])].map(d=>[d.device,d.device+' '+d.name])),
    capture_offset_s:[-2,-1.5,-1,-0.5,0,0.5,1,1.5,2],decode_depth:[[1,'1 fast'],[2,'2 normal'],[3,'3 deep (slow)']],multi_stream:[[1,'1 (single)'],[2,'2 streams'],[3,'3 streams'],[4,'4 streams'],[5,'5 streams']],hunt_cooldown_min:[[0,'0 (off)'],[10,'10 min (RigDeck)'],[30,'30 min'],[60,'60 min'],[120,'120 min']],dx_hours:[[0,'Off'],[1,'On: in windows, hunt only new DXCC entities']],dx_grey:[[0,'Off'],[1,'On: around sunrise/sunset here']],dx_grey_min:[5,15,30,45,60,90,120],last_df:[500,800,1000,1298,1500,1800,2000,2400],
    last_band:[['','(from radio)']].concat(s.bands),last_mode:[['','(from radio)']].concat(s.modes)};
-  const LABEL={call:'Callsign',grid:'Grid',operator:'Operator',rig_name:'Rig name (multi)',lat:'Latitude (0=from grid)',lon:'Longitude (0=from grid)',aprs_comment:'APRS comment',aprs_freq:'APRS frequency',my_sig:'My SIG (POTA etc)',my_sig_info:'My SIG info',civ_addr:'Icom CI-V address',audio_device:'Audio device (legacy/shared)',capture_offset_s:'FT8 capture offset (s)',tx_level:'TX level %',watchdog_min:'TX watchdog (min)',alc_target:'ALC target',key_wpm:'CW key WPM',ftcw_wpm:'FT-CW WPM',directed_cq:'Directed CQ',decoder_cmd:'Decoder command (blank=jt9)',decode_depth:'FT8 decode depth (jt9)',multi_stream:'Multi-stream QSOs (like RigDeck)',hunt_cooldown_min:'Auto hunt ignore after timeout',dx_hours:'DX hours (Auto hunt)',dx_windows:'DX hours windows (UTC, e.g. Mon-Fri 22:00-02:00, Sat Sun 12:00-16:00)',dx_grey:'DX hours on the grey line',dx_grey_min:'Grey line: minutes either side',hl_partner_bg:'Partner highlight background',hl_partner_fg:'Partner highlight text',hl_caller_bg:'Calling-me highlight background (brown default)',hl_caller_fg:'Calling-me highlight text (yellow default)',hl_owntx_bg:'My TX highlight background',hl_owntx_fg:'My TX highlight text',last_band:'Band (saved/restored)',last_mode:'Mode (saved/restored)',last_freq:'Frequency Hz (saved/restored)',last_df:'TX df Hz (saved/restored)',last_auto:'Operating mode (saved/restored)',dnw:'Do-not-work list (calls, VE3/W1ABC parts, XX9* prefixes)',prio_on:'Answer priority on (1/0)',prio:'Answer priority order (pota,sota,dx,ses,weak,strong; -rule = off)',dx_km:'DX distance for priority (km)',last_txen:'TX on (saved/restored, 1/0)',log_host:'Network log host',log_port:'Network log port',log_proto:'Network log protocol',qrz_user:'QRZ user',qrz_pass:'QRZ password (blank=keep saved)',kiss_port:'KISS TNC TCP port',gps_port:'GPS serial port',web_password:'Web password (blank=keep; rigdeck=login off)'};
+  const LABEL={call:'Callsign',grid:'Grid',operator:'Operator',rig_name:'Rig name (multi)',lat:'Latitude (0=from grid)',lon:'Longitude (0=from grid)',aprs_comment:'APRS comment',aprs_freq:'APRS frequency',my_sig:'My SIG (POTA etc)',my_sig_info:'My SIG info',civ_addr:'Icom CI-V address',audio_device:'Audio device (legacy/shared)',capture_offset_s:'FT8 capture offset (s)',tx_level:'TX level %',codec_volume:'Sound card volume % (blank = leave the mixer as it is)',watchdog_min:'TX watchdog (min)',alc_target:'ALC target',key_wpm:'CW key WPM',ftcw_wpm:'FT-CW WPM',directed_cq:'Directed CQ',decoder_cmd:'Decoder command (blank=jt9)',decode_depth:'FT8 decode depth (jt9)',multi_stream:'Multi-stream QSOs (like RigDeck)',hunt_cooldown_min:'Auto hunt ignore after timeout',dx_hours:'DX hours (Auto hunt)',dx_windows:'DX hours windows (UTC, e.g. Mon-Fri 22:00-02:00, Sat Sun 12:00-16:00)',dx_grey:'DX hours on the grey line',dx_grey_min:'Grey line: minutes either side',hl_partner_bg:'Partner highlight background',hl_partner_fg:'Partner highlight text',hl_caller_bg:'Calling-me highlight background (brown default)',hl_caller_fg:'Calling-me highlight text (yellow default)',hl_owntx_bg:'My TX highlight background',hl_owntx_fg:'My TX highlight text',last_band:'Band (saved/restored)',last_mode:'Mode (saved/restored)',last_freq:'Frequency Hz (saved/restored)',last_df:'TX df Hz (saved/restored)',last_auto:'Operating mode (saved/restored)',dnw:'Do-not-work list (calls, VE3/W1ABC parts, XX9* prefixes)',prio_on:'Answer priority on (1/0)',prio:'Answer priority order (pota,sota,dx,ses,weak,strong; -rule = off)',dx_km:'DX distance for priority (km)',last_txen:'TX on (saved/restored, 1/0)',log_host:'Network log host',log_port:'Network log port',log_proto:'Network log protocol',qrz_user:'QRZ user',qrz_pass:'QRZ password (blank=keep saved)',kiss_port:'KISS TNC TCP port',gps_port:'GPS serial port',web_password:'Web password (blank=keep; rigdeck=login off)'};
   const optHtml=(k,cur)=>{let opts=SETOPTS[k].map(o=>Array.isArray(o)?o:[o,o]);
    if(!opts.some(o=>String(o[0])==String(cur)))opts.push([cur,cur+' (current)']);
    return `<select id=set_${k}>`+opts.map(o=>`<option value="${o[0]}"${String(o[0])==String(cur)?' selected':''}>${o[1]}</option>`).join('')+'</select>'};
   const field=k=>`<label>${LABEL[k]||k} ${SETOPTS[k]?optHtml(k,s.settings[k]??''):
      `<input id=set_${k} ${k.startsWith('hl_')?'type=color':k=='qrz_pass'||k=='web_password'?'type=password placeholder="(saved; blank=keep)"':''} value="${(k=='qrz_pass'||k=='web_password')?'':(s.settings[k]??'').toString().replace(/"/g,'&quot;')}">`}</label>`;
   const GROUPS={general:['call','grid','operator','lat','lon','aprs_comment','aprs_freq','my_sig','my_sig_info'],
-   audio:['audio_device','capture_offset_s'],tx:['tx_level','watchdog_min','alc_target','key_wpm','ftcw_wpm'],
+   audio:['audio_device','capture_offset_s'],tx:['tx_level','codec_volume','watchdog_min','alc_target','key_wpm','ftcw_wpm'],
    ft8:['multi_stream','hunt_cooldown_min','dx_hours','dx_windows','dx_grey','dx_grey_min','directed_cq','decoder_cmd','decode_depth','hl_partner_bg','hl_partner_fg','hl_caller_bg','hl_caller_fg','hl_owntx_bg','hl_owntx_fg','last_band','last_mode','last_freq','last_df','last_auto','last_txen','dnw','prio_on','prio','dx_km'],
    logbook:['log_host','log_port','log_proto','qrz_user','qrz_pass'],
    network:['rig_name','kiss_port','gps_port','web_password']};
